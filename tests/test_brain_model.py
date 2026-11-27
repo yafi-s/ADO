@@ -137,18 +137,21 @@ class Planner(unittest.TestCase):
         still = np.zeros((scene.FUTURE_STEPS, 2))
         away = np.column_stack([np.linspace(0.5, 8.0, scene.FUTURE_STEPS), np.zeros(scene.FUTURE_STEPS)])
         crossing = ("pedestrian", 10.0, 6.0, -1.57, 0.0, -1.5, 0.8, 0.8)
+        passing = ("vehicle", -10.0, 3.6, 0.0, 8.0, 0.0, 4.5, 2.0)       # overtakes in the next lane
         cases = [([], [], still),                          # 0 parked: nothing explains standing
-                 ([crossing], [], still),                  # 1 waits for someone crossing
+                 ([crossing], [], still),                  # 1 waits for someone walking onto the route
                  ([], [("red", 12.0, 0.0)], still),        # 2 waits at a red light
                  ([], [("green", 12.0, 0.0)], away),       # 3 pulls away on green
-                 ([], [], away)]                           # 4 pulls away with no light
+                 ([], [], away),                           # 4 pulls away with no light
+                 ([passing], [], still)]                   # 5 parked while traffic passes in the next lane
         data = scene.stack([scene.make_sample(0.0, frame, agents, pieces, controls, route)
                             for agents, controls, _ in cases], [future for _, _, future in cases])
         groups, _ = situations({name: torch.from_numpy(value) for name, value in data.items()})
-        self.assertEqual(groups["hold_idle"].tolist(), [True, False, False, False, False])
-        self.assertEqual(groups["hold_unexplained"].tolist(), [True, True, False, False, False])
-        self.assertEqual(groups["launch_green"].tolist(), [False, False, False, True, False])
-        self.assertEqual(groups["launch_unsignalled"].tolist(), [False, False, False, False, True])
+        self.assertEqual(groups["hold_idle"].tolist(), [True, False, False, False, False, True])
+        self.assertEqual(groups["hold_waiting"].tolist(), [False, True, False, False, False, False])
+        self.assertEqual(groups["hold_unexplained"].tolist(), [True, True, False, False, False, True])
+        self.assertEqual(groups["launch_green"].tolist(), [False, False, False, True, False, False])
+        self.assertEqual(groups["launch_unsignalled"].tolist(), [False, False, False, False, True, False])
 
     def test_training_learns_the_rule_exports_and_runs(self):
         from ado.brain import train

@@ -214,11 +214,18 @@ def situations(data):
     groups["hold_unexplained"] = groups["hold"] & ~signal & ~lead
     groups["cruise"] = ~(groups["launch"] | groups["hold"] | groups["brake"] | groups["yield"] | groups["signal"])
     groups["launch_clear"] = groups["launch"] & ~lead      # pulls away with nothing ahead on the route
-    # Standing with no stop signal, nothing ahead on the route and nobody moving nearby: parked or waiting for a
-    # rider. Nothing in the sample says why the car stays, so these teach a car at rest to stay at rest.
-    moving_near = (data["agent_mask"] & (agents[..., 4:6].norm(dim=-1) > 1.0)
-                   & (agents[..., :2].norm(dim=-1) < 30.0)).any(dim=1)
-    groups["hold_idle"] = groups["hold_unexplained"] & ~moving_near
+    # Split those by whether a moving road user is heading onto the route: carried on at its present velocity
+    # for up to 4 s, does it come within 3 m of the route ahead? If so the car is waiting for it. If not, nothing
+    # in the sample says why the car stays (parked, waiting for a rider, a light the map did not tie to the
+    # route), and such samples teach a car at rest to stay at rest.
+    moving = data["agent_mask"] & (agents[..., 4:6].norm(dim=-1) > 1.0)
+    crossing = torch.zeros_like(lead)
+    for seconds in (1.0, 2.0, 3.0, 4.0):
+        later = agents[..., :2] + seconds * agents[..., 4:6]
+        crossing |= (moving & (later[..., 0] > 0.0) & (later.norm(dim=-1) < 40.0)
+                     & (_on_route(later, data["route"]) < 3.0)).any(dim=1)
+    groups["hold_waiting"] = groups["hold_unexplained"] & crossing
+    groups["hold_idle"] = groups["hold_unexplained"] & ~crossing
     go = (data["control_mask"] & (controls[..., 4] > 0) & (controls[..., 6] > 0)
           & (controls[..., :2].norm(dim=-1) < 60.0)).any(dim=1) & ~signal
     groups["launch_green"] = groups["launch"] & go                  # pulls away on a green light
@@ -236,7 +243,8 @@ def evaluate(model, data, amp=False):
         slows = ending < 0.5 * speed + 1.0
         rates = {"launch": moved > 1.5, "launch_clear": moved > 1.5, "launch_green": moved > 1.5,
                  "launch_unsignalled": moved > 1.5, "hold": moved < 1.0, "hold_unexplained": moved < 1.0,
-                 "hold_idle": moved < 1.0, "brake": ending < 2.0, "yield": slows, "signal": slows}
+                 "hold_idle": moved < 1.0, "hold_waiting": moved < 1.0, "brake": ending < 2.0, "yield": slows,
+                 "signal": slows}
         return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
                 for name, mask in groups.items() if name in rates}
 
