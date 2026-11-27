@@ -214,6 +214,15 @@ def situations(data):
     groups["hold_unexplained"] = groups["hold"] & ~signal & ~lead
     groups["cruise"] = ~(groups["launch"] | groups["hold"] | groups["brake"] | groups["yield"] | groups["signal"])
     groups["launch_clear"] = groups["launch"] & ~lead      # pulls away with nothing ahead on the route
+    # Standing with no stop signal, nothing ahead on the route and nobody moving nearby: parked or waiting for a
+    # rider. Nothing in the sample says why the car stays, so these teach a car at rest to stay at rest.
+    moving_near = (data["agent_mask"] & (agents[..., 4:6].norm(dim=-1) > 1.0)
+                   & (agents[..., :2].norm(dim=-1) < 30.0)).any(dim=1)
+    groups["hold_idle"] = groups["hold_unexplained"] & ~moving_near
+    go = (data["control_mask"] & (controls[..., 4] > 0) & (controls[..., 6] > 0)
+          & (controls[..., :2].norm(dim=-1) < 60.0)).any(dim=1) & ~signal
+    groups["launch_green"] = groups["launch"] & go                  # pulls away on a green light
+    groups["launch_unsignalled"] = groups["launch"] & ~go & ~signal  # pulls away with no light or sign on the route
     return groups, speed
 
 
@@ -225,8 +234,9 @@ def evaluate(model, data, amp=False):
         moved = top[:, -1].norm(dim=-1)
         ending = (top[:, -1] - top[:, -2]).norm(dim=-1) / scene.FUTURE_DT
         slows = ending < 0.5 * speed + 1.0
-        rates = {"launch": moved > 1.5, "launch_clear": moved > 1.5, "hold": moved < 1.0,
-                 "hold_unexplained": moved < 1.0, "brake": ending < 2.0, "yield": slows, "signal": slows}
+        rates = {"launch": moved > 1.5, "launch_clear": moved > 1.5, "launch_green": moved > 1.5,
+                 "launch_unsignalled": moved > 1.5, "hold": moved < 1.0, "hold_unexplained": moved < 1.0,
+                 "hold_idle": moved < 1.0, "brake": ending < 2.0, "yield": slows, "signal": slows}
         return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
                 for name, mask in groups.items() if name in rates}
 
@@ -364,6 +374,9 @@ def main(argv=None):
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--emphasis", type=float, default=1.0,
                         help="how many times more often to draw logged stops; pull-aways get half the extra")
+    parser.add_argument("--idle-holds", type=float, default=1.0,
+                        help="how often to draw a sample where the car stands for no reason the sample shows, "
+                             "relative to any other sample (0.1 draws a tenth of them)")
     parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args(argv)
@@ -409,6 +422,9 @@ def main(argv=None):
         weights[train_groups["signal"] | train_groups["brake"]] = 1.0 + extra / 4
         weights[train_groups["launch"]] = 1.0 + extra / 2
         weights[train_groups["yield"]] = args.emphasis        # the case the first model failed
+    if args.idle_holds != 1.0:
+        weights = torch.ones(count, device=device) if weights is None else weights
+        weights[train_groups["hold_idle"]] = args.idle_holds
 
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0

@@ -129,6 +129,27 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[~blocked], future[~blocked])
         self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
 
+    def test_situations_tell_a_parked_car_from_one_that_waits(self):
+        from ado.brain.train import situations
+        lanes = {1: (scene.resample(np.column_stack([np.linspace(-30, 150, 361), np.zeros(361)]), 2.0), ())}
+        pieces, frame = scene.lane_pieces(lanes), scene.Frame(0, 0, 0)
+        route = scene.route_from_path(lanes[1][0], frame)
+        still = np.zeros((scene.FUTURE_STEPS, 2))
+        away = np.column_stack([np.linspace(0.5, 8.0, scene.FUTURE_STEPS), np.zeros(scene.FUTURE_STEPS)])
+        crossing = ("pedestrian", 10.0, 6.0, -1.57, 0.0, -1.5, 0.8, 0.8)
+        cases = [([], [], still),                          # 0 parked: nothing explains standing
+                 ([crossing], [], still),                  # 1 waits for someone crossing
+                 ([], [("red", 12.0, 0.0)], still),        # 2 waits at a red light
+                 ([], [("green", 12.0, 0.0)], away),       # 3 pulls away on green
+                 ([], [], away)]                           # 4 pulls away with no light
+        data = scene.stack([scene.make_sample(0.0, frame, agents, pieces, controls, route)
+                            for agents, controls, _ in cases], [future for _, _, future in cases])
+        groups, _ = situations({name: torch.from_numpy(value) for name, value in data.items()})
+        self.assertEqual(groups["hold_idle"].tolist(), [True, False, False, False, False])
+        self.assertEqual(groups["hold_unexplained"].tolist(), [True, True, False, False, False])
+        self.assertEqual(groups["launch_green"].tolist(), [False, False, False, True, False])
+        self.assertEqual(groups["launch_unsignalled"].tolist(), [False, False, False, False, True])
+
     def test_training_learns_the_rule_exports_and_runs(self):
         from ado.brain import train
         from ado.brain.runtime import Planner as Runtime
