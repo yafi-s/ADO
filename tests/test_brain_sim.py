@@ -74,6 +74,49 @@ class Recovery(unittest.TestCase):
                          len(sim.training_samples(header, standing, pieces)[0]))
 
 
+class SetBack(unittest.TestCase):
+    """A car at rest short of where the driver stood closes up, and leaves when the driver leaves."""
+
+    def setUp(self):
+        self.pieces = scene.lane_pieces(turn_left_road())
+        # CARLA terms, heading east along y = 0: the driver stands at x = 30 for 6 s, then pulls away at 2 m/s2.
+        xs = [30.0] * 60 + [30.0 + 0.5 * 2.0 * (0.1 * k) ** 2 for k in range(1, 80)]
+        speeds = [0.0] * 60 + [2.0 * 0.1 * k for k in range(1, 80)]
+        self.rows = [dict(ego=[x, 0.0, 0.0, v, 0.0], actors=[], lights=[]) for x, v in zip(xs, speeds)]
+        self.header = dict(dt=0.1, offset=[1.4, 0.0], route=[(float(x), 0.0) for x in np.arange(0.0, 120.0, 1.0)], seed=1)
+
+    def test_route_lookup(self):
+        line = sim.Route(self.header["route"])
+        self.assertAlmostEqual(line.station(30.3, 0.4), 30.3, places=6)
+        np.testing.assert_allclose(line.at(17.25), (17.25, 0.0, 0.0), atol=1e-6)
+        self.assertTrue(line.clear(10.0, 25.0, [["vehicle", 40.0, 0.0], ["vehicle", 18.0, 4.0]]))
+        self.assertFalse(line.clear(10.0, 25.0, [["vehicle", 18.0, 1.0]]))
+
+    def test_closes_up_then_leaves_with_the_driver(self):
+        plain = sim.training_samples(self.header, self.rows, self.pieces)[0]
+        samples, answers, indices = sim.training_samples(self.header, self.rows, self.pieces, set_back=1.0, seed=4)
+        copies = [(s, a, i) for s, a, i in zip(samples, answers, indices) if s["frame"].origin[0] < 31.3]
+        self.assertEqual(len(samples) - len(plain), len(copies))
+        self.assertGreater(len(copies), 40)
+        for sample, answer, index in copies:
+            self.assertEqual(float(sample["ego"][0]), 0.0)
+            behind = 31.4 - float(sample["frame"].origin[0])               # the driver's box centre stood at 31.4
+            self.assertTrue(3.0 - 1e-6 <= behind <= 16.0 + 1e-6)
+            world = sample["frame"].world(answer)
+            driver = np.array([self.rows[index + 5 * k]["ego"][0] + 1.4 for k in range(1, 9)])
+            self.assertTrue((world[:, 0] <= driver + 1e-3).all())           # never ahead of the driver
+            self.assertTrue((np.diff(world[:, 0]) >= -1e-4).all())
+            np.testing.assert_allclose(world[:, 1], 0.0, atol=1e-3)
+            np.testing.assert_allclose(answer[0, 0], 0.5 * sim.PULL_AWAY * 0.25, atol=1e-3)   # starts gently
+            if index < 10 and behind < 12.0:                                # the driver stays: stop where it stood
+                self.assertAlmostEqual(float(world[-1, 0]), 31.4, places=2)
+
+    def test_not_into_a_car_waiting_behind(self):
+        rows = [dict(row, actors=[["vehicle", 22.0, 0.0, 0.0, 0.0, 0.0, 2.3, 1.0, 0.0, 0.0]]) for row in self.rows]
+        got = sim.training_samples(self.header, rows, self.pieces, set_back=1.0, seed=4)[0]
+        self.assertTrue(all(float(s["frame"].origin[0]) > 31.3 for s in got))
+
+
 class Conversion(unittest.TestCase):
     def test_same_scene_described_both_ways_gives_the_same_sample(self):
         lanes = turn_left_road()

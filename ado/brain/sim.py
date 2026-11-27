@@ -279,10 +279,41 @@ RETURN = 1.0 - np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0) ** 
     3.0 - 2.0 * np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0))   # share of a nudge left after each step
 
 
+class Route:
+    """The course's centre line in CARLA terms, for placing the car at a distance along it."""
+
+    def __init__(self, points):
+        self.points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        self.along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(self.points, axis=0).T))])
+
+    def station(self, x, y):
+        """Distance along the line of the point on it nearest to (x, y)."""
+        a, ab = self.points[:-1], np.diff(self.points, axis=0)
+        t = np.clip(((np.array([x, y]) - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9), 0.0, 1.0)
+        gap = np.hypot(*(a + t[:, None] * ab - np.array([x, y])).T)
+        best = int(gap.argmin())
+        return float(self.along[best] + t[best] * (self.along[best + 1] - self.along[best]))
+
+    def at(self, station):
+        """(x, y, yaw in degrees) on the line at a distance along it."""
+        station = float(np.clip(station, 0.0, self.along[-1]))
+        index = int(np.clip(np.searchsorted(self.along, station, side="right") - 1, 0, len(self.points) - 2))
+        step = self.points[index + 1] - self.points[index]
+        return (float(np.interp(station, self.along, self.points[:, 0])),
+                float(np.interp(station, self.along, self.points[:, 1])), math.degrees(math.atan2(step[1], step[0])))
+
+    def clear(self, first, last, actors, margin=2.5):
+        """True when no recorded road user or object is within `margin` of the line between two distances along it."""
+        stations = np.arange(max(first, 0.0), max(last, 0.0) + 0.5, 1.0)
+        line = np.column_stack([np.interp(stations, self.along, self.points[:, 0]),
+                                np.interp(stations, self.along, self.points[:, 1])])
+        return all(np.hypot(*(line - np.array(actor[1:3])).T).min() > margin for actor in actors)
+
+
 PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the driver's pace
 
 
-def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=0.0):
+def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=0.0, set_back=0.0):
     """Pair each recorded tick with where the car was over the next four seconds. Returns (samples, futures, indices).
 
     keep: optional per-tick booleans; ticks marked False are left out (their later positions still count as futures).
@@ -292,11 +323,17 @@ def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=
     stalled: share of the ticks where the driver keeps going that also get a copy with the car at rest. Its answer
     follows the driver's own path, pulling away at PULL_AWAY and never getting ahead of the driver. The scene is one
     the driver drove through, so nothing in it calls for standing.
+    set_back: share of the ticks where the driver stands that also get a copy with the car at rest 3 to 16 m
+    further back along the route, when that stretch of lane is empty. Its answer closes up along the route to
+    where the driver stood and then follows the driver, never getting ahead of it. Where the driver chose to
+    stand is the lesson, so a car that stopped short learns to close up and to leave when the driver left.
     """
     stride = round(scene.FUTURE_DT / header["dt"])
     path, offset = mirror(header["route"]), header["offset"]
     centres = mirror([box_centre(*row["ego"][:3], *offset) for row in rows])
     random = np.random.default_rng(seed)
+    line = Route(header["route"])
+    seconds = scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1)
     samples, futures, indices = [], [], []
     for index in range(max(0, len(rows) - stride * scene.FUTURE_STEPS)):
         if keep is not None and not keep[index]:
@@ -309,13 +346,31 @@ def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=
         futures.append(sample["frame"].points(ahead).astype(np.float32))
         indices.append(index)
         speed = math.hypot(*rows[index]["ego"][3:5])
+        if speed < 0.5 and random.random() < set_back:
+            x, y = rows[index]["ego"][:2]
+            stood, back = line.station(x, y), random.uniform(3.0, 16.0)
+            if stood - back > 1.0 and line.clear(stood - back - 6.0, stood - 1.0, rows[index]["actors"]):
+                moved = dict(rows[index], ego=[*line.at(stood - back), 0.0, 0.0])
+                other = pack(moved, offset, pieces, path)
+                if other is not None:
+                    start = mirror([box_centre(*moved["ego"][:3], *offset)])
+                    between = mirror([line.at(s)[:2] for s in np.arange(stood - back + offset[0] + 1.0,
+                                                                         stood + offset[0] - 1.0, 1.0)])
+                    trail = centres[index:index + stride * scene.FUTURE_STEPS + 1]
+                    join = np.vstack([start, between, trail])
+                    along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(join, axis=0).T))])
+                    driver = along[len(start) + len(between) + stride::stride]        # how far the driver has got
+                    reached = np.minimum(driver, 0.5 * PULL_AWAY * seconds ** 2)
+                    answer = np.column_stack([np.interp(reached, along, join[:, 0]), np.interp(reached, along, join[:, 1])])
+                    samples.append(other)
+                    futures.append(other["frame"].points(answer).astype(np.float32))
+                    indices.append(index)
         if speed < 1.5 or np.hypot(*(ahead[-1] - centres[index])) < 4.0:
             continue
         if speed >= 2.0 and random.random() < stalled:
             trail = centres[index:index + stride * scene.FUTURE_STEPS + 1]
             along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(trail, axis=0).T))])
             if along[-1] >= 6.0:
-                seconds = scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1)
                 reached = np.minimum(along[stride::stride], 0.5 * PULL_AWAY * seconds ** 2)
                 answer = np.column_stack([np.interp(reached, along, trail[:, 0]), np.interp(reached, along, trail[:, 1])])
                 other = pack(nudged(rows[index], 0.0, 0.0, -speed), offset, pieces, path)

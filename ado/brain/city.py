@@ -119,7 +119,10 @@ def run(world, args, planner=None):
     if student:
         def observer():
             made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route)
-            return sim.Driver(planner, made["reader"])
+            driver = sim.Driver(planner, made["reader"])
+            if args.record:
+                driver = made["recorder"] = sim.Recorder(driver, made["reader"])
+            return driver
         summary, trace, _, _ = episode(world, "journey", args.seed, "ado-brain", None, range_only=True,
                                        observation_factory=observer, **common)
     else:
@@ -155,6 +158,9 @@ def pack(argv):
     parser.add_argument("--tag", default="", help="word added to the output file names, to keep sets apart")
     parser.add_argument("--drop-unhandled", type=float, nargs=2, metavar=("BEFORE_M", "AFTER_M"),
                         help="leave out ticks from this far before to this far after each encounter the driver got wrong")
+    parser.add_argument("--set-back", type=float, default=0.0,
+                        help="share of the ticks where the driver stands that also get a copy with the car at rest "
+                             "a few metres further back")
     parser.add_argument("--stalled", type=float, default=0.0,
                         help="share of the ticks where the driver keeps going that also get a copy with the car at rest")
     parser.add_argument("--nudges", type=int, default=0,
@@ -191,7 +197,7 @@ def pack(argv):
                 keep &= np.arange(len(rows)) < cut
                 note.update(kept_until_s=round(cut * header["dt"], 1))
         prefix = "val" if header["seed"] in args.val else "train"
-        extras = dict(nudges=args.nudges, stalled=args.stalled) if prefix == "train" else {}
+        extras = dict(nudges=args.nudges, stalled=args.stalled, set_back=args.set_back) if prefix == "train" else {}
         samples, futures, _ = sim.training_samples(header, rows, pieces, keep, seed=header["seed"], **extras)
         if not samples:
             report[folder.name] = dict(note, used=False)
@@ -220,6 +226,7 @@ def main(argv=None):
     parser.add_argument("--steps", type=int, default=9000)
     parser.add_argument("--port", type=int)
     parser.add_argument("--quality", default="Low")
+    parser.add_argument("--record", action="store_true", help="student: also save what the planner saw on every tick")
     parser.add_argument("--rendered", action="store_true", help="student: use a rendering server (still no cameras)")
     args = parser.parse_args(argv)
     if (args.out / "summary.json").is_file():
