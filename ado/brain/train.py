@@ -385,6 +385,10 @@ def main(argv=None):
     parser.add_argument("--idle-holds", type=float, default=1.0,
                         help="how often to draw a sample where the car stands for no reason the sample shows, "
                              "relative to any other sample (0.1 draws a tenth of them)")
+    parser.add_argument("--init", type=Path, help="start from the weights in this checkpoint.pt instead of from scratch")
+    parser.add_argument("--extra", type=Path,
+                        help="folder of further train-*.npz samples (and val-*.npz), such as drives recorded in the simulator")
+    parser.add_argument("--extra-share", type=float, default=0.3, help="share of each pass drawn from --extra")
     parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args(argv)
@@ -406,12 +410,22 @@ def main(argv=None):
            for k, v in load(args.data, "val", args.limit, val_files[0::2] if separate else None).items()}
     held = ({k: torch.from_numpy(v).to(device) for k, v in load(args.data, "val", args.limit, val_files[1::2]).items()}
             if separate else val)
+    main_count, extra_val = len(train["ego"]), None
+    if args.extra:
+        more = load(args.extra, "train")
+        train = {k: torch.cat([v, torch.from_numpy(more[k]).to(device)]) for k, v in train.items()}
+        if any(args.extra.glob("val-*.npz")):
+            extra_val = {k: torch.from_numpy(v).to(device) for k, v in load(args.extra, "val").items()}
     count = len(train["ego"])
     print(f"{count} training, {len(val['ego'])} selection and {len(held['ego'])} scoring samples on {device} "
-          f"({time.time() - started:.0f} s to load).", flush=True)
+          f"({time.time() - started:.0f} s to load)."
+          + (f" {count - main_count} of the training samples and {0 if extra_val is None else len(extra_val['ego'])} "
+             f"more scoring samples come from {args.extra}." if args.extra else ""), flush=True)
 
     model = Brain(dim=args.dim, heads=args.heads, layers=args.layers, decoder_layers=args.decoder_layers,
                   modes=args.modes).to(device)
+    if args.init:
+        model.load_state_dict(torch.load(args.init, map_location=device)["state"])
     step_model = torch.compile(model) if args.compile else model
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
@@ -433,6 +447,11 @@ def main(argv=None):
     if args.idle_holds != 1.0:
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[train_groups["hold_idle"]] = args.idle_holds
+    if count > main_count:
+        # Draw the extra samples as a fixed share of every pass, however few of them there are.
+        weights = torch.ones(count, device=device) if weights is None else weights
+        weights[main_count:] *= (args.extra_share / (1.0 - args.extra_share)
+                                 * weights[:main_count].sum() / weights[main_count:].sum())
 
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
@@ -484,10 +503,15 @@ def main(argv=None):
         min_ade = float(_ade(every, val["future"][:, None]).min(dim=1).values.mean())
         history.append(dict(epoch=epoch, loss=running / batches, val_ade=ade, val_min_ade=min_ade,
                             seconds=time.time() - tick))
+        score, note = ade, ""
+        if extra_val is not None:
+            extra_ade = float(_ade(predict(model, extra_val, amp=amp)[0], extra_val["future"]).mean())
+            history[-1]["extra_val_ade"] = extra_ade
+            score, note = 0.5 * (ade + extra_ade), f"  extra ADE {extra_ade:.3f} m"
         print(f"epoch {epoch:3d}  loss {running / batches:.4f}  val ADE {ade:.3f} m  "
-              f"best-of-{args.modes} {min_ade:.3f} m  {time.time() - tick:.1f} s", flush=True)
-        if ade < best:
-            best, best_state = ade, copy.deepcopy(model.state_dict())
+              f"best-of-{args.modes} {min_ade:.3f} m{note}  {time.time() - tick:.1f} s", flush=True)
+        if score < best:
+            best, best_state = score, copy.deepcopy(model.state_dict())
         if time.time() - probed > args.probe_minutes * 60:
             probe = obstacle_probe(model, val, amp=amp, limit=2000)
             history[-1]["probe"] = probe
@@ -514,6 +538,9 @@ def main(argv=None):
     metrics = evaluate(model, held, amp=amp)
     metrics["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
     metrics["scored_on_separate_shards"] = separate
+    if extra_val is not None:
+        metrics["extra"] = evaluate(model, extra_val, amp=amp)["model"]
+        metrics["extra"]["samples"] = len(extra_val["ego"])
 
     torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
     parity = export(model, args.out / "brain.onnx", inputs_at(val, slice(0, 32)))
@@ -524,7 +551,7 @@ def main(argv=None):
         scene=scene.VERSION, config=model.config, parameters=sum(p.numel() for p in model.parameters()),
         arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         device=torch.cuda.get_device_name(0) if amp else "cpu", torch=torch.__version__,
-        train_samples=count, train_situations=group_counts, epochs=epoch, unusable_batches=skipped, steps=step, train_seconds=time.time() - begun,
+        train_samples=count, extra_train_samples=count - main_count, train_situations=group_counts, epochs=epoch, unusable_batches=skipped, steps=step, train_seconds=time.time() - begun,
         total_seconds=time.time() - started, onnx_max_difference=parity,
         onnx_sha256=hashlib.sha256((args.out / "brain.onnx").read_bytes()).hexdigest(),
         data_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else None,

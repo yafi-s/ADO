@@ -1,0 +1,222 @@
+"""Drive the Town03 city course with either driver and grade both with one list of checks.
+
+    python -m ado.brain.city teacher --seed 211 --out <folder>
+    python -m ado.brain.city student --model <brain.onnx> --seed 212 --out <folder>
+
+`teacher` runs the v0.7 driver with its own cameras, lidar and radar, exactly as
+`ado city-drive` does, and saves what the planner would have seen on every
+tick. `student` runs the planner on simulator ground truth, camera-free.
+
+The checks are the published City Maneuvers ones (crosswalk.journey_capture).
+Two of them read v0.7's own planner state, which the planner does not have, so
+the student gets scene-side stand-ins, named in the grade:
+
+  * legal lanes: v0.7 may leave the route's lane while its planner is committed
+    to a pass and its whole body is inside the pass's two lanes. The student may
+    do so whenever its whole body is inside one of the two lane pairs v0.7 used.
+  * separate manoeuvres: v0.7 must show its "yield" phase while it waits beside
+    traffic. The student is checked on the physical order alone: it rejoined
+    after the cones before it waited behind the slow car.
+
+The check on how crowded the camera views are needs a film and is left out for
+both drivers. Neither driver is given stop signs.
+"""
+import argparse
+import json
+import time
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+
+from . import sim
+
+COURSE = dict(destination="market-loop", population_profile="city-maneuvers")
+PASSING_LANES = (((67, -2), (67, -1)), ((67, 3), (67, 2)))
+V07 = Path(__file__).resolve().parents[2] / "models/city-maneuvers/stationary-driver.json"
+
+
+def grade(summary, trace, student):
+    from crosswalk.journey import required_event_kinds
+    from crosswalk.journey_capture import _result
+    from crosswalk.maneuver_scene import score_sequence
+    result = _result(summary, required_event_kinds("Town03_Opt", barriers=True, maneuvers=True))
+    failures = list(result["failure_reasons"])
+    events = {event["kind"]: event for event in summary["events"]}
+    cones, slow = events.get("in-lane-obstruction", {}), events.get("slow-traffic", {})
+    rejoined, waited = cones.get("returned_to_route_s"), slow.get("occupied_gap_wait_s")
+    ordered = rejoined is not None and waited is not None and rejoined < waited
+    if student:
+        separate = bool(cones.get("handled") and slow.get("handled") and ordered)
+    else:
+        separate = bool(cones and slow and score_sequence(summary["events"], trace)["passed"])
+    if not separate:
+        failures.append("separate_physical_maneuvers_unconfirmed")
+    traffic = summary["background_traffic_activity"]
+    if traffic["participant_contacts"]:
+        failures.append("background_participant_contact")
+    if any(v["left_corridor"] for v in traffic["vehicles"]):
+        failures.append("background_vehicle_outside_corridor")
+    if any(v["maximum_step_m"] > 3. or v["maximum_lane_center_error_m"] > 1.75 for v in traffic["maneuver_vehicles"]):
+        failures.append("maneuver_vehicle_discontinuous_or_outside_corridor")
+    if summary["sidewalk_activity"]["missing_pedestrians"]:
+        failures.append("background_walker_missing")
+    handled = [event["kind"] for event in summary["events"] if event["handled"]]
+    return dict(passed=not failures, failure_reasons=failures, outcome=summary["outcome"],
+                duration_s=summary["duration_s"], progress_m=summary["progress_m"],
+                route_length_m=summary["route_length_m"], collisions=summary["collision_events"],
+                red_light_violations=summary["red_light_violations"], yield_violations=summary["yield_violations"],
+                encounters_handled=len(handled), encounters=len(summary["events"]),
+                unhandled=[event["kind"] for event in summary["events"] if not event["handled"]],
+                junctions_completed=sum(summary["turns_completed"].values()),
+                stand_ins=["legal lanes", "separate manoeuvres"] if student else [],
+                perception="simulator ground truth" if student else "cameras, lidar and radar")
+
+
+def _scene_class(student):
+    import carla  # noqa: F401  (the scoring below runs inside the simulator session)
+    from crosswalk.journey import JourneyScenario
+    from crosswalk.route_maneuvers import RouteManeuvers
+
+    class Course(JourneyScenario):
+        made = None
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            Course.made = self
+            if student:
+                self.tactical_lane_scoring = True       # the bus approach is scored on its two lanes, as for v0.7
+
+        def metrics(self):
+            state = super().metrics()
+            if student and state["route_departure"]:
+                for source, target in PASSING_LANES:
+                    probe = SimpleNamespace(info={"committed": True},
+                                            corridor=SimpleNamespace(source_key=source, target_key=target))
+                    if RouteManeuvers.legal_footprint(probe, self.ego, self._map):
+                        state["route_departure"] = False
+                        state["passing_footprint_in_legal_lanes"] = True
+                        break
+            return state
+    return Course
+
+
+def run(world, args, planner=None):
+    from crosswalk.drive import episode
+    student = planner is not None
+    Course = _scene_class(student)
+    scene_factory = partial(Course, barriers=True, maneuver_case=args.schedule,
+                            population_profile=COURSE["population_profile"])
+    made = {}
+    common = dict(max_steps=args.steps, destination=COURSE["destination"], run_id=args.out.name,
+                  scene_factory=scene_factory, crossing_delay=args.crossing_delay)
+    started = time.time()
+    if student:
+        def observer():
+            made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route)
+            return sim.Driver(planner, made["reader"])
+        summary, trace, _, _ = episode(world, "journey", args.seed, "ado-brain", None, range_only=True,
+                                       observation_factory=observer, **common)
+    else:
+        from crosswalk.city_drive import LoggedDriver, load_driver
+        driver, _, schema = load_driver(V07)
+        model = LoggedDriver(driver)
+
+        def observer():
+            made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route)
+            made["recorder"] = sim.Recorder(model.new_observer(), made["reader"])
+            return made["recorder"]
+        summary, trace, _, _ = episode(world, "journey", args.seed, schema, model, observation_factory=observer,
+                                       surround=True, tactical=True, **common)
+    summary.update(traffic_schedule=args.schedule, driver="planner" if student else "v0.7",
+                   wall_seconds_total=round(time.time() - started, 1))
+    return summary, trace, made
+
+
+def pack(argv):
+    """Turn graded teacher drives into planner samples: python -m ado.brain.city pack --runs DIR --out DIR --val 214"""
+    import carla
+    import numpy as np
+
+    from . import scene
+    parser = argparse.ArgumentParser(description=pack.__doc__)
+    parser.add_argument("--runs", type=Path, required=True, help="folder of teacher drives")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--val", nargs="*", type=int, default=[], help="seeds kept whole for scoring")
+    parser.add_argument("--map", type=Path, default=next(Path(__file__).resolve().parents[2].glob(
+        ".local/carla-1.0/**/Town03_Opt.xodr"), None), help="OpenDRIVE file of the course's map")
+    args = parser.parse_args(argv)
+    pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", args.map.read_text(encoding="utf8"))))
+    args.out.mkdir(parents=True, exist_ok=True)
+    report = {}
+    for folder in sorted(p for p in args.runs.iterdir() if (p / "grade.json").is_file()):
+        result = json.loads((folder / "grade.json").read_text(encoding="utf8"))
+        if not result["passed"]:
+            report[folder.name] = dict(used=False, why=result["failure_reasons"])
+            continue
+        header, rows = sim.load_recording(folder / "scenes.jsonl.gz")
+        samples, futures, _ = sim.training_samples(header, rows, pieces)
+        prefix = "val" if header["seed"] in args.val else "train"
+        target = args.out / f"{prefix}-carla-{folder.name}.npz"
+        with target.open("wb") as stream:
+            np.savez_compressed(stream, **scene.stack(samples, futures))
+        report[folder.name] = dict(used=True, split=prefix, samples=len(samples), ticks=len(rows))
+    (args.out / "manifest.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+    print("ADO_PACK " + json.dumps(report))
+    return 0
+
+
+def main(argv=None):
+    import sys
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["pack"]:
+        return pack(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("driver", choices=("teacher", "student"))
+    parser.add_argument("--model", type=Path, help="brain.onnx for the student")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=212)
+    parser.add_argument("--schedule", default="continuous")
+    parser.add_argument("--crossing-delay", type=float, default=0.5)
+    parser.add_argument("--steps", type=int, default=9000)
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--quality", default="Low")
+    parser.add_argument("--rendered", action="store_true", help="student: use a rendering server (still no cameras)")
+    args = parser.parse_args(argv)
+    if (args.out / "summary.json").is_file():
+        parser.error(f"{args.out} already holds a drive")
+    from crosswalk.experiment import write_json, write_trace
+    from crosswalk.runtime import simulator
+    student = args.driver == "student"
+    planner = None
+    if student:
+        if args.model is None:
+            parser.error("the student needs --model")
+        from .runtime import Planner
+        planner = Planner(args.model)
+    port = args.port or (2568 if student else 2468)
+    options = dict(physics_only=True) if student and not args.rendered else dict(quality=args.quality)
+    args.out.mkdir(parents=True, exist_ok=True)
+    with simulator(port, map_name="Town03_Opt", **options) as world:
+        summary, trace, made = run(world, args, planner)
+    write_trace(args.out / "trace.jsonl.gz", trace)
+    if "recorder" in made:
+        if len(made["recorder"].rows) != len(trace):
+            raise RuntimeError(f"{len(made['recorder'].rows)} recorded scenes for {len(trace)} scored frames")
+        made["recorder"].save(args.out / "scenes.jsonl.gz", seed=args.seed, schedule=args.schedule,
+                              crossing_delay=args.crossing_delay)
+    full = args.steps >= 9000
+    result = grade(summary, trace, student) if full or summary["outcome"] != "timeout" else None
+    summary["ego_front_m"] = round(made["reader"].front, 3)
+    write_json(args.out / "summary.json", summary)
+    if result is not None:
+        write_json(args.out / "grade.json", result)
+    handled = sum(event["handled"] for event in summary["events"])
+    print(f"ADO_CITY {args.driver} seed {args.seed}: {summary['outcome']} at {summary['progress_m']:.1f} of "
+          f"{summary['route_length_m']:.1f} m in {summary['duration_s']:.1f} s, {handled}/{len(summary['events'])} "
+          f"encounters handled, wall {summary['wall_seconds_total']} s"
+          + (f", passed={result['passed']} {result['failure_reasons']}" if result else ""), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

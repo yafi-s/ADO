@@ -252,14 +252,17 @@ def pack_lanes(pieces, frame):
 
 
 def pack_agents(rows, frame):
-    """rows: world (kind, x, y, heading, vx, vy, length, width). Nearest AGENTS within range."""
+    """rows: world (kind, x, y, heading, vx, vy, length, width). Nearest AGENTS within range.
+
+    A kind outside KINDS (a cone, a barrier board) is kept as a box with none of the three kind flags set.
+    """
     out = np.zeros(ARRAYS["agents"][0], np.float32)
     mask = np.zeros(AGENTS, bool)
     rows = list(rows)
     if not rows:
         return out, mask
     numeric = np.array([r[1:] for r in rows], dtype=np.float64)
-    kinds = np.array([KINDS.index(r[0]) for r in rows])
+    kinds = np.array([KINDS.index(r[0]) if r[0] in KINDS else -1 for r in rows])
     ok = np.isfinite(numeric).all(axis=1)
     numeric, kinds = numeric[ok], kinds[ok]
     xy = frame.points(numeric[:, :2])
@@ -272,7 +275,8 @@ def pack_agents(rows, frame):
     out[:n, 2], out[:n, 3] = np.cos(heading), np.sin(heading)
     out[:n, 4:6] = frame.vectors(numeric[order, 3:5])
     out[:n, 6:8] = numeric[order, 5:7]
-    out[np.arange(n), 8 + kinds[order]] = 1.0
+    known = kinds[order] >= 0
+    out[np.arange(n)[known], 8 + kinds[order][known]] = 1.0
     mask[:n] = True
     return out, mask
 

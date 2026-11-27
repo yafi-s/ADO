@@ -13,6 +13,8 @@ Everything in the first half takes plain numbers in CARLA's own convention
 (left-handed, +y right, yaw in degrees) and converts once, so it can be tested
 without the simulator. NumPy only; `carla` is never imported.
 """
+import gzip
+import json
 import math
 
 import numpy as np
@@ -103,51 +105,66 @@ def actor_kind(type_id, wheels=4):
         return "pedestrian"
     if type_id.startswith("vehicle."):
         return "cyclist" if int(wheels) == 2 and any(name in type_id for name in BICYCLES) else "vehicle"
+    if type_id.startswith("static.prop."):
+        return "object"                 # a cone or a barrier board: a box with no kind
     return None
 
 
+def pack(raw, offset, pieces, path):
+    """One tick as SceneReader.raw() wrote it (CARLA numbers) -> a planner sample, or None off the route."""
+    x, y, yaw, vx, vy = raw["ego"]
+    frame = ego_frame(x, y, yaw, *offset)
+    return build_sample(frame, math.hypot(vx, vy), [agent_row(*row) for row in raw["actors"]], raw["lights"], pieces, path)
+
+
 class SceneReader:
-    """Reads the live world into planner samples. This is the only part that touches simulator objects."""
+    """Reads the live world. This is the only part that touches simulator objects."""
+    REACH = 100.0
 
     def __init__(self, world, ego, route, road_map=None):
         self.world, self.ego = world, ego
+        self.map_name = (road_map or world.get_map()).name.rsplit("/", 1)[-1]
         self.pieces = scene.lane_pieces(lanes_from_map(road_map or world.get_map()))
-        self.path = mirror([(p.x, p.y) for p in route])
+        self.route = [(round(p.x, 3), round(p.y, 3)) for p in route]
+        self.path = mirror(self.route)
         self.lights = []
         for light in world.get_actors().filter("traffic.traffic_light"):
-            stops = [(w.transform.location.x, w.transform.location.y) for w in light.get_stop_waypoints()]
+            stops = [(round(w.transform.location.x, 3), round(w.transform.location.y, 3))
+                     for w in light.get_stop_waypoints()]
             if stops:
                 self.lights.append((light, stops))
         box = ego.bounding_box
         self.offset = (box.location.x, box.location.y)
         self.front = box.extent.x          # box centre to front bumper; compare with EGO_FRONT_TRAINED
 
-    def agents(self):
-        rows = []
+    def raw(self):
+        """Everything the planner's sample is built from, as plain CARLA numbers that can be saved and repacked."""
+        pose, velocity = self.ego.get_transform(), self.ego.get_velocity()
+        here = pose.location
+        actors = []
         for actor in self.world.get_actors():
-            if actor.id == self.ego.id:
-                continue
+            if actor.id == self.ego.id or getattr(actor, "parent", None) is not None:
+                continue                # the ego itself, and anything mounted on a vehicle
             kind = actor_kind(actor.type_id, actor.attributes.get("number_of_wheels", 4))
             if kind is None:
                 continue
-            pose, box, velocity = actor.get_transform(), actor.bounding_box, actor.get_velocity()
-            rows.append(agent_row(kind, pose.location.x, pose.location.y, pose.rotation.yaw, velocity.x, velocity.y,
-                                  box.extent.x, box.extent.y, box.location.x, box.location.y))
-        return rows
-
-    def signals(self):
-        out = []
+            at = actor.get_transform()
+            if math.hypot(at.location.x - here.x, at.location.y - here.y) > self.REACH:
+                continue
+            box, speed = actor.bounding_box, actor.get_velocity()
+            actors.append([kind, *(round(v, 3) for v in (
+                at.location.x, at.location.y, at.rotation.yaw, speed.x, speed.y,
+                box.extent.x, box.extent.y, box.location.x, box.location.y))])
+        lights = []
         for light, stops in self.lights:
             name = LIGHTS.get(str(light.get_state()).rsplit(".", 1)[-1])
             if name:
-                out.extend((name, x, y) for x, y in stops)
-        return out
+                lights.extend([name, x, y] for x, y in stops if math.hypot(x - here.x, y - here.y) <= self.REACH)
+        return dict(ego=[round(v, 3) for v in (here.x, here.y, pose.rotation.yaw, velocity.x, velocity.y)],
+                    actors=actors, lights=lights)
 
     def sample(self):
-        pose, velocity = self.ego.get_transform(), self.ego.get_velocity()
-        frame = ego_frame(pose.location.x, pose.location.y, pose.rotation.yaw, *self.offset)
-        speed = math.hypot(velocity.x, velocity.y)
-        return build_sample(frame, speed, self.agents(), self.signals(), self.pieces, self.path)
+        return pack(self.raw(), self.offset, self.pieces, self.path)
 
 
 class Follower:
@@ -207,21 +224,15 @@ class Driver:
 
 
 class Recorder:
-    """Wraps another driver's observer and notes the planner's view of the scene on every tick.
+    """Wraps another driver's observer and notes what the planner would have seen on every tick.
 
-    The wrapped driver still does all the driving. Afterwards `samples()` pairs
-    each scene with where that driver actually took the car over the next four
-    seconds, which is the planner's training target.
+    The wrapped driver still does all the driving. The raw rows are saved, so
+    how they become planner samples can change without driving again.
     """
 
-    def __init__(self, inner, reader, dt=0.1):
-        self._inner, self._reader, self._dt = inner, reader, dt
+    def __init__(self, inner, reader):
+        self._inner, self._reader = inner, reader
         self.rows = []
-
-    def _note(self):
-        pose = self._reader.ego.get_transform()
-        centre = box_centre(pose.location.x, pose.location.y, pose.rotation.yaw, *self._reader.offset)
-        self.rows.append((self._reader.sample(), (centre[0], -centre[1])))
 
     def __getattr__(self, name):
         value = getattr(self._inner, name)
@@ -229,19 +240,43 @@ class Recorder:
             return value
 
         def noted(*args, **kwargs):
-            self._note()
+            self.rows.append(self._reader.raw())
             return value(*args, **kwargs)
         return noted
 
-    def samples(self):
-        """(samples, futures) for every tick that has four more seconds of driving after it."""
-        stride = round(scene.FUTURE_DT / self._dt)
-        centres = np.array([centre for _, centre in self.rows], dtype=np.float64).reshape(-1, 2)
-        samples, futures = [], []
-        for index, (sample, _) in enumerate(self.rows[:max(0, len(self.rows) - stride * scene.FUTURE_STEPS)]):
-            if sample is None:
-                continue
-            ahead = centres[index + stride:index + stride * scene.FUTURE_STEPS + 1:stride]
-            samples.append(sample)
-            futures.append(sample["frame"].points(ahead).astype(np.float32))
-        return samples, futures
+    def save(self, path, dt=0.1, **header):
+        reader = self._reader
+        first = dict(header, map=reader.map_name, dt=dt, offset=list(reader.offset), route=reader.route,
+                     scene=scene.VERSION)
+        with gzip.open(path, "wt", encoding="utf8") as stream:
+            for row in (first, *self.rows):
+                stream.write(json.dumps(row))
+                stream.write(chr(10))
+
+
+def load_recording(path):
+    with gzip.open(path, "rt", encoding="utf8") as stream:
+        header = json.loads(next(stream))
+        return header, [json.loads(line) for line in stream]
+
+
+def training_samples(header, rows, pieces, keep=None):
+    """Pair each recorded tick with where the car was over the next four seconds. Returns (samples, futures, indices).
+
+    keep: optional per-tick booleans; ticks marked False are left out (their later positions still count as futures).
+    """
+    stride = round(scene.FUTURE_DT / header["dt"])
+    path, offset = mirror(header["route"]), header["offset"]
+    centres = mirror([box_centre(*row["ego"][:3], *offset) for row in rows])
+    samples, futures, indices = [], [], []
+    for index in range(max(0, len(rows) - stride * scene.FUTURE_STEPS)):
+        if keep is not None and not keep[index]:
+            continue
+        sample = pack(rows[index], offset, pieces, path)
+        if sample is None:
+            continue
+        ahead = centres[index + stride:index + stride * scene.FUTURE_STEPS + 1:stride]
+        samples.append(sample)
+        futures.append(sample["frame"].points(ahead).astype(np.float32))
+        indices.append(index)
+    return samples, futures, indices
