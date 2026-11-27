@@ -363,6 +363,34 @@ class BrainColabTests(unittest.TestCase):
         code, out, err = self.main("watch", "--name", "bad name; rm -rf /")
         self.assertNotEqual(code, 0)
 
+    def test_guard_copies_run_files_home_and_keeps_the_kernel_busy(self):
+        import ast
+        self.record_session()
+        ast.parse(cb.keepalive_script(["a", "b"]))
+        folder = "content/brain-runs/big"
+        rounds = iter(["pid\ntrain.log\ncheckpoint.pt\n", "pid\ntrain.log\ncheckpoint.pt\nmetrics.json\nbrain.onnx\n"])
+        real_run = self.fake.run
+
+        def run(cmd, **kwargs):
+            args = [str(c) for c in cmd][1:]
+            if args[0] == "ls":
+                self.fake.listings[folder] = next(rounds)
+            return real_run(cmd, **kwargs)
+        self.fake.run = run
+        for name, body in (("train.log", b"epoch   3  loss 1.0\n"), ("checkpoint.pt", b"weights"),
+                           ("metrics.json", b"{}"), ("brain.onnx", b"onnx")):
+            self.fake.remote_files[f"/content/brain-runs/big/{name}"] = body
+        with patch.object(cb.time, "sleep", lambda seconds: None):
+            code, out, err = self.main("guard", "--names", "big", "--interval", "1")
+        self.assertEqual(code, 0, err)
+        target = self.private / "runs" / "big"
+        self.assertEqual((target / "checkpoint.pt").read_bytes(), b"weights")
+        self.assertEqual((target / "brain.onnx").read_bytes(), b"onnx")
+        self.assertTrue((target / "NOTICE.md").is_file())
+        self.assertIn("epoch 3 loss 1.0", out)
+        self.assertIn("big: finished", out)
+        self.assertIn("exec", self.fake.subs())                   # an idle kernel got a keep-alive cell
+
     def test_extract_in_parts_issues_a_grant_per_batch(self):
         self.record_session()
         self.fake.exec_output["ado_extract.py"] = self.extract_ok_output

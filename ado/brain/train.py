@@ -80,6 +80,69 @@ def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
     return out, move(future, True)
 
 
+EGO_FRONT, STAND_OFF = 2.4, 3.0      # ego centre to front bumper, and the gap to leave, in metres
+
+
+def _along(path, station):
+    """Points at arc length `station` (N,) or (N, K) along polylines `path` (N, P, 2); held at the end if longer."""
+    lengths = (path[:, 1:] - path[:, :-1]).norm(dim=-1)
+    cumulative = torch.cat([torch.zeros_like(lengths[:, :1]), lengths.cumsum(dim=1)], dim=1)
+    single = station.dim() == 1
+    wanted = (station[:, None] if single else station).clamp_min(0)
+    wanted = torch.minimum(wanted, cumulative[:, -1:])
+    index = (torch.searchsorted(cumulative.contiguous(), wanted.contiguous(), right=True) - 1).clamp(0, lengths.shape[1] - 1)
+    start = torch.gather(cumulative, 1, index)
+    span = torch.gather(lengths, 1, index).clamp_min(1e-4)
+    first = torch.gather(path, 1, index[..., None].expand(-1, -1, 2))
+    second = torch.gather(path, 1, (index + 1)[..., None].expand(-1, -1, 2))
+    points = first + ((wanted - start) / span)[..., None] * (second - first)
+    direction = torch.nn.functional.normalize(second - first, dim=-1)
+    return (points[:, 0], direction[:, 0]) if single else (points, direction)
+
+
+def add_obstacles(inputs, future, on_route=0.15, beside=0.10):
+    """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
+
+    Recorded drivers brake early, so the data hardly ever shows a car arriving
+    at a stopped object at speed. For a share of samples an object is placed on
+    the route 6 to 45 m ahead and the target is the recorded path, cut off where
+    the car would be a stand-off short of the object. This part of the target is
+    designed, not recorded. For another share the object is placed in the next
+    lane and the target is left alone, so nearby objects off the route are not
+    taught as a reason to slow.
+    """
+    count, device = future.shape[0], future.device
+    draw = torch.rand(count, device=device)
+    blocked = draw < on_route
+    touched = draw < on_route + beside
+    rows = torch.arange(count, device=device)
+    route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
+    distance = 6.0 + 39.0 * torch.rand(count, device=device)
+    point, direction = _along(route, distance)
+    normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+    side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
+    lateral = torch.where(blocked, torch.rand(count, device=device) - 0.5,
+                          side * (3.2 + 1.3 * torch.rand(count, device=device)))
+    walker = torch.rand(count, device=device) < 0.3
+    row = torch.zeros(count, scene.AGENT_FEATURES, device=device)
+    row[:, 0:2] = point + lateral[:, None] * normal
+    row[:, 2:4] = direction
+    row[:, 6] = torch.where(walker, 0.8, 4.6)
+    row[:, 7] = torch.where(walker, 0.8, 2.0)
+    row[rows, torch.where(walker, 9, 8)] = 1.0
+
+    agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+    agents[touched, -1] = row[touched].to(agents.dtype)       # the last slot holds the farthest road user, if any
+    mask[touched, -1] = True
+    out = dict(inputs, agents=agents, agent_mask=mask)
+
+    limit = (distance - torch.where(walker, 0.4, 2.3) - EGO_FRONT - STAND_OFF).clamp_min(0)
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    held, _ = _along(logged, torch.minimum(travelled, limit[:, None]))
+    return out, torch.where(blocked[:, None, None], held, future)
+
+
 @torch.no_grad()
 def predict(model, data, drop=(), batch=4096, amp=False):
     """Top-scored path and all candidate paths for every sample. `drop` hides whole input groups."""
@@ -147,7 +210,10 @@ def situations(data):
         "yield": slowing & lead & ~signal,                 # slows hard behind a road user, no light or sign involved
         "signal": slowing & signal,                        # slows hard for a red or yellow light or a stop sign
     }
+    # Standing still with nothing in the sample to explain it: no stop signal and no road user on the route.
+    groups["hold_unexplained"] = groups["hold"] & ~signal & ~lead
     groups["cruise"] = ~(groups["launch"] | groups["hold"] | groups["brake"] | groups["yield"] | groups["signal"])
+    groups["launch_clear"] = groups["launch"] & ~lead      # pulls away with nothing ahead on the route
     return groups, speed
 
 
@@ -159,7 +225,8 @@ def evaluate(model, data, amp=False):
         moved = top[:, -1].norm(dim=-1)
         ending = (top[:, -1] - top[:, -2]).norm(dim=-1) / scene.FUTURE_DT
         slows = ending < 0.5 * speed + 1.0
-        rates = {"launch": moved > 1.5, "hold": moved < 1.0, "brake": ending < 2.0, "yield": slows, "signal": slows}
+        rates = {"launch": moved > 1.5, "launch_clear": moved > 1.5, "hold": moved < 1.0,
+                 "hold_unexplained": moved < 1.0, "brake": ending < 2.0, "yield": slows, "signal": slows}
         return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
                 for name, mask in groups.items() if name in rates}
 
@@ -203,11 +270,13 @@ def obstacle_probe(model, data, amp=False, limit=4000):
     direction = torch.nn.functional.normalize(onward - point, dim=-1)
     distance = point.norm(dim=-1)
 
-    def plans(kind, length, width):
+    normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+
+    def plans(kind, length, width, offset=0.0):
         probe = {name: value.clone() for name, value in base.items()}
         if kind is not None:
             row = torch.zeros(len(index), scene.AGENT_FEATURES, device=index.device)
-            row[:, 0:2], row[:, 2:4] = point, direction
+            row[:, 0:2], row[:, 2:4] = point + offset * normal, direction
             row[:, 6], row[:, 7], row[:, 8 + scene.KINDS.index(kind)] = length, width, 1.0
             probe["agents"][:, -1] = row.to(probe["agents"].dtype)      # token order carries no meaning
             probe["agent_mask"][:, -1] = True
@@ -229,6 +298,10 @@ def obstacle_probe(model, data, amp=False, limit=4000):
         result["by_speed_" + label] = {band: (float(stops[mask].float().mean()) if mask.any() else None)
                                        for band, mask in bands.items()}
     result["band_samples"] = {band: int(mask.sum()) for band, mask in bands.items()}
+    # A stopped car one lane to the side is no reason to stop. This check is not something training inserts on the route.
+    beside, _ = plans("vehicle", 4.6, 2.0, offset=3.6)
+    result["stops_for_car_in_next_lane"] = float((beside < limit_m).float().mean())
+    result["planned_travel_ratio_car_in_next_lane"] = float(beside.mean() / clear.mean().clamp_min(1e-6))
     return result
 
 
@@ -282,6 +355,9 @@ def main(argv=None):
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--decoder-layers", type=int, default=2)
     parser.add_argument("--probe-minutes", type=float, default=3.0, help="how often to log the obstacle probe")
+    parser.add_argument("--obstacles", type=float, default=0.0,
+                        help="share of training samples given a made-up stationary object on the route "
+                             "(two thirds as many more get one in the next lane)")
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
@@ -352,6 +428,8 @@ def main(argv=None):
                 group["lr"] = rate
             index = order[start:start + args.batch]
             inputs, future = inputs_at(train, index), train["future"][index]
+            if args.obstacles > 0:
+                inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3)
             if not args.no_augment:
                 inputs, future = perturb(inputs, future)
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
@@ -383,9 +461,16 @@ def main(argv=None):
             print("  obstacle probe: " + json.dumps({k: round(v, 3) for k, v in probe.items()
                                                     if isinstance(v, float)}), flush=True)
             probed = time.time()
-        if time.time() - saved > 300:       # keep something if the session dies mid-run
+        if time.time() - saved > 300:       # keep something scoreable if the session dies mid-run
             torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
             (args.out / "progress.json").write_text(json.dumps(history) + "\n", encoding="utf8")
+            current = copy.deepcopy(model.state_dict())
+            model.load_state_dict(best_state)
+            interim = evaluate(model, held, amp=amp)
+            interim["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
+            interim.update(epoch=epoch, minutes=(time.time() - begun) / 60, selection_ade=best)
+            model.load_state_dict(current)
+            (args.out / "checkpoint-metrics.json").write_text(json.dumps(interim, indent=2) + "\n", encoding="utf8")
             saved = time.time()
         if not budget and step >= total_steps:
             done = True

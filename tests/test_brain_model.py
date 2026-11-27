@@ -93,6 +93,42 @@ class Planner(unittest.TestCase):
         self.assertTrue((moved["agents"][~inputs["agent_mask"]] == 0).all())     # padding stays empty
         self.assertGreater(float((moved_future - future).abs().max()), 0.05)
 
+    def test_made_up_obstacles_cut_the_target_short_of_the_object(self):
+        from ado.brain.train import EGO_FRONT, STAND_OFF, _along, add_obstacles
+        # Arc-length lookup on an L-shaped path.
+        path = torch.tensor([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]])
+        point, direction = _along(path, torch.tensor([15.0]))
+        torch.testing.assert_close(point, torch.tensor([[10.0, 5.0]]), atol=1e-4, rtol=0)
+        torch.testing.assert_close(direction, torch.tensor([[0.0, 1.0]]), atol=1e-4, rtol=0)
+        torch.testing.assert_close(_along(path, torch.tensor([99.0]))[0], torch.tensor([[10.0, 10.0]]), atol=1e-4, rtol=0)
+
+        count = 400
+        route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
+        inputs = {"route": route.expand(count, -1, -1).clone(),
+                  "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([10.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()   # 10 m/s
+        torch.manual_seed(5)
+        out, target = add_obstacles(inputs, future, on_route=0.5, beside=0.3)
+        placed = out["agent_mask"][:, -1]
+        obstacle = out["agents"][:, -1]
+        blocked = placed & (obstacle[:, 1].abs() < 1.0)
+        beside = placed & (obstacle[:, 1].abs() > 3.0)
+        self.assertGreater(int(blocked.sum()), 100)
+        self.assertGreater(int(beside.sum()), 50)
+        self.assertEqual(int((blocked | beside).sum()), int(placed.sum()))
+        # On the route: the car ends a stand-off short of the object and never beyond the recorded path.
+        half = torch.where(obstacle[:, 9] > 0, 0.4, 2.3)
+        limit = (obstacle[:, 0] - half - EGO_FRONT - STAND_OFF).clamp_min(0)
+        expected = torch.minimum(future[:, -1, 0], limit)
+        torch.testing.assert_close(target[blocked, -1, 0], expected[blocked], atol=0.6, rtol=0)   # object sits within 0.5 m of the route centre
+        self.assertTrue((target[blocked, :, 0] <= future[blocked, :, 0] + 1e-4).all())
+        self.assertTrue((target[blocked, 1:, 0] >= target[blocked, :-1, 0] - 1e-4).all())          # never reverses
+        # Beside the route and untouched samples: the recorded target is unchanged.
+        torch.testing.assert_close(target[~blocked], future[~blocked])
+        self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
+
     def test_training_learns_the_rule_exports_and_runs(self):
         from ado.brain import train
         from ado.brain.runtime import Planner as Runtime
@@ -103,7 +139,7 @@ class Planner(unittest.TestCase):
             np.savez_compressed(data / "val-00000.npz", **synthetic(600, 11))
             np.savez_compressed(data / "val-00001.npz", **synthetic(600, 13))
             train.main(["--data", str(data), "--out", str(out), "--epochs", "25", "--batch", "256",
-                        "--dim", "64", "--layers", "2", "--device", "cpu", "--emphasis", "3"])
+                        "--dim", "64", "--layers", "2", "--device", "cpu", "--emphasis", "3", "--obstacles", "0.15"])
             report = json.loads((out / "metrics.json").read_text())
             scores = report["validation"]
             self.assertLess(scores["model"]["ade"], 0.5 * scores["constant_speed"]["ade"])

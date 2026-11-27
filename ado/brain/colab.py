@@ -336,6 +336,38 @@ print('ADO_STATE ' + _state, flush=True)
     return script
 
 
+def keepalive_script(runs):
+    """A cell that stays busy while any of the detached runs is alive.
+
+    Colab reclaimed a session whose jobs were detached and whose kernel sat idle.
+    """
+    spec = {"dirs": [f"{REMOTE_RUNS}/{validate_run_name(run) or run}" for run in runs]}
+    script = "import json\n_ADO_SPEC = " + _embed(spec) + """
+from pathlib import Path
+import time
+
+
+def _ado_alive(folder):
+    try:
+        stat = Path('/proc/%d/stat' % int((Path(folder) / 'pid').read_text())).read_text()
+        return stat.rsplit(')', 1)[1].split()[0] != 'Z'
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+while any(_ado_alive(folder) for folder in _ADO_SPEC['dirs']):
+    print('ADO_KEEPALIVE', flush=True)
+    time.sleep(60)
+print('ADO_KEEPALIVE_DONE', flush=True)
+"""
+    script.encode("ascii")
+    return script
+
+
+GUARD_PROGRESS = ("train.log", "progress.json", "checkpoint.pt", "checkpoint-metrics.json")
+GUARD_FINAL = ("metrics.json", "brain.onnx")
+
+
 def extract_argv(train_shards, val_shards, samples_per_scenario=None, part=None):
     argv = ["-m", "ado.brain.womd", "--out", REMOTE_DATA, "--train-shards", str(train_shards),
             "--val-shards", str(val_shards), "--grant", GRANT_PATH]
@@ -359,6 +391,15 @@ def train_argv(run, minutes=None, epochs=None, extra=""):
         except ValueError:
             raise ColabError("Could not parse --extra (unbalanced quotes?).") from None
     return argv
+
+
+def _last_epoch(log):
+    """The most recent `epoch ...` line of a copied training log, or a short placeholder."""
+    try:
+        lines = [line for line in log.read_text(encoding="utf8", errors="replace").splitlines() if line.startswith("epoch")]
+    except OSError:
+        return "no log yet"
+    return " ".join(lines[-1].split()) if lines else "starting"
 
 
 def find_marker(lines, prefix):
@@ -735,6 +776,71 @@ class Runner:
             raise ColabError(f"Could not read the state of run {run} (colab exit {code}).")
         return status
 
+    def guard(self, runs, interval=240):
+        """Stay with detached runs until they finish: keep the kernel busy and copy their files home.
+
+        Uses only `status`, `ls` and `download`, which have been reliable, plus one fire-and-forget
+        keep-alive cell. If the session is lost, the latest checkpoints and scores are already local.
+        """
+        for run in runs:
+            validate_run_name(run)
+        if self.dry:
+            self.say("(dry run) would poll status, copy run files and keep one cell busy until the runs finish.")
+            return
+        state = self.session()
+        name = state["name"]
+        keeper, finished, scratch = None, set(), Path(tempfile.mkdtemp(prefix="ado-keepalive-"))
+        try:
+            while True:
+                try:
+                    status = self.colab.run(["status", "-s", name], timeout=60)
+                except ColabError:
+                    status = ""
+                if f"Session '{name}' not found." in status:
+                    raise ColabError(f"Session {name} is gone. Files copied so far are under {self.private / 'runs'}.")
+                busy = "Status: BUSY" in status
+                notes = []
+                for run in runs:
+                    try:
+                        listing = self.colab.run(["ls", "-s", name, f"{REMOTE_RUNS.lstrip('/')}/{run}"], timeout=60).split()
+                    except ColabError:
+                        listing = []
+                    done = "metrics.json" in listing
+                    target = self.private / "runs" / run
+                    target.mkdir(parents=True, exist_ok=True)
+                    for filename in GUARD_PROGRESS + (GUARD_FINAL if done else ()):
+                        if filename in listing:
+                            self._fetch(name, f"{REMOTE_RUNS}/{run}/{filename}", target / filename)
+                    if done and run not in finished:
+                        finished.add(run)
+                        for licence in LICENSE_FILES:
+                            shutil.copy2(self.repo_root / licence, target / Path(licence).name)
+                    notes.append(f"{run}: {'finished' if done else _last_epoch(target / 'train.log')}")
+                self.say(time.strftime("%H:%M:%S") + f" kernel {'busy' if busy else 'idle'} | " + " | ".join(notes))
+                if finished == set(runs):
+                    return
+                if not busy:
+                    if keeper is not None:
+                        keeper.kill()
+                    path = scratch / "ado_keepalive.py"
+                    path.write_text(keepalive_script(runs), encoding="ascii", newline="\n")
+                    keeper = subprocess.Popen([self.colab.exe, "exec", "-s", name, "-f", str(path), "--timeout", "0"],
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL, env=_child_env())
+                time.sleep(interval)
+        finally:
+            if keeper is not None:
+                keeper.kill()
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def _fetch(self, name, remote, local):
+        pending = local.with_name(local.name + ".part")
+        try:
+            self.colab.run(["download", "-s", name, remote, str(pending)], timeout=600)
+            pending.replace(local)
+        except (ColabError, OSError):
+            pending.unlink(missing_ok=True)       # try again at the next round
+
     def _has_metrics(self, state, run):
         try:
             listing = self.colab.run(["ls", "-s", state["name"], f"{REMOTE_RUNS.lstrip('/')}/{run}"], timeout=60)
@@ -861,6 +967,9 @@ def build_parser():
     train.add_argument("--epochs", type=_positive_int)
     train.add_argument("--extra", default="", help="Extra train flags, split with shlex")
     train.add_argument("--detach", action="store_true", help="Start the run and return; follow it with watch")
+    guard = sub.add_parser("guard", help="Stay with detached runs: keep the session busy and copy files home")
+    guard.add_argument("--names", nargs="+", required=True)
+    guard.add_argument("--interval", type=_positive_int, default=240)
     watch = sub.add_parser("watch", help="Show the log tail and state of a detached run")
     watch.add_argument("--name", required=True)
     watch.add_argument("--lines", type=_positive_int, default=12)
@@ -895,6 +1004,8 @@ def main(argv=None, repo_root=REPO_ROOT):
             if minutes is not None and minutes.is_integer():
                 minutes = int(minutes)
             runner.train(args.name, minutes, args.epochs, args.extra, args.detach)
+        elif args.command == "guard":
+            runner.guard(args.names, args.interval)
         elif args.command == "watch":
             print("state: " + str(runner.watch(args.name, args.lines)))
         elif args.command == "pull":
