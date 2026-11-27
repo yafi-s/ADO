@@ -1,0 +1,127 @@
+"""Smoke test of the planner on a synthetic rule: stop for a red light on the route, else keep going.
+
+Needs PyTorch, onnx and onnxruntime, which the simulator environment does not
+install. The test is skipped there and runs wherever training runs.
+"""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import torch
+    import onnx  # noqa: F401
+    import onnxruntime  # noqa: F401
+except ImportError:
+    torch = None
+
+from ado.brain import scene
+
+
+def synthetic(count, seed):
+    """Straight road. Half the samples have a red stop point on the route; the car must stop 4 m short of it."""
+    rng = np.random.default_rng(seed)
+    lanes = {1: (scene.resample(np.column_stack([np.linspace(-30, 150, 361), np.zeros(361)]), 2.0), ())}
+    pieces = scene.lane_pieces(lanes)
+    frame = scene.Frame(0, 0, 0)
+    route = scene.route_from_path(lanes[1][0], frame)
+    times = scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1)
+    samples, futures = [], []
+    for _ in range(count):
+        speed = rng.uniform(0, 10)
+        controls, agents = [], []
+        if rng.random() < 0.5:
+            agents.append(("vehicle", rng.uniform(5, 60), rng.choice([-3.5, 3.5]), 0, rng.uniform(0, 8), 0, 4.5, 2.0))
+        if rng.random() < 0.5:
+            stop = rng.uniform(8, 45)
+            controls.append(("red", stop, 0))
+            room = max(stop - 4.0, 0.0)
+            # Constant deceleration that stops in `room` metres, capped at the distance the speed allows.
+            if speed > 0.1 and room > 0:
+                decel = speed ** 2 / (2 * room)
+                travelled = np.where(times < speed / decel, speed * times - 0.5 * decel * times ** 2, room)
+            else:
+                travelled = np.zeros_like(times)
+        else:
+            if rng.random() < 0.3:
+                controls.append(("green", rng.uniform(8, 45), 0))
+            target = 8.0
+            reach = np.clip(target - speed, -3.0 * times, 1.5 * times)       # accelerate or slow towards 8 m/s
+            travelled = np.cumsum((speed + reach) * scene.FUTURE_DT)
+        samples.append(scene.make_sample(speed, frame, agents, pieces, controls, route))
+        futures.append(np.column_stack([travelled, np.zeros_like(travelled)]))
+    return scene.stack(samples, futures)
+
+
+@unittest.skipIf(torch is None, "PyTorch, onnx and onnxruntime are only installed where training runs")
+class Planner(unittest.TestCase):
+    def test_model_shapes_and_loss(self):
+        from ado.brain.model import Brain, INPUTS, planning_loss
+        data = synthetic(8, 0)
+        inputs = {n: torch.from_numpy(data[n]) if data[n].dtype == bool else torch.from_numpy(data[n]).float()
+                  for n in INPUTS}
+        model = Brain(dim=32, layers=1, decoder_layers=1)
+        paths, logits = model(**inputs)
+        self.assertEqual(tuple(paths.shape), (8, 6, scene.FUTURE_STEPS, 2))
+        self.assertEqual(tuple(logits.shape), (8, 6))
+        loss, _, _ = planning_loss(paths, logits, torch.from_numpy(data["future"]))
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        # With every optional token hidden the network must still produce finite paths.
+        for name in ("agent_mask", "lane_mask", "control_mask"):
+            inputs[name] = torch.zeros_like(inputs[name])
+        self.assertTrue(torch.isfinite(model(**inputs)[0]).all())
+
+    def test_perturbation_is_a_rigid_move(self):
+        from ado.brain.train import perturb
+        data = synthetic(64, 1)
+        inputs = {n: torch.from_numpy(data[n]) if data[n].dtype == bool else torch.from_numpy(data[n]).float()
+                  for n in ("agents", "agent_mask", "lanes", "lane_mask", "controls", "control_mask", "route", "ego")}
+        future = torch.from_numpy(data["future"])
+        torch.manual_seed(3)
+        moved, moved_future = perturb(inputs, future, share=1.0)
+        # Distances between the first agent and the last route point are unchanged by a rigid move.
+        has_agent = inputs["agent_mask"][:, 0]
+        before = (inputs["agents"][:, 0, :2] - inputs["route"][:, -1]).norm(dim=-1)[has_agent]
+        after = (moved["agents"][:, 0, :2] - moved["route"][:, -1]).norm(dim=-1)[has_agent]
+        torch.testing.assert_close(before, after, atol=1e-3, rtol=0)
+        steps_before = (future[:, 1:] - future[:, :-1]).norm(dim=-1)
+        steps_after = (moved_future[:, 1:] - moved_future[:, :-1]).norm(dim=-1)
+        torch.testing.assert_close(steps_before, steps_after, atol=1e-3, rtol=0)
+        self.assertTrue((moved["agents"][~inputs["agent_mask"]] == 0).all())     # padding stays empty
+        self.assertGreater(float((moved_future - future).abs().max()), 0.05)
+
+    def test_training_learns_the_rule_exports_and_runs(self):
+        from ado.brain import train
+        from ado.brain.runtime import Planner as Runtime
+        with tempfile.TemporaryDirectory() as folder:
+            data, out = Path(folder) / "data", Path(folder) / "run"
+            data.mkdir()
+            np.savez_compressed(data / "train-00000.npz", **synthetic(3000, 10))
+            np.savez_compressed(data / "val-00000.npz", **synthetic(600, 11))
+            np.savez_compressed(data / "val-00001.npz", **synthetic(600, 13))
+            train.main(["--data", str(data), "--out", str(out), "--epochs", "25", "--batch", "256",
+                        "--dim", "64", "--layers", "2", "--device", "cpu"])
+            report = json.loads((out / "metrics.json").read_text())
+            scores = report["validation"]
+            self.assertLess(scores["model"]["ade"], 0.5 * scores["constant_speed"]["ade"])
+            # The red light is the only cue for stopping, so hiding the controls must hurt.
+            self.assertGreater(scores["without_controls"]["ade"], 2 * scores["model"]["ade"])
+            self.assertLess(report["onnx_max_difference"], 1e-2)
+            self.assertTrue(scores["scored_on_separate_shards"])
+            probe = scores["obstacle_probe"]
+            self.assertGreater(probe["samples"], 0)
+            # Nothing in this synthetic rule teaches stopping for objects; the probe only has to run and be sane.
+            for key in ("stops_for_stopped_car", "stops_for_pedestrian", "stops_with_nothing_there"):
+                self.assertTrue(0.0 <= probe[key] <= 1.0)
+            planner = Runtime(out / "brain.onnx")
+            sample = {k: v[0] for k, v in synthetic(1, 12).items() if k != "future"}
+            paths, weights = planner.plan(sample)
+            self.assertEqual(paths.shape, (6, scene.FUTURE_STEPS, 2))
+            self.assertAlmostEqual(float(weights.sum()), 1.0, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

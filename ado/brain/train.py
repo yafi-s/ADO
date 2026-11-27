@@ -1,0 +1,354 @@
+"""Train the planner on extracted samples. Built for short, repeatable Colab runs.
+
+Everything is held on the GPU, so an epoch is a handful of large batches with
+no data loader. `--minutes` runs to a time budget; `--epochs` runs a fixed
+count. The run folder gets metrics.json, checkpoint.pt and brain.onnx.
+
+Trained weights are derived from Waymo data and are governed by the Waymo
+Dataset License Agreement for Non-Commercial Use. Keep them in private storage.
+"""
+import argparse
+import copy
+import hashlib
+import importlib
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import numpy as np
+import torch
+
+from . import scene
+from .model import Brain, INPUTS, planning_loss
+
+MASKS = {"agents": "agent_mask", "lanes": "lane_mask", "controls": "control_mask"}
+
+
+def load(folder, prefix, limit=None, files=None):
+    files = sorted(Path(folder).glob(prefix + "-*.npz")) if files is None else files
+    if not files:
+        raise SystemExit(f"No {prefix}-*.npz samples in {folder}")
+    names = (*scene.ARRAYS, "future")
+    parts = {name: [] for name in names}
+    for path in files:
+        with np.load(path, allow_pickle=False) as data:
+            for name in names:
+                parts[name].append(data[name])
+    arrays = {name: np.concatenate(chunks) for name, chunks in parts.items()}
+    if limit:
+        arrays = {name: value[:limit] for name, value in arrays.items()}
+    return arrays
+
+
+def inputs_at(data, index):
+    return {name: (data[name][index] if data[name].dtype == torch.bool else data[name][index].float())
+            for name in INPUTS}
+
+
+def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
+    """Move the ego frame sideways and rotate it for a share of samples.
+
+    The logged path, seen from the displaced pose, then leads back to where the
+    car really drove. This is the recovery data that recorded driving lacks.
+    """
+    count, device = future.shape[0], future.device
+    active = (torch.rand(count, device=device) < share).float()
+    offset = (torch.rand(count, device=device) * 2 - 1) * shift * active
+    angle = (torch.rand(count, device=device) * 2 - 1) * turn * active
+    cos, sin = torch.cos(angle), torch.sin(angle)
+
+    def move(values, translate):
+        shape = (count,) + (1,) * (values.dim() - 2)
+        x, y = values[..., 0], values[..., 1] - (offset.view(shape) if translate else 0)
+        c, s = cos.view(shape), sin.view(shape)
+        return torch.stack([c * x + s * y, -s * x + c * y], dim=-1)
+
+    out = dict(inputs)
+    agents = inputs["agents"].clone()
+    agents[..., 0:2] = move(agents[..., 0:2], True)
+    agents[..., 2:4] = move(agents[..., 2:4], False)
+    agents[..., 4:6] = move(agents[..., 4:6], False)
+    out["agents"] = agents * inputs["agent_mask"][..., None]
+    out["lanes"] = move(inputs["lanes"], True) * inputs["lane_mask"][..., None, None]
+    controls = inputs["controls"].clone()
+    controls[..., 0:2] = move(controls[..., 0:2], True)
+    out["controls"] = controls * inputs["control_mask"][..., None]
+    out["route"] = move(inputs["route"], True)
+    return out, move(future, True)
+
+
+@torch.no_grad()
+def predict(model, data, drop=(), batch=4096, amp=False):
+    """Top-scored path and all candidate paths for every sample. `drop` hides whole input groups."""
+    top, every = [], []
+    device = data["ego"].device
+    for start in range(0, len(data["ego"]), batch):
+        inputs = inputs_at(data, slice(start, start + batch))
+        for name in drop:
+            if name == "route":
+                inputs["route"] = torch.zeros_like(inputs["route"])
+            else:
+                inputs[MASKS[name]] = torch.zeros_like(inputs[MASKS[name]])
+        with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
+            paths, logits = model(**inputs)
+        paths = paths.float()
+        top.append(paths[torch.arange(len(paths), device=device), logits.argmax(dim=1)])
+        every.append(paths)
+    return torch.cat(top), torch.cat(every)
+
+
+def constant_speed_along_route(ego, route):
+    """Baseline: keep the current speed and follow the route."""
+    path = np.concatenate([np.zeros((len(route), 1, 2), np.float32), route.astype(np.float32)], axis=1)
+    station = np.concatenate([np.zeros((len(route), 1), np.float32),
+                              np.cumsum(np.linalg.norm(np.diff(path, axis=1), axis=-1), axis=1)], axis=1)
+    travel = ego.astype(np.float32) * scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1, dtype=np.float32)
+    out = np.empty((len(route), scene.FUTURE_STEPS, 2), np.float32)
+    for i in range(len(route)):
+        out[i, :, 0] = np.interp(travel[i], station[i], path[i, :, 0])
+        out[i, :, 1] = np.interp(travel[i], station[i], path[i, :, 1])
+    return out
+
+
+def _ade(paths, future):
+    return (paths - future).norm(dim=-1).mean(dim=-1)
+
+
+def evaluate(model, data, amp=False):
+    future = data["future"]
+    speed = data["ego"][:, 0].float()
+    travel = future[:, -1].norm(dim=-1)
+    final_speed = (future[:, -1] - future[:, -2]).norm(dim=-1) / scene.FUTURE_DT
+    groups = {
+        "launch": (speed < 0.5) & (travel > 3.0),          # standing, then pulls away
+        "hold": (speed < 0.5) & (travel < 0.5),            # standing, stays put
+        "brake": (speed > 4.0) & (final_speed < 1.0),      # moving, comes to a stop
+    }
+    groups["cruise"] = ~(groups["launch"] | groups["hold"] | groups["brake"])
+
+    def behaviour(top):
+        moved = top[:, -1].norm(dim=-1)
+        ending = (top[:, -1] - top[:, -2]).norm(dim=-1) / scene.FUTURE_DT
+        rates = {"launch": moved > 1.5, "hold": moved < 1.0, "brake": ending < 2.0}
+        return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
+                for name, mask in groups.items() if name in rates}
+
+    def summary(top):
+        error = _ade(top, future)
+        out = {"ade": float(error.mean()), "fde": float((top[:, -1] - future[:, -1]).norm(dim=-1).mean())}
+        out.update({"ade_" + name: float(error[mask].mean()) if mask.any() else None for name, mask in groups.items()})
+        out.update(behaviour(top))
+        return out
+
+    top, every = predict(model, data, amp=amp)
+    result = {"samples": len(future), "groups": {name: int(mask.sum()) for name, mask in groups.items()},
+              "model": summary(top)}
+    result["model"]["min_ade"] = float(_ade(every, future[:, None]).min(dim=1).values.mean())
+    for name in ("agents", "controls", "lanes", "route"):
+        result["without_" + name] = summary(predict(model, data, drop=(name,), amp=amp)[0])
+    baseline = constant_speed_along_route(data["ego"].float().cpu().numpy(), data["route"].float().cpu().numpy())
+    result["constant_speed"] = summary(torch.from_numpy(baseline).to(future.device))
+    result["stationary"] = summary(torch.zeros_like(future))
+    return result
+
+
+def obstacle_probe(model, data, amp=False, limit=4000):
+    """Put a stationary obstacle on the route ahead of cars that were cruising, and see whether the plan stops.
+
+    The logged driver kept going in these samples, so nothing but the inserted
+    object can explain a stop. The object sits 2.5 s ahead at the current
+    speed (12 to 30 m), close enough that keeping speed would reach it within
+    the 4 s plan. A plan "stops short" when it ends at least 4.5 m before the
+    object's centre. An earlier Waymo-trained speed model failed exactly here.
+    """
+    future, speed = data["future"], data["ego"][:, 0].float()
+    index = ((speed > 4.0) & (future[:, -1].norm(dim=-1) > 8.0)).nonzero()[:, 0][:limit]
+    if not len(index):
+        return {"samples": 0}
+    rows = torch.arange(len(index), device=index.device)
+    base = {name: value[index].clone() for name, value in data.items()}
+    route = base["route"].float()
+    station = torch.clamp((speed[index] * 2.5 / scene.ROUTE_SPACING).round().long(), 4, 10) - 1
+    point, onward = route[rows, station], route[rows, station + 1]
+    direction = torch.nn.functional.normalize(onward - point, dim=-1)
+    distance = point.norm(dim=-1)
+
+    def rate(kind, length, width):
+        probe = {name: value.clone() for name, value in base.items()}
+        if kind is not None:
+            row = torch.zeros(len(index), scene.AGENT_FEATURES, device=index.device)
+            row[:, 0:2], row[:, 2:4] = point, direction
+            row[:, 6], row[:, 7], row[:, 8 + scene.KINDS.index(kind)] = length, width, 1.0
+            probe["agents"][:, -1] = row.to(probe["agents"].dtype)      # token order carries no meaning
+            probe["agent_mask"][:, -1] = True
+        top, _ = predict(model, probe, amp=amp)
+        return float((top[:, -1].norm(dim=-1) < distance - 4.5).float().mean())
+
+    return {"samples": len(index), "stops_for_stopped_car": rate("vehicle", 4.6, 2.0),
+            "stops_for_pedestrian": rate("pedestrian", 0.8, 0.8), "stops_with_nothing_there": rate(None, 0, 0)}
+
+
+def _require(*modules):
+    for module in modules:
+        try:
+            importlib.import_module(module)
+        except ImportError:
+            if not Path("/content").is_dir():
+                raise SystemExit(f"Install {module} to export the planner.") from None
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", module])
+
+
+def export(model, path, example):
+    """Write the ONNX planner and return the largest difference from PyTorch on the example batch."""
+    _require("onnx", "onnxruntime")
+    import onnx
+    import onnxruntime
+    model = copy.deepcopy(model).cpu().float().eval()
+    example = {name: value.cpu() for name, value in example.items()}
+    arguments = tuple(example[name] for name in INPUTS)
+    options = dict(input_names=list(INPUTS), output_names=["paths", "logits"], opset_version=17,
+                   dynamic_axes={name: {0: "batch"} for name in (*INPUTS, "paths", "logits")})
+    try:
+        torch.onnx.export(model, arguments, str(path), dynamo=False, **options)
+    except TypeError:                      # older PyTorch has no `dynamo` argument
+        torch.onnx.export(model, arguments, str(path), **options)
+    proto = onnx.load(str(path))
+    for key, value in (("scene", scene.VERSION), ("config", json.dumps(model.config))):
+        entry = proto.metadata_props.add()
+        entry.key, entry.value = key, value
+    onnx.save(proto, str(path))
+    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    paths, logits = session.run(["paths", "logits"], {name: example[name].numpy() for name in INPUTS})
+    with torch.no_grad():
+        expected_paths, expected_logits = model(*arguments)
+    return max(float(np.abs(paths - expected_paths.numpy()).max()),
+               float(np.abs(logits - expected_logits.numpy()).max()))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--minutes", type=float, help="train to this time budget instead of an epoch count")
+    parser.add_argument("--batch", type=int, default=1024)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument("--layers", type=int, default=4)
+    parser.add_argument("--modes", type=int, default=6)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
+    parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
+    parser.add_argument("--device", default="auto")
+    args = parser.parse_args(argv)
+
+    torch.manual_seed(args.seed)
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
+    amp = device.type == "cuda"
+    if amp:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    started = time.time()
+    train = {k: torch.from_numpy(v).to(device) for k, v in load(args.data, "train", args.limit).items()}
+    # Pick the checkpoint on some validation shards and score it on the others.
+    val_files = sorted(args.data.glob("val-*.npz"))
+    separate = len(val_files) >= 2
+    val = {k: torch.from_numpy(v).to(device)
+           for k, v in load(args.data, "val", args.limit, val_files[0::2] if separate else None).items()}
+    held = ({k: torch.from_numpy(v).to(device) for k, v in load(args.data, "val", args.limit, val_files[1::2]).items()}
+            if separate else val)
+    count = len(train["ego"])
+    print(f"{count} training, {len(val['ego'])} selection and {len(held['ego'])} scoring samples on {device} "
+          f"({time.time() - started:.0f} s to load).", flush=True)
+
+    model = Brain(dim=args.dim, layers=args.layers, modes=args.modes).to(device)
+    step_model = torch.compile(model) if args.compile else model
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    scaler = torch.cuda.amp.GradScaler(enabled=amp)
+    steps_per_epoch = math.ceil(count / args.batch)
+    total_steps = args.epochs * steps_per_epoch
+    budget = args.minutes * 60 if args.minutes else None
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    history, best, best_state = [], float("inf"), None
+    step, begun, epoch, done = 0, time.time(), 0, False
+    while not done:
+        model.train()
+        order = torch.randperm(count, device=device)
+        running, batches, tick = 0.0, 0, time.time()
+        for start in range(0, count, args.batch):
+            progress = (time.time() - begun) / budget if budget else step / total_steps
+            if progress >= 1.0:
+                done = True
+                break
+            rate = args.lr * min(1.0, progress / 0.03 + 1e-3) * (0.05 + 0.475 * (1 + math.cos(math.pi * progress)))
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+            index = order[start:start + args.batch]
+            inputs, future = inputs_at(train, index), train["future"][index]
+            if not args.no_augment:
+                inputs, future = perturb(inputs, future)
+            with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
+                paths, logits = step_model(**inputs)
+            loss, _, _ = planning_loss(paths.float(), logits.float(), future)
+            optimizer.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            running, batches, step = running + float(loss.detach()), batches + 1, step + 1
+        if not batches:
+            break
+        epoch += 1
+        model.eval()
+        top, every = predict(model, val, amp=amp)
+        ade = float(_ade(top, val["future"]).mean())
+        min_ade = float(_ade(every, val["future"][:, None]).min(dim=1).values.mean())
+        history.append(dict(epoch=epoch, loss=running / batches, val_ade=ade, val_min_ade=min_ade,
+                            seconds=time.time() - tick))
+        print(f"epoch {epoch:3d}  loss {running / batches:.4f}  val ADE {ade:.3f} m  "
+              f"best-of-{args.modes} {min_ade:.3f} m  {time.time() - tick:.1f} s", flush=True)
+        if ade < best:
+            best, best_state = ade, copy.deepcopy(model.state_dict())
+        if not budget and step >= total_steps:
+            done = True
+    if best_state is None:
+        raise SystemExit("Training produced no checkpoint.")
+    model.load_state_dict(best_state)
+    model.eval()
+    metrics = evaluate(model, held, amp=amp)
+    metrics["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
+    metrics["scored_on_separate_shards"] = separate
+
+    torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
+    parity = export(model, args.out / "brain.onnx", inputs_at(val, slice(0, 32)))
+    if parity > 1e-2:
+        raise SystemExit(f"ONNX export differs from PyTorch by {parity:.4f}.")
+    manifest = args.data / "manifest.json"
+    report = dict(
+        scene=scene.VERSION, config=model.config, parameters=sum(p.numel() for p in model.parameters()),
+        arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+        device=torch.cuda.get_device_name(0) if amp else "cpu", torch=torch.__version__,
+        train_samples=count, epochs=epoch, steps=step, train_seconds=time.time() - begun,
+        total_seconds=time.time() - started, onnx_max_difference=parity,
+        onnx_sha256=hashlib.sha256((args.out / "brain.onnx").read_bytes()).hexdigest(),
+        data_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else None,
+        validation=metrics, history=history,
+        notice="Derived from the Waymo Open Motion Dataset. Governed by the Waymo Dataset License "
+               "Agreement for Non-Commercial Use.")
+    (args.out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
+    headline = {k: metrics[k]["ade"] for k in ("model", "without_agents", "without_controls", "constant_speed")}
+    print("ADO_TRAIN_OK " + json.dumps(dict(ade=headline, launch_rate=metrics["model"]["launch_rate"],
+                                           brake_rate=metrics["model"]["brake_rate"],
+                                           obstacle_probe=metrics["obstacle_probe"],
+                                           seconds=round(report["train_seconds"]))), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
