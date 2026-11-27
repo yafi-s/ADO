@@ -349,7 +349,7 @@ def main(argv=None):
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--minutes", type=float, help="train to this time budget instead of an epoch count")
     parser.add_argument("--batch", type=int, default=1024)
-    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--heads", type=int, default=4)
@@ -411,7 +411,7 @@ def main(argv=None):
         weights[train_groups["yield"]] = args.emphasis        # the case the first model failed
 
     history, best, best_state = [], float("inf"), None
-    step, begun, epoch, done = 0, time.time(), 0, False
+    step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
     probed = saved = time.time()
     while not done:
         model.train()
@@ -423,7 +423,7 @@ def main(argv=None):
             if progress >= 1.0:
                 done = True
                 break
-            rate = args.lr * min(1.0, progress / 0.03 + 1e-3) * (0.05 + 0.475 * (1 + math.cos(math.pi * progress)))
+            rate = args.lr * min(1.0, progress / 0.05 + 1e-3) * (0.05 + 0.475 * (1 + math.cos(math.pi * progress)))
             for group in optimizer.param_groups:
                 group["lr"] = rate
             index = order[start:start + args.batch]
@@ -435,6 +435,15 @@ def main(argv=None):
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 paths, logits = step_model(**inputs)
             loss, _, _ = planning_loss(paths.float(), logits.float(), future)
+            if not torch.isfinite(loss):
+                # Never train on a broken batch. If it keeps happening, go back to the best weights and slow down.
+                skipped += 1
+                if skipped % 20 == 0 and best_state is not None:
+                    model.load_state_dict(best_state)
+                    args.lr *= 0.5
+                    print(f"  {skipped} unusable batches: restored the best weights, learning rate now {args.lr:g}",
+                          flush=True)
+                continue
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -491,7 +500,7 @@ def main(argv=None):
         scene=scene.VERSION, config=model.config, parameters=sum(p.numel() for p in model.parameters()),
         arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         device=torch.cuda.get_device_name(0) if amp else "cpu", torch=torch.__version__,
-        train_samples=count, train_situations=group_counts, epochs=epoch, steps=step, train_seconds=time.time() - begun,
+        train_samples=count, train_situations=group_counts, epochs=epoch, unusable_batches=skipped, steps=step, train_seconds=time.time() - begun,
         total_seconds=time.time() - started, onnx_max_difference=parity,
         onnx_sha256=hashlib.sha256((args.out / "brain.onnx").read_bytes()).hexdigest(),
         data_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else None,

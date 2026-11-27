@@ -29,10 +29,13 @@ class Attention(nn.Module):
 
         def split(t):
             return t.reshape(batch, -1, self.heads, size).transpose(1, 2)
-        scores = split(self.query(x)) @ split(self.key(memory)).transpose(-1, -2) / math.sqrt(size)
+        # Scores are formed in full precision. In half precision they overflowed once the weights grew,
+        # and a long run at a high learning rate turned to NaN.
+        scores = split(self.query(x)).float() @ split(self.key(memory)).float().transpose(-1, -2) / math.sqrt(size)
         if mask is not None:
             scores = scores.masked_fill(~mask[:, None, None, :], -1e4)
-        mixed = scores.softmax(dim=-1) @ split(self.value(memory))
+        values = split(self.value(memory))
+        mixed = scores.softmax(dim=-1).to(values.dtype) @ values
         return self.out(mixed.transpose(1, 2).reshape(batch, count, dim))
 
 
