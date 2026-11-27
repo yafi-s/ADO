@@ -100,7 +100,7 @@ def _along(path, station):
     return (points[:, 0], direction[:, 0]) if single else (points, direction)
 
 
-def add_obstacles(inputs, future, on_route=0.15, beside=0.10):
+def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None):
     """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
 
     Recorded drivers brake early, so the data hardly ever shows a car arriving
@@ -136,7 +136,8 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10):
     mask[touched, -1] = True
     out = dict(inputs, agents=agents, agent_mask=mask)
 
-    limit = (distance - torch.where(walker, 0.4, 2.3) - EGO_FRONT - STAND_OFF).clamp_min(0)
+    gap = torch.where(walker, stand_off if walker_stand_off is None else walker_stand_off, stand_off)
+    limit = (distance - torch.where(walker, 0.4, 2.3) - EGO_FRONT - gap).clamp_min(0)
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     held, _ = _along(logged, torch.minimum(travelled, limit[:, None]))
@@ -449,6 +450,10 @@ def main(argv=None):
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
+    parser.add_argument("--stand-off", type=float, default=STAND_OFF,
+                        help="gap in metres the made-up obstacle samples leave in front of a stationary vehicle")
+    parser.add_argument("--walker-stand-off", type=float,
+                        help="the same for a pedestrian (default: as for a vehicle)")
     parser.add_argument("--margins", type=float, default=0.0,
                         help="share of training samples given cone-sized objects at the lane edge and a target "
                              "that moves over to give them room")
@@ -554,7 +559,8 @@ def main(argv=None):
             if args.margins > 0:
                 inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:
-                inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3)
+                inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
+                                               args.stand_off, args.walker_stand_off)
             if not args.no_augment:
                 inputs, future = perturb(inputs, future)
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
