@@ -143,6 +143,28 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10):
     return out, torch.where(blocked[:, None, None], held, future)
 
 
+PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the recorded pace
+
+
+def add_stalls(inputs, future, share, allowed):
+    """Counterfactual training samples: the car at rest in a scene the recorded driver drove straight through.
+
+    Recorded cars at rest mostly stay at rest, so a planner that ever stops for no reason never learns to leave.
+    For a share of the samples where the driver keeps going (and `allowed`: no road user is heading onto the
+    route) the ego speed is set to zero and the target follows the recorded path, pulling away at PULL_AWAY and
+    never getting ahead of where the driver was. This part of the target is designed, not recorded.
+    """
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    chosen = ((torch.rand(len(future), device=future.device) < share) & allowed
+              & (inputs["ego"][:, 0] >= 2.0) & (travelled[:, -1] >= 6.0))
+    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=future.device)
+    held, _ = _along(logged, torch.minimum(travelled, 0.5 * PULL_AWAY * seconds ** 2))
+    ego = inputs["ego"].clone()
+    ego[chosen, 0] = 0.0
+    return dict(inputs, ego=ego), torch.where(chosen[:, None, None], held.to(future.dtype), future)
+
+
 @torch.no_grad()
 def predict(model, data, drop=(), batch=4096, amp=False):
     """Top-scored path and all candidate paths for every sample. `drop` hides whole input groups."""
@@ -192,6 +214,18 @@ def _on_route(points, route, chunk=8192):
     return torch.cat(out)
 
 
+def heading_onto_route(data):
+    """Per sample: does a moving road user, carried on at its velocity for up to 4 s, come within 3 m of the route ahead?"""
+    agents = data["agents"].float()
+    moving = data["agent_mask"] & (agents[..., 4:6].norm(dim=-1) > 1.0)
+    crossing = torch.zeros(len(agents), dtype=torch.bool, device=agents.device)
+    for seconds in (1.0, 2.0, 3.0, 4.0):
+        later = agents[..., :2] + seconds * agents[..., 4:6]
+        crossing |= (moving & (later[..., 0] > 0.0) & (later.norm(dim=-1) < 40.0)
+                     & (_on_route(later, data["route"]) < 3.0)).any(dim=1)
+    return crossing
+
+
 def situations(data):
     """Label what the logged driver was doing, from the sample itself. Rare cases are scored and can be drawn more often."""
     future, speed = data["future"], data["ego"][:, 0].float()
@@ -218,12 +252,7 @@ def situations(data):
     # for up to 4 s, does it come within 3 m of the route ahead? If so the car is waiting for it. If not, nothing
     # in the sample says why the car stays (parked, waiting for a rider, a light the map did not tie to the
     # route), and such samples teach a car at rest to stay at rest.
-    moving = data["agent_mask"] & (agents[..., 4:6].norm(dim=-1) > 1.0)
-    crossing = torch.zeros_like(lead)
-    for seconds in (1.0, 2.0, 3.0, 4.0):
-        later = agents[..., :2] + seconds * agents[..., 4:6]
-        crossing |= (moving & (later[..., 0] > 0.0) & (later.norm(dim=-1) < 40.0)
-                     & (_on_route(later, data["route"]) < 3.0)).any(dim=1)
+    crossing = heading_onto_route(data)
     groups["hold_waiting"] = groups["hold_unexplained"] & crossing
     groups["hold_idle"] = groups["hold_unexplained"] & ~crossing
     go = (data["control_mask"] & (controls[..., 4] > 0) & (controls[..., 6] > 0)
@@ -376,6 +405,9 @@ def main(argv=None):
     parser.add_argument("--obstacles", type=float, default=0.0,
                         help="share of training samples given a made-up stationary object on the route "
                              "(two thirds as many more get one in the next lane)")
+    parser.add_argument("--stalls", type=float, default=0.0,
+                        help="share of training samples where the driver keeps going that are shown with the car "
+                             "at rest and a target that pulls away along the recorded path")
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
@@ -453,6 +485,8 @@ def main(argv=None):
         weights[main_count:] *= (args.extra_share / (1.0 - args.extra_share)
                                  * weights[:main_count].sum() / weights[main_count:].sum())
 
+    clear_to_go = ~heading_onto_route(train) if args.stalls > 0 else None
+
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
     probed = saved = time.time()
@@ -471,6 +505,8 @@ def main(argv=None):
                 group["lr"] = rate
             index = order[start:start + args.batch]
             inputs, future = inputs_at(train, index), train["future"][index]
+            if args.stalls > 0:
+                inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
             if args.obstacles > 0:
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3)
             if not args.no_augment:

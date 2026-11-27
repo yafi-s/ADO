@@ -129,6 +129,25 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[~blocked], future[~blocked])
         self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
 
+    def test_a_stalled_copy_pulls_away_along_the_recorded_path(self):
+        from ado.brain.train import PULL_AWAY, add_stalls
+        count = 300
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([10.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()   # 10 m/s
+        future[200:] *= 0.1                                              # these drivers travel 4 m: about to stop
+        inputs = {"ego": torch.full((count, 1), 10.0)}
+        allowed = torch.ones(count, dtype=torch.bool)
+        allowed[:100] = False                                           # someone is heading onto their route
+        torch.manual_seed(2)
+        out, target = add_stalls(inputs, future, 1.0, allowed)
+        stalled = out["ego"][:, 0] == 0
+        self.assertTrue(stalled[100:200].all())
+        self.assertFalse(stalled[:100].any() or stalled[200:].any())
+        torch.testing.assert_close(target[~stalled], future[~stalled])
+        torch.testing.assert_close(target[stalled][:, :, 0], (0.5 * PULL_AWAY * times ** 2).expand(100, -1), atol=1e-4, rtol=0)
+        self.assertTrue((target[:, :, 0] <= future[:, :, 0] + 1e-4).all())    # never ahead of the driver
+        self.assertEqual(float(inputs["ego"].min()), 10.0)                     # the input batch is left alone
+
     def test_situations_tell_a_parked_car_from_one_that_waits(self):
         from ado.brain.train import situations
         lanes = {1: (scene.resample(np.column_stack([np.linspace(-30, 150, 361), np.zeros(361)]), 2.0), ())}
