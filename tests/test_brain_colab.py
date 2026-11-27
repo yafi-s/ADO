@@ -373,6 +373,17 @@ class BrainColabTests(unittest.TestCase):
         self.assertEqual(len(requests), 3)
         self.assertEqual([self.spec_of(s)["argv"][-1] for s in self.fake.scripts], ["0/3", "1/3", "2/3"])
 
+    def test_a_batch_whose_connection_drops_is_retried(self):
+        self.record_session()
+        outputs = iter(["Staging\n", self.extract_ok_output(""), self.extract_ok_output("")])   # first try: no ADO_EXIT
+        self.fake.exec_output["ado_extract.py"] = lambda script: next(outputs)
+        with patch.object(cb.Runner, "retry_wait", 0):
+            code, out, err = self.main("extract", "--train-shards", "4", "--val-shards", "2", "--parts", "2")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Retrying", out + err)
+        self.assertEqual([self.spec_of(s)["argv"][-1] for s in self.fake.scripts], ["0/2", "0/2", "1/2"])
+        self.assertIn("rm", self.fake.subs())          # the failed attempt's grant was removed
+
     def test_grant_lifetime_falls_back_to_the_source_token(self):
         # Google's token service omits expires_in for some user credentials.
         import time

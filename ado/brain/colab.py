@@ -555,6 +555,8 @@ def write_private_json(path, payload):
 # ------------------------------------------------------------ commands
 
 class Runner:
+    retry_wait = 15
+
     def __init__(self, colab, private, repo_root=REPO_ROOT, gcloud=None,
                  idle_timeout=LONG_IDLE_TIMEOUT):
         self.colab = colab
@@ -642,7 +644,17 @@ class Runner:
             return self._extract(extract_argv(train_shards, val_shards, samples_per_scenario))
         for index in range(parts):
             self.say(f"Batch {index + 1} of {parts}.")
-            self._extract(extract_argv(train_shards, val_shards, samples_per_scenario, (index, parts)))
+            argv = extract_argv(train_shards, val_shards, samples_per_scenario, (index, parts))
+            # The CLI's connection sometimes drops. Extraction skips finished files, so a batch can be repeated.
+            for attempt in range(3):
+                try:
+                    self._extract(argv)
+                    break
+                except ColabError as error:
+                    if attempt == 2 or self.dry:
+                        raise
+                    self.say(f"Batch {index + 1} did not complete ({error}) Retrying.")
+                    time.sleep(self.retry_wait)
 
     def _extract(self, argv):
         state = self.session()
