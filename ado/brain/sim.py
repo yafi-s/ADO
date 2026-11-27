@@ -172,8 +172,6 @@ class Follower:
 
     path: (steps, 2) box-centre positions in the ego frame (+y left) at 0.5 s
     intervals. Returns CARLA's (steer, throttle, brake), where +steer is right.
-    The pedal gains are the ones crosswalk.world already uses to drive its
-    scripted cars.
     """
 
     # Path curvature (1/m) the car really turns per unit of steering command, by speed (m/s). Measured from
@@ -184,18 +182,23 @@ class Follower:
         self.wheelbase, self.dt = wheelbase, dt
         self.steer = self.carry = 0.0
 
+    # What the pedals really do, measured from recorded drives of this car: the acceleration (m/s2) the car
+    # settles at for a throttle position, and the deceleration per unit of brake.
+    PULL, THROTTLE = (-0.4, 0.0, 0.25, 0.6, 1.2, 1.85, 2.6, 3.9), (0.0, 0.12, 0.20, 0.30, 0.40, 0.52, 0.65, 0.75)
+    BRAKING_PER_UNIT = 6.6
+    SETTLE = 0.75          # s: the plan's speed between 0.5 s and 1.0 s from now is due at this point
+
     def control(self, path, speed):
         path = np.vstack([[0.0, 0.0], np.asarray(path, dtype=np.float64)])
         along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(path, axis=0).T))])
-        # Aim for the speed the plan holds between 0.5 s and 1.0 s from now; the car needs that long to respond.
+        # Aim for the speed the plan holds between 0.5 s and 1.0 s from now, reached when that time comes, and
+        # ask the pedals for exactly the acceleration that takes. The carried term removes what is left over.
         target = (along[2] - along[1]) / scene.FUTURE_DT
         error = target - speed
-        # The carried term is the steady pedal a proportional response cannot hold: cruising, and getting a
-        # car at rest to answer a slow plan.
-        self.carry = float(np.clip(self.carry + 0.25 * error * self.dt, -0.3, 0.5))
-        pedal = 0.40 * error + self.carry
-        throttle = float(np.clip(pedal, 0.0, 0.75))
-        brake = float(np.clip(-0.875 * pedal, 0.0, 1.0))
+        self.carry = float(np.clip(self.carry + 0.15 * error * self.dt, -0.5, 0.5))
+        wanted = error / self.SETTLE + self.carry
+        throttle = float(np.interp(wanted, self.PULL, self.THROTTLE))
+        brake = float(np.clip(-(wanted + 0.4) / self.BRAKING_PER_UNIT, 0.0, 1.0))
         if along[-1] < 0.5 and speed < 0.5:                 # the plan is to stay put
             throttle, brake, self.carry = 0.0, 1.0, 0.0
         reach = min(float(np.clip(speed, 4.0, 10.0)), along[-1])

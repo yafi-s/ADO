@@ -164,6 +164,7 @@ def pack(argv):
     parser.add_argument("--runs", type=Path, required=True, help="folder of teacher drives")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--val", nargs="*", type=int, default=[], help="seeds kept whole for scoring")
+    parser.add_argument("--leave-out", nargs="*", type=int, default=[], help="seeds not to use at all (kept for testing)")
     parser.add_argument("--map", type=Path, default=next(Path(__file__).resolve().parents[2].glob(
         ".local/carla-1.0/**/Town03_Opt.xodr"), None), help="OpenDRIVE file of the course's map")
     parser.add_argument("--partial", type=float, metavar="SECONDS",
@@ -185,6 +186,8 @@ def pack(argv):
     for folder in sorted(p for p in args.runs.iterdir() if (p / "grade.json").is_file()):
         result = json.loads((folder / "grade.json").read_text(encoding="utf8"))
         header, rows = sim.load_recording(folder / "scenes.jsonl.gz")
+        if header["seed"] in args.leave_out:
+            continue
         import gzip
         with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as stream:
             progress = np.array([json.loads(line)["progress_m"] for line in stream])

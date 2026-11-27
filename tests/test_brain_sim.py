@@ -165,7 +165,7 @@ class Following(unittest.TestCase):
     def test_steers_towards_the_path_and_matches_its_speed(self):
         steer, throttle, brake = sim.Follower().control(self.plan(8.0, curve=0.01), 8.0)       # bends left
         self.assertLess(steer, -0.005)                              # CARLA: negative steer is left
-        self.assertLess(throttle, 0.05)
+        self.assertTrue(0.10 < throttle < 0.17)                     # about what holds this car's speed
         self.assertEqual(brake, 0.0)
         self.assertGreater(sim.Follower().control(self.plan(8.0, curve=-0.01), 8.0)[0], 0.005)
         self.assertAlmostEqual(sim.Follower().control(self.plan(8.0), 8.0)[0], 0.0, places=6)

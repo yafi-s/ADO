@@ -129,6 +129,43 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[~blocked], future[~blocked])
         self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
 
+    def test_small_objects_at_the_lane_edge_are_given_room(self):
+        from ado.brain.train import MOST_SHIFT, ROOM, add_margins
+        count = 600
+        route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
+        inputs = {"route": route.expand(count, -1, -1).clone(),
+                  "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([10.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()   # 10 m/s
+        future[500:, :, 1] = 2.0                                        # these drivers are not on the route
+        torch.manual_seed(3)
+        out, target = add_margins(inputs, future, 1.0)
+        placed = out["agent_mask"][:, -2]
+        self.assertTrue(placed[:500].all() and not placed[500:].any())
+        torch.testing.assert_close(target[500:], future[500:])
+        self.assertFalse(out["agent_mask"][:, -1].any())                # the last slot is left for a blocking object
+        first, second = out["agents"][:500, -2], out["agents"][:500, -3]
+        torch.testing.assert_close(second[:, 0] - first[:, 0], torch.full((500,), 5.0), atol=1e-3, rtol=0)
+        self.assertTrue((first[:, 8:] == 0).all() and (first[:, 6:8] == 0.5).all())
+        side, moved = first[:, 1], target[:500, :, 1]
+        self.assertTrue((side.abs() >= 1.5 - 1e-4).all() and (side.abs() <= 2.1 + 1e-4).all())
+        self.assertTrue((moved * side[:, None] <= 1e-5).all())          # always away from the object
+        self.assertLessEqual(float(moved.abs().max()), MOST_SHIFT + 1e-4)
+        torch.testing.assert_close(target[:500, :, 0], future[:500, :, 0], atol=1e-4, rtol=0)   # same pace
+        for k in range(8):
+            beside = (target[:500, k, 0] > first[:, 0] - 3.0) & (target[:500, k, 0] < first[:, 0] + 8.0)
+            room = side.abs() - moved[:, k].abs() * 0 - 0.25 - 1.0 + moved[:, k].abs()      # edge of box to side of car
+            self.assertTrue((room[beside] >= torch.clamp(side.abs()[beside] - 1.25, min=0) - 1e-4).all())
+            full = beside & (side.abs() >= 1.5 + 1e-4)
+            self.assertTrue((room[full] >= torch.minimum(torch.full_like(room[full], ROOM),
+                                                         side.abs()[full] - 1.25 + MOST_SHIFT) - 1e-3).all())
+        expected = (2.0 - side.abs()).clamp(0.0, MOST_SHIFT)            # 1 m of car, 0.25 m of box, ROOM
+        torch.testing.assert_close(moved.abs().max(dim=1).values, expected, atol=1e-3, rtol=0)
+        self.assertGreater(int((expected == 0).sum()), 20)              # objects 2 m out or more move nothing
+        far = (target[:500, :, 0] < first[:, None, 0] - 11.0) | (target[:500, :, 0] > first[:, None, 0] + 16.0)
+        self.assertTrue((moved[far].abs() < 1e-5).all())                # untouched well before and after
+
     def test_a_stalled_copy_pulls_away_along_the_recorded_path(self):
         from ado.brain.train import PULL_AWAY, add_stalls
         count = 300

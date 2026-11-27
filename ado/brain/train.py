@@ -143,6 +143,47 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10):
     return out, torch.where(blocked[:, None, None], held, future)
 
 
+EGO_HALF_WIDTH = 1.0
+ROOM, MOST_SHIFT = 0.75, 0.45        # m: the room to leave beside a small object, and the most to move over for it
+
+
+def add_margins(inputs, future, share):
+    """Counterfactual training samples: small objects at the edge of the lane, and a target that gives them room.
+
+    Recorded and simulated drivers hold the lane centre past cones and boards however close those stand. For a
+    share of samples that follow the route, two cone-sized boxes are placed 1.5 to 2.1 m to one side of the
+    route, 8 to 38 m ahead, and the target is moved sideways, by up to MOST_SHIFT and only as far as leaves ROOM
+    beside the car, easing in and out over 8 m. This part of the target is designed, not recorded.
+    """
+    count, device = future.shape[0], future.device
+    route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    chosen = ((torch.rand(count, device=device) < share) & (travelled[:, -1] >= 5.0)
+              & (_on_route(future, inputs["route"]).max(dim=1).values < 1.0))
+    distance = 8.0 + 30.0 * torch.rand(count, device=device)
+    side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
+    beside = 1.5 + 0.6 * torch.rand(count, device=device)
+    agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+    for slot, further in ((-2, 0.0), (-3, 5.0)):
+        point, direction = _along(route, distance + further)
+        normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+        row = torch.zeros(count, scene.AGENT_FEATURES, device=device)
+        row[:, 0:2] = point + (side * beside)[:, None] * normal
+        row[:, 2:4] = direction
+        row[:, 6:8] = 0.5                                             # a cone or a board: a box with no kind
+        agents[chosen, slot] = row[chosen].to(agents.dtype)
+        mask[chosen, slot] = True
+    shift = (EGO_HALF_WIDTH + 0.25 + ROOM - beside).clamp(0.0, MOST_SHIFT)     # 0.25: half of the 0.5 m box
+    outside = torch.maximum(distance[:, None] - 3.0 - travelled, travelled - (distance[:, None] + 8.0)).clamp_min(0.0)
+    ease = (1.0 - outside / 8.0).clamp(0.0, 1.0)
+    ease = ease * ease * (3.0 - 2.0 * ease)
+    _, heading = _along(route, travelled)
+    away = -side[:, None, None] * torch.stack([-heading[..., 1], heading[..., 0]], dim=-1)
+    moved = future + (shift[:, None] * ease)[..., None] * away
+    return dict(inputs, agents=agents, agent_mask=mask), torch.where(chosen[:, None, None], moved.to(future.dtype), future)
+
+
 PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the recorded pace
 
 
@@ -408,6 +449,9 @@ def main(argv=None):
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
+    parser.add_argument("--margins", type=float, default=0.0,
+                        help="share of training samples given cone-sized objects at the lane edge and a target "
+                             "that moves over to give them room")
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
@@ -507,6 +551,8 @@ def main(argv=None):
             inputs, future = inputs_at(train, index), train["future"][index]
             if args.stalls > 0:
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
+            if args.margins > 0:
+                inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3)
             if not args.no_augment:
