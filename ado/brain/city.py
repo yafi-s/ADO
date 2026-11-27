@@ -153,8 +153,10 @@ def pack(argv):
     parser.add_argument("--partial", type=float, metavar="SECONDS",
                         help="also use a failed drive, up to this long before the car last made progress")
     parser.add_argument("--tag", default="", help="word added to the output file names, to keep sets apart")
-    parser.add_argument("--drop-stretch", type=float, nargs=2, metavar=("FROM_M", "TO_M"),
-                        help="in drives that failed the checks, leave out ticks between these distances along the route")
+    parser.add_argument("--drop-unhandled", type=float, nargs=2, metavar=("BEFORE_M", "AFTER_M"),
+                        help="leave out ticks from this far before to this far after each encounter the driver got wrong")
+    parser.add_argument("--stalled", type=float, default=0.0,
+                        help="share of the ticks where the driver keeps going that also get a copy with the car at rest")
     parser.add_argument("--nudges", type=int, default=0,
                         help="extra copies of each moving tick with the car slightly off the driver's line and speed")
     args = parser.parse_args(argv)
@@ -168,8 +170,13 @@ def pack(argv):
         with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as stream:
             progress = np.array([json.loads(line)["progress_m"] for line in stream])
         keep, note = np.ones(len(rows), bool), dict(passed=result["passed"])
-        if args.drop_stretch and not result["passed"]:
-            keep &= ~((progress >= args.drop_stretch[0]) & (progress <= args.drop_stretch[1]))
+        if args.drop_unhandled:
+            # Around an encounter the driver got wrong, what it did is not a demonstration.
+            summary = json.loads((folder / "summary.json").read_text(encoding="utf8"))
+            for event in summary["events"]:
+                if not event["handled"]:
+                    keep &= ~((progress >= event["station_m"] - args.drop_unhandled[0])
+                              & (progress <= event["station_m"] + args.drop_unhandled[1]))
             note["dropped_ticks"] = int((~keep).sum())
         if not result["passed"]:
             if args.partial is None:
@@ -184,8 +191,8 @@ def pack(argv):
                 keep &= np.arange(len(rows)) < cut
                 note.update(kept_until_s=round(cut * header["dt"], 1))
         prefix = "val" if header["seed"] in args.val else "train"
-        samples, futures, _ = sim.training_samples(header, rows, pieces, keep, 0 if prefix == "val" else args.nudges,
-                                                   header["seed"])
+        extras = dict(nudges=args.nudges, stalled=args.stalled) if prefix == "train" else {}
+        samples, futures, _ = sim.training_samples(header, rows, pieces, keep, seed=header["seed"], **extras)
         if not samples:
             report[folder.name] = dict(note, used=False)
             continue

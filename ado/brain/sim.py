@@ -176,8 +176,12 @@ class Follower:
     scripted cars.
     """
 
-    def __init__(self, wheelbase=2.85, max_steer_deg=70.0, dt=0.1):
-        self.wheelbase, self.max_steer, self.dt = wheelbase, math.radians(max_steer_deg), dt
+    # Path curvature (1/m) the car really turns per unit of steering command, by speed (m/s). Measured from
+    # recorded drives of this car (yaw rate over speed against the command); it turns less the faster it goes.
+    TURN_SPEEDS, TURN_PER_STEER = (3.0, 5.0, 7.0, 9.0), (0.342, 0.334, 0.317, 0.305)
+
+    def __init__(self, wheelbase=2.85, dt=0.1):
+        self.wheelbase, self.dt = wheelbase, dt
         self.steer = self.carry = 0.0
 
     def control(self, path, speed):
@@ -198,9 +202,9 @@ class Follower:
         if reach > 1.0:                                     # a shorter plan gives no direction: keep the wheel
             aim = np.array([np.interp(reach, along, path[:, 0]), np.interp(reach, along, path[:, 1])])
             aim[0] += 0.5 * self.wheelbase                  # measured from the rear axle
-            angle = math.atan2(aim[1], aim[0])
-            wheel = math.atan2(2.0 * self.wheelbase * math.sin(angle), math.hypot(*aim))
-            self.steer = float(np.clip(-wheel / self.max_steer, -1.0, 1.0))
+            curvature = 2.0 * aim[1] / float(aim @ aim)      # of the circle from the rear axle through the aim point
+            turn = float(np.interp(speed, self.TURN_SPEEDS, self.TURN_PER_STEER))
+            self.steer = float(np.clip(-curvature / turn, -1.0, 1.0))
         return self.steer, throttle, brake
 
 
@@ -275,13 +279,19 @@ RETURN = 1.0 - np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0) ** 
     3.0 - 2.0 * np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0))   # share of a nudge left after each step
 
 
-def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0):
+PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the driver's pace
+
+
+def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=0.0):
     """Pair each recorded tick with where the car was over the next four seconds. Returns (samples, futures, indices).
 
     keep: optional per-tick booleans; ticks marked False are left out (their later positions still count as futures).
     nudges: extra copies of each moving tick with the car put slightly off the driver's line, heading and speed.
     Their answer is the driver's own later positions, reached over three seconds, so the planner sees how to come
     back from a small error it will make itself. A car that is standing is never nudged.
+    stalled: share of the ticks where the driver keeps going that also get a copy with the car at rest. Its answer
+    follows the driver's own path, pulling away at PULL_AWAY and never getting ahead of the driver. The scene is one
+    the driver drove through, so nothing in it calls for standing.
     """
     stride = round(scene.FUTURE_DT / header["dt"])
     path, offset = mirror(header["route"]), header["offset"]
@@ -301,6 +311,18 @@ def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0):
         speed = math.hypot(*rows[index]["ego"][3:5])
         if speed < 1.5 or np.hypot(*(ahead[-1] - centres[index])) < 4.0:
             continue
+        if speed >= 2.0 and random.random() < stalled:
+            trail = centres[index:index + stride * scene.FUTURE_STEPS + 1]
+            along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(trail, axis=0).T))])
+            if along[-1] >= 6.0:
+                seconds = scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1)
+                reached = np.minimum(along[stride::stride], 0.5 * PULL_AWAY * seconds ** 2)
+                answer = np.column_stack([np.interp(reached, along, trail[:, 0]), np.interp(reached, along, trail[:, 1])])
+                other = pack(nudged(rows[index], 0.0, 0.0, -speed), offset, pieces, path)
+                if other is not None:
+                    samples.append(other)
+                    futures.append(other["frame"].points(answer).astype(np.float32))
+                    indices.append(index)
         for _ in range(nudges):
             reach = 0.7 if speed >= 4.0 else 0.35
             moved = nudged(rows[index], random.uniform(-reach, reach), float(np.clip(random.normal(0.0, 3.0), -6.0, 6.0)),

@@ -60,6 +60,15 @@ class Recovery(unittest.TestCase):
         sideways = [abs(float(sample["frame"].origin[1])) for sample in samples]
         self.assertGreater(max(sideways), 0.3)
         self.assertLess(max(sideways), 0.9)        # 0.7 m, plus the box centre swinging with the turn
+        both, answers, _ = sim.training_samples(header, rows, pieces, stalled=1.0)
+        self.assertEqual(len(both), 2 * len(plain))
+        at_rest = [(sample, answer) for sample, answer in zip(both, answers) if float(sample["ego"][0]) == 0.0]
+        self.assertEqual(len(at_rest), len(plain))
+        for sample, answer in at_rest:
+            np.testing.assert_allclose(answer[:, 1], 0.0, atol=1e-3)                 # stays on the driver's path
+            np.testing.assert_allclose(answer[0, 0], 0.5 * sim.PULL_AWAY * 0.25, atol=1e-3)   # starts gently
+            self.assertLessEqual(float(answer[-1, 0]), 20.0 + 1e-3)                  # never ahead of the driver
+            self.assertGreater(float(answer[-1, 0]), 10.0)
         standing = [dict(row, ego=[2.0, 0.0, 0.0, 0.0, 0.0]) for row in rows]
         self.assertEqual(len(sim.training_samples(header, standing, pieces, nudges=2)[0]),
                          len(sim.training_samples(header, standing, pieces)[0]))
