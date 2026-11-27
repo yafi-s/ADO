@@ -236,6 +236,36 @@ class WaymoMotion(unittest.TestCase):
                 self.assertEqual(data["future"].shape, (15, 8, 2))
                 self.assertEqual(data["lanes"].dtype, np.float16)
 
+    def test_parallel_downloads_do_not_share_a_partial_file(self):
+        import io
+        import json
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake(request, timeout=None):
+            time.sleep(0.05)                                       # let the downloads overlap
+            return Response(request.full_url.encode() * 2000)
+
+        with tempfile.TemporaryDirectory() as folder:
+            grant = Path(folder) / "grant.json"
+            grant.write_text(json.dumps({"access_token": "t", "expires_at": time.time() + 600, "bucket": womd.BUCKET}))
+            names = [womd.object_name("training", i) for i in range(6)]
+            sizes = {n: len(womd._request(n, "t", True).full_url.encode()) * 2000 for n in names}
+            with patch.object(womd, "urlopen", side_effect=fake), ThreadPoolExecutor(6) as pool:
+                list(pool.map(lambda n: womd.download(n, sizes[n], grant, Path(folder) / Path(n).name), names))
+            for n in names:
+                data = (Path(folder) / Path(n).name).read_bytes()
+                self.assertEqual(data, womd._request(n, "t", True).full_url.encode() * 2000)
+            self.assertFalse(list(Path(folder).glob("*.part")))
+
     def test_shard_choice(self):
         self.assertEqual(womd.choose_shards("training", 4), [0, 250, 500, 750])
         self.assertEqual(womd.object_name("validation", 7),

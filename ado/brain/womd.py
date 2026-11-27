@@ -218,7 +218,8 @@ def object_size(name, grant_path):
 def download(name, size, grant_path, destination):
     if destination.is_file() and destination.stat().st_size == size:
         return
-    partial = destination.with_suffix(".part")
+    # Shard names differ only after the first dot, so append: with_suffix() would give every shard the same file.
+    partial = destination.with_name(destination.name + ".part")
     try:
         with urlopen(_request(name, _token(grant_path), True), timeout=120) as response, partial.open("wb") as out:
             shutil.copyfileobj(response, out, 8 * MIB)
