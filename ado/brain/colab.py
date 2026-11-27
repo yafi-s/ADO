@@ -420,6 +420,13 @@ def _gcloud_token(gcloud):
     return token
 
 
+def _seconds_left(token):
+    """Remaining lifetime of an access token, as Google reports it."""
+    request = Request("https://oauth2.googleapis.com/tokeninfo", data=urlencode({"access_token": token}).encode("ascii"))
+    with urlopen(request, timeout=20) as response:
+        return int(json.load(response)["expires_in"])
+
+
 def access_boundary_rule(bucket=BUCKET, prefixes=PREFIXES):
     resource = f"projects/_/buckets/{bucket}"
     return {
@@ -458,7 +465,9 @@ def issue_job_grant(gcloud):
         with urlopen(request, timeout=20) as response:
             grant = json.load(response)
         token = grant["access_token"]
-        lifetime = min(GRANT_MAX_SECONDS, int(grant["expires_in"]))
+        # STS omits expires_in for some user credentials. The grant then lasts as long as its source token.
+        remaining = grant["expires_in"] if "expires_in" in grant else _seconds_left(source)
+        lifetime = min(GRANT_MAX_SECONDS, int(remaining))
         if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token) or token == source:
             raise ValueError
     except (URLError, OSError, ValueError, TypeError, KeyError):

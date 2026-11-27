@@ -117,7 +117,7 @@ class FakeResponse:
         return False
 
 
-def fake_urlopen(probe_status=None, sts_requests=None):
+def fake_urlopen(probe_status=None, sts_requests=None, sts_reports_expiry=True, source_seconds_left=1800):
     statuses = {"allowed": 200, "denied": 403, "listing": 403}
     statuses.update(probe_status or {})
 
@@ -126,8 +126,13 @@ def fake_urlopen(probe_status=None, sts_requests=None):
         if url == cb.STS_URL:
             if sts_requests is not None:
                 sts_requests.append(request)
-            body = json.dumps({"access_token": GRANT_TOKEN, "expires_in": 3599}).encode()
-            return FakeResponse(body)
+            grant = {"access_token": GRANT_TOKEN}
+            if sts_reports_expiry:
+                grant["expires_in"] = 3599
+            return FakeResponse(json.dumps(grant).encode())
+        if "tokeninfo" in url:
+            assert SOURCE_TOKEN in request.data.decode()
+            return FakeResponse(json.dumps({"expires_in": source_seconds_left}).encode())
         assert request.headers["Authorization"] == "Bearer " + GRANT_TOKEN
         if "maxResults" in url:
             code = statuses["listing"]
@@ -326,6 +331,19 @@ class BrainColabTests(unittest.TestCase):
         spec = self.spec_of(self.fake.scripts[0])
         self.assertEqual(spec["argv"], cb.extract_argv(2, 1))
         self.assertEqual(spec["cleanup"], [cb.GRANT_PATH])
+
+    def test_grant_lifetime_falls_back_to_the_source_token(self):
+        # Google's token service omits expires_in for some user credentials.
+        import time
+        with patch.object(cb, "_gcloud_token", return_value=SOURCE_TOKEN), \
+                patch.object(cb, "urlopen", side_effect=fake_urlopen(sts_reports_expiry=False)):
+            grant = cb.issue_job_grant("gcloud")
+        self.assertAlmostEqual(grant["expires_at"] - time.time(), 1800, delta=5)
+        with patch.object(cb, "_gcloud_token", return_value=SOURCE_TOKEN), \
+                patch.object(cb, "urlopen", side_effect=fake_urlopen(sts_reports_expiry=False,
+                                                                     source_seconds_left=120)):
+            with self.assertRaises(cb.ColabError):
+                cb.issue_job_grant("gcloud")
 
     def test_grant_removed_when_extraction_fails(self):
         self.record_session()

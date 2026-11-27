@@ -268,7 +268,7 @@ def main(argv=None):
     model = Brain(dim=args.dim, layers=args.layers, modes=args.modes).to(device)
     step_model = torch.compile(model) if args.compile else model
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    scaler = torch.cuda.amp.GradScaler(enabled=amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
     steps_per_epoch = math.ceil(count / args.batch)
     total_steps = args.epochs * steps_per_epoch
     budget = args.minutes * 60 if args.minutes else None
