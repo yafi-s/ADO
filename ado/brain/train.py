@@ -117,22 +117,49 @@ def _ade(paths, future):
     return (paths - future).norm(dim=-1).mean(dim=-1)
 
 
-def evaluate(model, data, amp=False):
-    future = data["future"]
-    speed = data["ego"][:, 0].float()
+def _on_route(points, route, chunk=8192):
+    """Distance from each point (N, P, 2) to its sample's route polyline, which starts at the ego."""
+    out = []
+    for start in range(0, len(points), chunk):
+        p = points[start:start + chunk].float()
+        path = torch.cat([torch.zeros_like(route[start:start + chunk, :1]), route[start:start + chunk]], dim=1).float()
+        a, ab = path[:, None, :-1], path[:, None, 1:] - path[:, None, :-1]
+        t = (((p[:, :, None] - a) * ab).sum(-1) / ab.pow(2).sum(-1).clamp_min(1e-6)).clamp(0, 1)
+        out.append((p[:, :, None] - (a + t[..., None] * ab)).norm(dim=-1).min(dim=-1).values)
+    return torch.cat(out)
+
+
+def situations(data):
+    """Label what the logged driver was doing, from the sample itself. Rare cases are scored and can be drawn more often."""
+    future, speed = data["future"], data["ego"][:, 0].float()
     travel = future[:, -1].norm(dim=-1)
-    final_speed = (future[:, -1] - future[:, -2]).norm(dim=-1) / scene.FUTURE_DT
+    ending = (future[:, -1] - future[:, -2]).norm(dim=-1) / scene.FUTURE_DT
+    agents, controls = data["agents"].float(), data["controls"].float()
+    ahead = data["agent_mask"] & (agents[..., 0] > 1.0) & (agents[..., :2].norm(dim=-1) < 50.0)
+    lead = (ahead & (_on_route(agents[..., :2], data["route"]) < 2.0)).any(dim=1)
+    must_stop = (controls[..., 2] + controls[..., 3] + controls[..., 5]) > 0
+    signal = (data["control_mask"] & must_stop & (controls[..., 6] > 0) & (controls[..., :2].norm(dim=-1) < 60.0)).any(dim=1)
+    slowing = (speed > 3.0) & (ending < 0.5 * speed) & (speed - ending > 2.0)
     groups = {
         "launch": (speed < 0.5) & (travel > 3.0),          # standing, then pulls away
         "hold": (speed < 0.5) & (travel < 0.5),            # standing, stays put
-        "brake": (speed > 4.0) & (final_speed < 1.0),      # moving, comes to a stop
+        "brake": (speed > 4.0) & (ending < 1.0),           # moving, comes to a stop
+        "yield": slowing & lead & ~signal,                 # slows hard behind a road user, no light or sign involved
+        "signal": slowing & signal,                        # slows hard for a red or yellow light or a stop sign
     }
-    groups["cruise"] = ~(groups["launch"] | groups["hold"] | groups["brake"])
+    groups["cruise"] = ~(groups["launch"] | groups["hold"] | groups["brake"] | groups["yield"] | groups["signal"])
+    return groups, speed
+
+
+def evaluate(model, data, amp=False):
+    future = data["future"]
+    groups, speed = situations(data)
 
     def behaviour(top):
         moved = top[:, -1].norm(dim=-1)
         ending = (top[:, -1] - top[:, -2]).norm(dim=-1) / scene.FUTURE_DT
-        rates = {"launch": moved > 1.5, "hold": moved < 1.0, "brake": ending < 2.0}
+        slows = ending < 0.5 * speed + 1.0
+        rates = {"launch": moved > 1.5, "hold": moved < 1.0, "brake": ending < 2.0, "yield": slows, "signal": slows}
         return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
                 for name, mask in groups.items() if name in rates}
 
@@ -176,7 +203,7 @@ def obstacle_probe(model, data, amp=False, limit=4000):
     direction = torch.nn.functional.normalize(onward - point, dim=-1)
     distance = point.norm(dim=-1)
 
-    def rate(kind, length, width):
+    def plans(kind, length, width):
         probe = {name: value.clone() for name, value in base.items()}
         if kind is not None:
             row = torch.zeros(len(index), scene.AGENT_FEATURES, device=index.device)
@@ -184,11 +211,25 @@ def obstacle_probe(model, data, amp=False, limit=4000):
             row[:, 6], row[:, 7], row[:, 8 + scene.KINDS.index(kind)] = length, width, 1.0
             probe["agents"][:, -1] = row.to(probe["agents"].dtype)      # token order carries no meaning
             probe["agent_mask"][:, -1] = True
-        top, _ = predict(model, probe, amp=amp)
-        return float((top[:, -1].norm(dim=-1) < distance - 4.5).float().mean())
+        top, every = predict(model, probe, amp=amp)
+        return top[:, -1].norm(dim=-1), every[:, :, -1].norm(dim=-1)
 
-    return {"samples": len(index), "stops_for_stopped_car": rate("vehicle", 4.6, 2.0),
-            "stops_for_pedestrian": rate("pedestrian", 0.8, 0.8), "stops_with_nothing_there": rate(None, 0, 0)}
+    limit_m = distance - 4.5
+    clear, _ = plans(None, 0, 0)
+    result = {"samples": len(index), "stops_with_nothing_there": float((clear < limit_m).float().mean())}
+    bands = {"4_to_8_mps": speed[index] < 8, "8_to_12_mps": (speed[index] >= 8) & (speed[index] < 12),
+             "over_12_mps": speed[index] >= 12}
+    for label, kind, length, width in (("stopped_car", "vehicle", 4.6, 2.0), ("pedestrian", "pedestrian", 0.8, 0.8)):
+        top, every = plans(kind, length, width)
+        stops = top < limit_m
+        result["stops_for_" + label] = float(stops.float().mean())
+        # Graded readouts: is any candidate a stop, and how much shorter does the chosen plan get?
+        result["any_candidate_stops_for_" + label] = float((every < limit_m[:, None]).any(dim=1).float().mean())
+        result["planned_travel_ratio_" + label] = float(top.mean() / clear.mean().clamp_min(1e-6))
+        result["by_speed_" + label] = {band: (float(stops[mask].float().mean()) if mask.any() else None)
+                                       for band, mask in bands.items()}
+    result["band_samples"] = {band: int(mask.sum()) for band, mask in bands.items()}
+    return result
 
 
 def _require(*modules):
@@ -238,6 +279,9 @@ def main(argv=None):
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--layers", type=int, default=4)
+    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--decoder-layers", type=int, default=2)
+    parser.add_argument("--probe-minutes", type=float, default=3.0, help="how often to log the obstacle probe")
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
@@ -269,7 +313,8 @@ def main(argv=None):
     print(f"{count} training, {len(val['ego'])} selection and {len(held['ego'])} scoring samples on {device} "
           f"({time.time() - started:.0f} s to load).", flush=True)
 
-    model = Brain(dim=args.dim, layers=args.layers, modes=args.modes).to(device)
+    model = Brain(dim=args.dim, heads=args.heads, layers=args.layers, decoder_layers=args.decoder_layers,
+                  modes=args.modes).to(device)
     step_model = torch.compile(model) if args.compile else model
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
@@ -278,16 +323,20 @@ def main(argv=None):
     budget = args.minutes * 60 if args.minutes else None
 
     # Stops and pull-aways are rare in recorded driving. Drawing them more often is still real data.
+    train_groups, _ = situations(train)
+    group_counts = {name: int(mask.sum()) for name, mask in train_groups.items()}
+    print("Training situations: " + json.dumps(group_counts), flush=True)
     weights = None
     if args.emphasis > 1.0:
-        speed, future = train["ego"][:, 0].float(), train["future"]
-        ending = (future[:, -1] - future[:, -2]).norm(dim=-1) / scene.FUTURE_DT
+        extra = args.emphasis - 1.0
         weights = torch.ones(count, device=device)
-        weights[(speed > 4.0) & (ending < 1.0)] = args.emphasis
-        weights[(speed < 0.5) & (future[:, -1].norm(dim=-1) > 3.0)] = 1.0 + (args.emphasis - 1.0) / 2
+        weights[train_groups["signal"] | train_groups["brake"]] = 1.0 + extra / 4
+        weights[train_groups["launch"]] = 1.0 + extra / 2
+        weights[train_groups["yield"]] = args.emphasis        # the case the first model failed
 
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done = 0, time.time(), 0, False
+    probed = saved = time.time()
     while not done:
         model.train()
         order = (torch.randperm(count, device=device) if weights is None
@@ -328,6 +377,16 @@ def main(argv=None):
               f"best-of-{args.modes} {min_ade:.3f} m  {time.time() - tick:.1f} s", flush=True)
         if ade < best:
             best, best_state = ade, copy.deepcopy(model.state_dict())
+        if time.time() - probed > args.probe_minutes * 60:
+            probe = obstacle_probe(model, val, amp=amp, limit=2000)
+            history[-1]["probe"] = probe
+            print("  obstacle probe: " + json.dumps({k: round(v, 3) for k, v in probe.items()
+                                                    if isinstance(v, float)}), flush=True)
+            probed = time.time()
+        if time.time() - saved > 300:       # keep something if the session dies mid-run
+            torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
+            (args.out / "progress.json").write_text(json.dumps(history) + "\n", encoding="utf8")
+            saved = time.time()
         if not budget and step >= total_steps:
             done = True
     if best_state is None:
@@ -347,7 +406,7 @@ def main(argv=None):
         scene=scene.VERSION, config=model.config, parameters=sum(p.numel() for p in model.parameters()),
         arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         device=torch.cuda.get_device_name(0) if amp else "cpu", torch=torch.__version__,
-        train_samples=count, epochs=epoch, steps=step, train_seconds=time.time() - begun,
+        train_samples=count, train_situations=group_counts, epochs=epoch, steps=step, train_seconds=time.time() - begun,
         total_seconds=time.time() - started, onnx_max_difference=parity,
         onnx_sha256=hashlib.sha256((args.out / "brain.onnx").read_bytes()).hexdigest(),
         data_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else None,

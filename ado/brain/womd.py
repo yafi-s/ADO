@@ -12,7 +12,7 @@ scenario.proto and map.proto at commit
 """
 import argparse
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -272,7 +272,11 @@ def main(argv=None):
     parser.add_argument("--samples-per-scenario", type=int, default=len(OFFSETS), choices=range(1, len(OFFSETS) + 1))
     parser.add_argument("--max-gb", type=float, default=60.0, help="refuse to stage more raw data than this")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2)))
+    parser.add_argument("--part", default="0/1", help="I/N: handle only every Nth file, starting at file I")
     args = parser.parse_args(argv)
+    part, parts = (int(v) for v in args.part.split("/"))
+    if not 0 <= part < parts:
+        parser.error("--part must be I/N with 0 <= I < N")
     root = args.out.resolve()
     if Path("/content") not in root.parents:
         parser.error("write Waymo-derived samples only under private Colab /content storage")
@@ -287,29 +291,31 @@ def main(argv=None):
             target = root / f"{prefix}-{index:05d}.npz"
             jobs.append(dict(name=name, raw=str(raw / Path(name).name), target=str(target), offsets=offsets,
                              done=target.is_file() and target.with_suffix(".json").is_file()))
-    pending = [j for j in jobs if not j["done"]]
-    for job in pending:
-        job["size"] = object_size(job["name"], args.grant)
-    total = sum(j["size"] for j in pending)
-    free = shutil.disk_usage(root).free
-    print(f"Staging {len(pending)} shards, {total / 1024 ** 3:.2f} GiB (free disk {free / 1024 ** 3:.1f} GiB).", flush=True)
-    if total > args.max_gb * 1024 ** 3 or total > free - 10 * 1024 ** 3:
-        raise SystemExit("That slice does not fit the staging budget. Ask for fewer shards.")
+    pending = [j for i, j in enumerate(jobs) if i % parts == part and not j["done"]]
     started = time.time()
-    for job in pending:
-        download(job["name"], job["size"], args.grant, Path(job["raw"]))
+    # The grant is only read here, while files download. Parsing afterwards needs no access.
+    with ThreadPoolExecutor(max_workers=8) as threads:
+        for job, size in zip(pending, threads.map(lambda j: object_size(j["name"], args.grant), pending)):
+            job["size"] = size
+        total = sum(j["size"] for j in pending)
+        free = shutil.disk_usage(root).free
+        print(f"Staging {len(pending)} shards, {total / 1024 ** 3:.2f} GiB (free disk {free / 1024 ** 3:.1f} GiB).",
+              flush=True)
+        if total > args.max_gb * 1024 ** 3 or total > free - 10 * 1024 ** 3:
+            raise SystemExit("That slice does not fit the staging budget. Use more parts or fewer shards.")
+        list(threads.map(lambda j: download(j["name"], j["size"], args.grant, Path(j["raw"])), pending))
     print(f"Downloaded in {time.time() - started:.0f} s. Extracting with {args.workers} workers.", flush=True)
 
-    receipts = []
-    for job in jobs:
-        if job["done"]:
-            receipts.append(json.loads(Path(job["target"]).with_suffix(".json").read_text()))
     started = time.time()
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for receipt in pool.map(extract_shard, pending):
-            receipts.append(receipt)
-            print(f"{receipt['file']}: {receipt['samples']} samples from {receipt['scenarios']} scenarios", flush=True)
+    if pending:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            for receipt in pool.map(extract_shard, pending):
+                print(f"{receipt['file']}: {receipt['samples']} samples from {receipt['scenarios']} scenarios",
+                      flush=True)
     shutil.rmtree(raw, ignore_errors=True)
+    # Every finished shard counts, whichever batch produced it.
+    receipts = [json.loads(Path(j["target"]).with_suffix(".json").read_text()) for j in jobs
+                if Path(j["target"]).is_file() and Path(j["target"]).with_suffix(".json").is_file()]
     source = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (Path(__file__), Path(scene.__file__))}
     summary = dict(version=scene.VERSION, bucket=BUCKET, offsets=offsets, source_sha256=source,
                    samples={k: sum(r["samples"] for r in receipts if r["file"].startswith(k)) for k in ("train", "val")},

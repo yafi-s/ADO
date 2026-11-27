@@ -276,11 +276,73 @@ else:
 """
 
 
-def extract_argv(train_shards, val_shards, samples_per_scenario=None):
+def detach_script(argv, run, cwd=REMOTE_SRC):
+    """Start `python -u <argv>` as its own process group, logging into the run folder, and return at once.
+
+    A dropped connection then cannot take the job with it. `watch_script` reports on it.
+    """
+    validate_run_name(run)
+    spec = {"argv": [str(a) for a in argv], "cwd": cwd, "dir": f"{REMOTE_RUNS}/{run}"}
+    script = "import json\n_ADO_SPEC = " + _embed(spec) + """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+_dir = Path(_ADO_SPEC['dir'])
+_dir.mkdir(parents=True, exist_ok=True)
+(_dir / 'metrics.json').unlink(missing_ok=True)
+with open(_dir / 'train.log', 'ab') as _log:
+    _proc = subprocess.Popen([sys.executable, '-u'] + _ADO_SPEC['argv'], cwd=_ADO_SPEC['cwd'],
+                             env=dict(os.environ, PYTHONUNBUFFERED='1'), stdin=subprocess.DEVNULL,
+                             stdout=_log, stderr=subprocess.STDOUT, start_new_session=True)
+(_dir / 'pid').write_text(str(_proc.pid))
+print('ADO_DETACHED %d' % _proc.pid, flush=True)
+"""
+    script.encode("ascii")
+    return script
+
+
+def watch_script(run, lines=12):
+    """Print the tail of a detached run's log and one of ADO_STATE finished|running|stopped|missing."""
+    validate_run_name(run)
+    spec = {"dir": f"{REMOTE_RUNS}/{run}", "lines": int(lines)}
+    script = "import json\n_ADO_SPEC = " + _embed(spec) + """
+from pathlib import Path
+
+_dir = Path(_ADO_SPEC['dir'])
+_state = 'missing'
+if (_dir / 'metrics.json').is_file():
+    _state = 'finished'
+elif (_dir / 'pid').is_file():
+    _state = 'stopped'
+    try:
+        # Field 3 of /proc/<pid>/stat is the process state; Z is an exited job nobody has collected.
+        _stat = Path('/proc/%d/stat' % int((_dir / 'pid').read_text())).read_text()
+        if _stat.rsplit(')', 1)[1].split()[0] != 'Z':
+            _state = 'running'
+    except (OSError, ValueError, IndexError):
+        pass
+_log = _dir / 'train.log'
+if _log.is_file():
+    with _log.open('rb') as _stream:
+        _stream.seek(max(0, _log.stat().st_size - 30000))
+        _text = _stream.read().decode('utf-8', 'replace')
+    for _line in _text.splitlines()[-_ADO_SPEC['lines']:]:
+        print(_line[:600])
+print('ADO_STATE ' + _state, flush=True)
+"""
+    script.encode("ascii")
+    return script
+
+
+def extract_argv(train_shards, val_shards, samples_per_scenario=None, part=None):
     argv = ["-m", "ado.brain.womd", "--out", REMOTE_DATA, "--train-shards", str(train_shards),
             "--val-shards", str(val_shards), "--grant", GRANT_PATH]
     if samples_per_scenario is not None:
         argv += ["--samples-per-scenario", str(samples_per_scenario)]
+    if part is not None:
+        argv += ["--part", f"{part[0]}/{part[1]}"]
     return argv
 
 
@@ -574,9 +636,16 @@ class Runner:
         removed = {line.strip()[len("ADO_REMOVED "):] for line in lines if line.startswith("ADO_REMOVED ")}
         return code, exit_code, removed
 
-    def extract(self, train_shards, val_shards, samples_per_scenario=None):
+    def extract(self, train_shards, val_shards, samples_per_scenario=None, parts=1):
+        """Extract in `parts` batches. Each batch gets its own short-lived grant, used only while it downloads."""
+        if parts == 1:
+            return self._extract(extract_argv(train_shards, val_shards, samples_per_scenario))
+        for index in range(parts):
+            self.say(f"Batch {index + 1} of {parts}.")
+            self._extract(extract_argv(train_shards, val_shards, samples_per_scenario, (index, parts)))
+
+    def _extract(self, argv):
         state = self.session()
-        argv = extract_argv(train_shards, val_shards, samples_per_scenario)
         if self.dry:
             self.say("(dry run) would exchange the local gcloud token at Google STS for a read-only grant:")
             self.say(json.dumps(access_boundary_rule(), indent=2))
@@ -618,9 +687,16 @@ class Runner:
             print(f"Warning: could not confirm removal of {GRANT_PATH}; run `colab rm -s {name} {GRANT_PATH}`.",
                   file=sys.stderr, flush=True)
 
-    def train(self, run, minutes=None, epochs=None, extra=""):
+    def train(self, run, minutes=None, epochs=None, extra="", detach=False):
         argv = train_argv(run, minutes, epochs, extra)
         state = self.session()
+        if detach:
+            code, lines = self.colab.exec_script(state["name"], detach_script(argv, run), "ado_detach.py",
+                                                 SHORT_IDLE_TIMEOUT, "start detached training")
+            if not self.dry and find_marker(lines, "ADO_DETACHED") is None:
+                raise ColabError(f"Could not confirm that run {run} started (colab exit {code}); try `watch`.")
+            self.say(f"Run {run} is training on Colab. Follow it with `watch --name {run}`.")
+            return
         code, exit_code, _ = self.run_job(state, argv, "ado_train.py")
         if self.dry:
             return
@@ -634,6 +710,18 @@ class Runner:
         elif exit_code != "0":
             raise ColabError(f"Training failed (exit {exit_code}).")
         self.say(f"Training run {run} finished in {REMOTE_RUNS}/{run}.")
+
+    def watch(self, run, lines=12):
+        """Show the tail of a detached run's log. Returns finished, running, stopped or missing."""
+        state = self.session()
+        code, output = self.colab.exec_script(state["name"], watch_script(run, lines), "ado_watch.py",
+                                              SHORT_IDLE_TIMEOUT, "check run")
+        if self.dry:
+            return None
+        status = find_marker(output, "ADO_STATE")
+        if status is None:
+            raise ColabError(f"Could not read the state of run {run} (colab exit {code}).")
+        return status
 
     def _has_metrics(self, state, run):
         try:
@@ -753,11 +841,17 @@ def build_parser():
     extract.add_argument("--train-shards", type=_positive_int, required=True)
     extract.add_argument("--val-shards", type=_positive_int, required=True)
     extract.add_argument("--samples-per-scenario", type=_positive_int)
+    extract.add_argument("--parts", type=_positive_int, default=1,
+                         help="Split the files into this many batches, each with a fresh read grant")
     train = sub.add_parser("train", help="Train on the VM")
     train.add_argument("--name", required=True)
     train.add_argument("--minutes", type=_positive_float)
     train.add_argument("--epochs", type=_positive_int)
     train.add_argument("--extra", default="", help="Extra train flags, split with shlex")
+    train.add_argument("--detach", action="store_true", help="Start the run and return; follow it with watch")
+    watch = sub.add_parser("watch", help="Show the log tail and state of a detached run")
+    watch.add_argument("--name", required=True)
+    watch.add_argument("--lines", type=_positive_int, default=12)
     pull = sub.add_parser("pull", help="Download a training run into the private dir")
     pull.add_argument("--name", required=True)
     sub.add_parser("status", help="Show the recorded session and colab status")
@@ -783,12 +877,14 @@ def main(argv=None, repo_root=REPO_ROOT):
         elif args.command == "push":
             runner.push()
         elif args.command == "extract":
-            runner.extract(args.train_shards, args.val_shards, args.samples_per_scenario)
+            runner.extract(args.train_shards, args.val_shards, args.samples_per_scenario, args.parts)
         elif args.command == "train":
             minutes = args.minutes
             if minutes is not None and minutes.is_integer():
                 minutes = int(minutes)
-            runner.train(args.name, minutes, args.epochs, args.extra)
+            runner.train(args.name, minutes, args.epochs, args.extra, args.detach)
+        elif args.command == "watch":
+            print("state: " + str(runner.watch(args.name, args.lines)))
         elif args.command == "pull":
             runner.pull(args.name)
         elif args.command == "status":

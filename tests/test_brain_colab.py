@@ -346,6 +346,33 @@ class BrainColabTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("finished on Colab", out + err)
 
+    def test_detached_training_and_watch(self):
+        import ast
+        self.record_session()
+        self.fake.exec_output["ado_detach.py"] = "ADO_DETACHED 4242\n"
+        code, out, err = self.main("train", "--name", "big", "--minutes", "60", "--detach")
+        self.assertEqual(code, 0, err)
+        ast.parse(self.fake.scripts[-1])
+        self.assertIn("start_new_session=True", self.fake.scripts[-1])
+        self.assertIn("/content/brain-runs/big", self.fake.scripts[-1])
+        self.fake.exec_output["ado_watch.py"] = "epoch 3\nADO_STATE running\n"
+        code, out, err = self.main("watch", "--name", "big")
+        self.assertEqual(code, 0, err)
+        ast.parse(self.fake.scripts[-1])
+        self.assertIn("state: running", out)
+        code, out, err = self.main("watch", "--name", "bad name; rm -rf /")
+        self.assertNotEqual(code, 0)
+
+    def test_extract_in_parts_issues_a_grant_per_batch(self):
+        self.record_session()
+        self.fake.exec_output["ado_extract.py"] = self.extract_ok_output
+        requests = []
+        code, out, err = self.main("extract", "--train-shards", "4", "--val-shards", "2", "--parts", "3",
+                                   urlopen=fake_urlopen(sts_requests=requests))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual([self.spec_of(s)["argv"][-1] for s in self.fake.scripts], ["0/3", "1/3", "2/3"])
+
     def test_grant_lifetime_falls_back_to_the_source_token(self):
         # Google's token service omits expires_in for some user credentials.
         import time
