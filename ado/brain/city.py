@@ -123,8 +123,21 @@ def run(world, args, planner=None):
             if args.record:
                 driver = made["recorder"] = sim.Recorder(driver, made["reader"])
             return driver
-        summary, trace, _, _ = episode(world, "journey", args.seed, "ado-brain", None, range_only=True,
-                                       observation_factory=observer, **common)
+        if args.film:
+            # A chase camera for people to watch. The planner still reads the simulator's ground truth.
+            from crosswalk.journey_capture import JourneyWorld
+            from crosswalk.showcase import ChaseCapture
+            with (args.out / "chase.mjpeg").open("wb") as stream:
+                camera = ChaseCapture(1920, 1080, 67, stream)
+                try:
+                    summary, trace, _, _ = episode(JourneyWorld(world, camera), "journey", args.seed, "ado-brain", None,
+                                                   range_only=True, observation_factory=observer, **common)
+                finally:
+                    camera.close()
+                    made["film"] = camera.rows          # where each frame is in the file, and the camera's pose
+        else:
+            summary, trace, _, _ = episode(world, "journey", args.seed, "ado-brain", None, range_only=True,
+                                           observation_factory=observer, **common)
     else:
         from crosswalk.city_drive import LoggedDriver, load_driver
         driver, _, schema = load_driver(V07)
@@ -227,6 +240,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int)
     parser.add_argument("--quality", default="Low")
     parser.add_argument("--record", action="store_true", help="student: also save what the planner saw on every tick")
+    parser.add_argument("--film", action="store_true",
+                        help="student: film the drive from a chase camera (implies --rendered)")
     parser.add_argument("--rendered", action="store_true", help="student: use a rendering server (still no cameras)")
     args = parser.parse_args(argv)
     if (args.out / "summary.json").is_file():
@@ -241,7 +256,7 @@ def main(argv=None):
         from .runtime import Planner
         planner = Planner(args.model)
     port = args.port or (2568 if student else 2468)
-    options = dict(physics_only=True) if student and not args.rendered else dict(quality=args.quality)
+    options = dict(physics_only=True) if student and not (args.rendered or args.film) else dict(quality=args.quality)
     args.out.mkdir(parents=True, exist_ok=True)
     with simulator(port, map_name="Town03_Opt", **options) as world:
         summary, trace, made = run(world, args, planner)
@@ -251,6 +266,8 @@ def main(argv=None):
             raise RuntimeError(f"{len(made['recorder'].rows)} recorded scenes for {len(trace)} scored frames")
         made["recorder"].save(args.out / "scenes.jsonl.gz", seed=args.seed, schedule=args.schedule,
                               crossing_delay=args.crossing_delay)
+    if "film" in made:
+        write_json(args.out / "chase-frames.json", made["film"])
     full = args.steps >= 9000
     result = grade(summary, trace, student) if full or summary["outcome"] != "timeout" else None
     summary["ego_front_m"] = round(made["reader"].front, 3)
