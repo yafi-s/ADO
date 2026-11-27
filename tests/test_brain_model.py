@@ -103,7 +103,7 @@ class Planner(unittest.TestCase):
             np.savez_compressed(data / "val-00000.npz", **synthetic(600, 11))
             np.savez_compressed(data / "val-00001.npz", **synthetic(600, 13))
             train.main(["--data", str(data), "--out", str(out), "--epochs", "25", "--batch", "256",
-                        "--dim", "64", "--layers", "2", "--device", "cpu"])
+                        "--dim", "64", "--layers", "2", "--device", "cpu", "--emphasis", "3"])
             report = json.loads((out / "metrics.json").read_text())
             scores = report["validation"]
             self.assertLess(scores["model"]["ade"], 0.5 * scores["constant_speed"]["ade"])

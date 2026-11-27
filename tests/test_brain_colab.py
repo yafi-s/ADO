@@ -65,6 +65,7 @@ class FakeCLI:
         self.exec_output = {}
         self.fail = set()
         self.remote_files = {}
+        self.listings = {}
 
     def _record(self, cmd):
         cmd = [str(c) for c in cmd]
@@ -87,6 +88,8 @@ class FakeCLI:
             self.uploads[args[4]] = Path(args[3]).read_bytes()
         elif sub == "download":
             Path(args[4]).write_bytes(self.remote_files[args[3]])
+        elif sub == "ls":
+            out = self.listings.get(args[3], "")
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     def popen(self, cmd, **kwargs):
@@ -331,6 +334,17 @@ class BrainColabTests(unittest.TestCase):
         spec = self.spec_of(self.fake.scripts[0])
         self.assertEqual(spec["argv"], cb.extract_argv(2, 1))
         self.assertEqual(spec["cleanup"], [cb.GRANT_PATH])
+
+    def test_training_survives_a_dropped_connection_only_if_the_run_finished(self):
+        self.record_session()
+        self.fake.exec_output["ado_train.py"] = "epoch 1\nADO_TRAIN_OK {}\n"       # no ADO_EXIT: connection lost
+        code, out, err = self.main("train", "--name", "v9")
+        self.assertNotEqual(code, 0)
+        self.assertIn("may still be running", out + err)
+        self.fake.listings["content/brain-runs/v9"] = "brain.onnx\ncheckpoint.pt\nmetrics.json\n"
+        code, out, err = self.main("train", "--name", "v9")
+        self.assertEqual(code, 0, err)
+        self.assertIn("finished on Colab", out + err)
 
     def test_grant_lifetime_falls_back_to_the_source_token(self):
         # Google's token service omits expires_in for some user credentials.

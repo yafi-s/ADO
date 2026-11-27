@@ -625,10 +625,22 @@ class Runner:
         if self.dry:
             return
         if exit_code is None:
-            raise ColabError(f"Training did not report an exit status (colab exit {code}).")
-        if exit_code != "0":
+            # The connection can drop while the job carries on. The trainer removes metrics.json when
+            # it starts and writes it last, so finding it means this run finished.
+            if not self._has_metrics(state, run):
+                raise ColabError(f"Training did not report an exit status (colab exit {code}). The job may "
+                                 f"still be running; check `status`, then `pull --name {run}` once it is idle.")
+            self.say("The connection dropped, but the run finished on Colab.")
+        elif exit_code != "0":
             raise ColabError(f"Training failed (exit {exit_code}).")
         self.say(f"Training run {run} finished in {REMOTE_RUNS}/{run}.")
+
+    def _has_metrics(self, state, run):
+        try:
+            listing = self.colab.run(["ls", "-s", state["name"], f"{REMOTE_RUNS.lstrip('/')}/{run}"], timeout=60)
+        except ColabError:
+            return False
+        return "metrics.json" in listing.split()
 
     def pull(self, run):
         validate_run_name(run)

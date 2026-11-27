@@ -242,10 +242,14 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
     parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--emphasis", type=float, default=1.0,
+                        help="how many times more often to draw logged stops; pull-aways get half the extra")
     parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args(argv)
 
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "metrics.json").unlink(missing_ok=True)     # its presence means this run finished
     torch.manual_seed(args.seed)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
     amp = device.type == "cuda"
@@ -273,12 +277,21 @@ def main(argv=None):
     total_steps = args.epochs * steps_per_epoch
     budget = args.minutes * 60 if args.minutes else None
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    # Stops and pull-aways are rare in recorded driving. Drawing them more often is still real data.
+    weights = None
+    if args.emphasis > 1.0:
+        speed, future = train["ego"][:, 0].float(), train["future"]
+        ending = (future[:, -1] - future[:, -2]).norm(dim=-1) / scene.FUTURE_DT
+        weights = torch.ones(count, device=device)
+        weights[(speed > 4.0) & (ending < 1.0)] = args.emphasis
+        weights[(speed < 0.5) & (future[:, -1].norm(dim=-1) > 3.0)] = 1.0 + (args.emphasis - 1.0) / 2
+
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done = 0, time.time(), 0, False
     while not done:
         model.train()
-        order = torch.randperm(count, device=device)
+        order = (torch.randperm(count, device=device) if weights is None
+                 else torch.multinomial(weights, count, replacement=True))
         running, batches, tick = 0.0, 0, time.time()
         for start in range(0, count, args.batch):
             progress = (time.time() - begun) / budget if budget else step / total_steps
