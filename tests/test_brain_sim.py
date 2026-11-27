@@ -1,0 +1,144 @@
+"""The simulator adapter: CARLA-convention inputs must give the same planner sample as the Waymo-convention ones.
+
+No simulator runs here. The real-map tests load Town01's OpenDRIVE file with
+the `carla` Python module alone and are skipped where either is missing.
+"""
+import math
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from ado.brain import scene, sim
+
+ROOT = Path(__file__).resolve().parents[1]
+TOWN01 = ROOT / ".local" / "Town01_Opt-1.0.xodr"
+try:
+    import carla
+except ImportError:
+    carla = None
+
+
+def turn_left_road():
+    """Right-handed world: a lane east for 40 m, then a quarter turn to the left (north)."""
+    straight = np.column_stack([np.linspace(0, 40, 81), np.zeros(81)])
+    angles = np.linspace(-math.pi / 2, 0, 40)
+    turn = np.array([40.0, 12.0]) + 12.0 * np.column_stack([np.cos(angles), np.sin(angles)])
+    north = np.column_stack([np.full(100, 52.0), np.linspace(12.5, 62, 100)])
+    return {1: (scene.resample(straight, 2.0), (2,)), 2: (scene.resample(np.vstack([turn, north]), 2.0), ())}
+
+
+class Conversion(unittest.TestCase):
+    def test_same_scene_described_both_ways_gives_the_same_sample(self):
+        lanes = turn_left_road()
+        pieces = scene.lane_pieces(lanes)
+        path = np.vstack([lanes[1][0], lanes[2][0][1:]])
+        # Right-handed description: ego at (30, 0.3) heading 0.05 rad, 6 m/s.
+        frame = scene.Frame(30.0, 0.3, 0.05)
+        agents = [("vehicle", 44.0, 6.0, 1.2, 1.0, 3.0, 4.6, 2.0),          # ahead and to the LEFT, turning north
+                  ("pedestrian", 36.0, -4.0, math.pi / 2, 0.0, 1.4, 0.9, 0.9)]   # on the right, walking left
+        controls = [("red", 40.0, 0.0), ("green", 52.0, 30.0)]
+        expected = scene.make_sample(6.0, frame, agents, pieces, controls, scene.route_from_path(path, frame))
+
+        # The same scene in CARLA terms: y and yaw mirrored, ego origin 1.4 m behind its box centre.
+        yaw = -math.degrees(0.05)
+        origin = sim.box_centre(30.0, -0.3, yaw, -1.4, 0.0)
+        got_frame = sim.ego_frame(*origin, yaw, 1.4, 0.0)
+        rows = [sim.agent_row("vehicle", 44.0, -6.0, -math.degrees(1.2), 1.0, -3.0, 2.3, 1.0),
+                sim.agent_row("pedestrian", 36.0, 4.0, -90.0, 0.0, -1.4, 0.45, 0.45)]
+        lights = [("red", 40.0, -0.0), ("green", 52.0, -30.0)]
+        got = sim.build_sample(got_frame, 6.0, rows, lights, pieces, path)
+        for name in scene.ARRAYS:
+            np.testing.assert_allclose(got[name], expected[name], atol=1e-4, err_msg=name)
+        # And the handedness itself: the car that CARLA puts at smaller y is on the planner's left.
+        car = got["agents"][np.argmax(got["agents"][:, 8])]
+        self.assertGreater(car[1], 0.0)
+        self.assertGreater(got["route"][-1, 1], 5.0)                # the route turns left
+
+    def test_box_centre_and_small_walkers(self):
+        # Actor origin at (10, 5) facing CARLA yaw 90 (towards +y); box centre 1.5 m ahead of the origin.
+        self.assertTrue(np.allclose(sim.box_centre(10.0, 5.0, 90.0, 1.5, 0.0), (10.0, 6.5)))
+        self.assertTrue(np.allclose(sim.box_centre(10.0, 5.0, 0.0, 0.0, 1.0), (10.0, 6.0)))     # 1 m to its right
+        row = sim.agent_row("pedestrian", 0.0, 0.0, 0.0, 0.0, 0.0, 0.18, 0.18)
+        self.assertEqual(row[6:], (sim.PEDESTRIAN_BOX, sim.PEDESTRIAN_BOX))
+        self.assertEqual(sim.actor_kind("walker.pedestrian.0012"), "pedestrian")
+        self.assertEqual(sim.actor_kind("vehicle.bh.crossbike", 2), "cyclist")
+        self.assertEqual(sim.actor_kind("vehicle.yamaha.yzf", 2), "vehicle")
+        self.assertIsNone(sim.actor_kind("traffic.traffic_light"))
+
+
+class Following(unittest.TestCase):
+    @staticmethod
+    def plan(speed, curve=0.0, steps=scene.FUTURE_STEPS):
+        along = speed * scene.FUTURE_DT * np.arange(1, steps + 1)
+        return np.column_stack([along, curve * along ** 2])
+
+    def test_steers_towards_the_path_and_matches_its_speed(self):
+        steer, throttle, brake = sim.Follower().control(self.plan(8.0, curve=0.01), 8.0)       # bends left
+        self.assertLess(steer, -0.005)                              # CARLA: negative steer is left
+        self.assertLess(throttle, 0.05)
+        self.assertEqual(brake, 0.0)
+        self.assertGreater(sim.Follower().control(self.plan(8.0, curve=-0.01), 8.0)[0], 0.005)
+        self.assertAlmostEqual(sim.Follower().control(self.plan(8.0), 8.0)[0], 0.0, places=6)
+        _, throttle, brake = sim.Follower().control(self.plan(8.0), 5.0)                         # plan is faster
+        self.assertGreater(throttle, 0.5)
+        self.assertEqual(brake, 0.0)
+        _, throttle, brake = sim.Follower().control(self.plan(3.0), 8.0)                         # plan is slower
+        self.assertEqual(throttle, 0.0)
+        self.assertGreater(brake, 0.5)
+
+    def test_holds_the_brake_when_the_plan_is_to_stay(self):
+        follower = sim.Follower()
+        follower.control(self.plan(6.0, curve=0.01), 6.0)
+        held = follower.steer
+        steer, throttle, brake = follower.control(np.zeros((scene.FUTURE_STEPS, 2)), 0.1)
+        self.assertEqual((throttle, brake), (0.0, 1.0))
+        self.assertEqual(steer, held)                               # a plan with no length gives no direction
+
+
+@unittest.skipIf(carla is None or not TOWN01.is_file(), "needs the carla module and the local Town01 OpenDRIVE file")
+class Town01(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.map = carla.Map("Town01_Opt", TOWN01.read_text(encoding="utf8"))
+        cls.lanes = sim.lanes_from_map(cls.map)
+
+    def test_lanes_are_connected_centre_lines(self):
+        self.assertGreater(len(self.lanes), 100)
+        dead_ends = 0
+        for line, exits in self.lanes.values():
+            steps = np.hypot(*np.diff(line, axis=0).T)
+            self.assertLess(steps.max(), scene.LANE_SPACING + 0.05)   # no gap where a lane was cut short
+            dead_ends += not exits
+            for other in exits:
+                self.assertLess(np.hypot(*(self.lanes[other][0][0] - line[-1])), 0.5)
+        self.assertLess(dead_ends, 0.1 * len(self.lanes))
+
+    def test_a_car_on_a_town01_lane_gets_a_full_sample(self):
+        pieces = scene.lane_pieces(self.lanes)
+        def straight(w):
+            onward = w.next(30.0)
+            return (not w.is_junction and len(onward) == 1 and onward[0].road_id == w.road_id
+                    and abs(onward[0].transform.rotation.yaw - w.transform.rotation.yaw) < 0.5)
+        start = next(w for w in self.map.generate_waypoints(5.0) if straight(w))
+        route, at = [start], start
+        for _ in range(70):
+            at = at.next(1.0)[0]
+            route.append(at)
+        path = sim.mirror([(w.transform.location.x, w.transform.location.y) for w in route])
+        pose = start.transform
+        frame = sim.ego_frame(pose.location.x, pose.location.y, pose.rotation.yaw)
+        ahead = route[20].transform
+        lead = sim.agent_row("vehicle", ahead.location.x, ahead.location.y, ahead.rotation.yaw, 0.0, 0.0, 2.3, 1.0)
+        sample = sim.build_sample(frame, 7.0, [lead], [("red", ahead.location.x, ahead.location.y)], pieces, path)
+        self.assertGreater(int(sample["lane_mask"].sum()), 4)
+        np.testing.assert_allclose(sample["route"][0], (scene.ROUTE_SPACING, 0.0), atol=0.3)    # straight ahead
+        np.testing.assert_allclose(sample["agents"][0, :4], (20.0, 0.0, 1.0, 0.0), atol=0.3)    # the lead, facing our way
+        self.assertEqual(sample["controls"][0, 6], 1.0)                                          # the light is on the route
+        # The ego's own lane must be among the lane pieces, running forward under the car.
+        own = np.abs(sample["lanes"][sample["lane_mask"]][..., 1]).min(axis=1) < 0.3
+        self.assertTrue(own.any())
+
+
+if __name__ == "__main__":
+    unittest.main()
