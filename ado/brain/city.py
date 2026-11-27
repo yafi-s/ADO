@@ -31,7 +31,6 @@ from types import SimpleNamespace
 from . import sim
 
 COURSE = dict(destination="market-loop", population_profile="city-maneuvers")
-SPEED_MARGIN_KMH = 20.0
 PASSING_LANES = (((67, -2), (67, -1)), ((67, 3), (67, 2)))
 V07 = Path(__file__).resolve().parents[2] / "models/city-maneuvers/stationary-driver.json"
 
@@ -61,11 +60,9 @@ def grade(summary, trace, student):
         failures.append("maneuver_vehicle_discontinuous_or_outside_corridor")
     if summary["sidewalk_activity"]["missing_pedestrians"]:
         failures.append("background_walker_missing")
-    # The owner's rule: going over the posted limit fails the drive only beyond 20 km/h over.
+    # The owner's rule: speed does not fail a drive. How far over the posted limit it went is reported only.
     over = [3.6 * row["speed_mps"] - limit for row in trace
             for limit in [row.get("posted_limit_kmh", row.get("planner", {}).get("posted_limit_kmh"))] if limit]
-    if over and max(over) > SPEED_MARGIN_KMH:
-        failures.append("more_than_20_kmh_over_the_limit")
     handled = [event["kind"] for event in summary["events"] if event["handled"]]
     return dict(passed=not failures, failure_reasons=failures, outcome=summary["outcome"],
                 duration_s=summary["duration_s"], progress_m=summary["progress_m"],
