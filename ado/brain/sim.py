@@ -60,7 +60,9 @@ def build_sample(frame, speed, agents, lights, pieces, route_path):
     if route is None:
         return None
     controls = [(name, float(x), -float(y)) for name, x, y in lights]
-    return scene.make_sample(float(speed), frame, agents, pieces, controls, route)
+    sample = scene.make_sample(float(speed), frame, agents, pieces, controls, route)
+    sample["frame"] = frame              # not a model input; lets a recording express later positions in this frame
+    return sample
 
 
 def lanes_from_map(road_map, spacing=scene.LANE_SPACING):
@@ -157,9 +159,9 @@ class Follower:
     scripted cars.
     """
 
-    def __init__(self, wheelbase=2.85, max_steer_deg=70.0):
-        self.wheelbase, self.max_steer = wheelbase, math.radians(max_steer_deg)
-        self.steer = 0.0
+    def __init__(self, wheelbase=2.85, max_steer_deg=70.0, dt=0.1):
+        self.wheelbase, self.max_steer, self.dt = wheelbase, math.radians(max_steer_deg), dt
+        self.steer = self.carry = 0.0
 
     def control(self, path, speed):
         path = np.vstack([[0.0, 0.0], np.asarray(path, dtype=np.float64)])
@@ -167,10 +169,14 @@ class Follower:
         # Aim for the speed the plan holds between 0.5 s and 1.0 s from now; the car needs that long to respond.
         target = (along[2] - along[1]) / scene.FUTURE_DT
         error = target - speed
-        throttle = float(np.clip(0.40 * error, 0.0, 0.75))
-        brake = float(np.clip(-0.35 * error, 0.0, 1.0))
+        # The carried term is the steady pedal a proportional response cannot hold: cruising, and getting a
+        # car at rest to answer a slow plan.
+        self.carry = float(np.clip(self.carry + 0.25 * error * self.dt, -0.3, 0.5))
+        pedal = 0.40 * error + self.carry
+        throttle = float(np.clip(pedal, 0.0, 0.75))
+        brake = float(np.clip(-0.875 * pedal, 0.0, 1.0))
         if along[-1] < 0.5 and speed < 0.5:                 # the plan is to stay put
-            throttle, brake = 0.0, 1.0
+            throttle, brake, self.carry = 0.0, 1.0, 0.0
         reach = min(float(np.clip(speed, 4.0, 10.0)), along[-1])
         if reach > 1.0:                                     # a shorter plan gives no direction: keep the wheel
             aim = np.array([np.interp(reach, along, path[:, 0]), np.interp(reach, along, path[:, 1])])
@@ -198,3 +204,44 @@ class Driver:
         self.last_info = dict(chosen=chosen, confidence=round(float(confidence[chosen]), 4),
                               planned_travel_m=round(float(np.hypot(*paths[chosen][-1])), 3))
         return control
+
+
+class Recorder:
+    """Wraps another driver's observer and notes the planner's view of the scene on every tick.
+
+    The wrapped driver still does all the driving. Afterwards `samples()` pairs
+    each scene with where that driver actually took the car over the next four
+    seconds, which is the planner's training target.
+    """
+
+    def __init__(self, inner, reader, dt=0.1):
+        self._inner, self._reader, self._dt = inner, reader, dt
+        self.rows = []
+
+    def _note(self):
+        pose = self._reader.ego.get_transform()
+        centre = box_centre(pose.location.x, pose.location.y, pose.rotation.yaw, *self._reader.offset)
+        self.rows.append((self._reader.sample(), (centre[0], -centre[1])))
+
+    def __getattr__(self, name):
+        value = getattr(self._inner, name)
+        if name not in ("observe", "observe_and_predict"):
+            return value
+
+        def noted(*args, **kwargs):
+            self._note()
+            return value(*args, **kwargs)
+        return noted
+
+    def samples(self):
+        """(samples, futures) for every tick that has four more seconds of driving after it."""
+        stride = round(scene.FUTURE_DT / self._dt)
+        centres = np.array([centre for _, centre in self.rows], dtype=np.float64).reshape(-1, 2)
+        samples, futures = [], []
+        for index, (sample, _) in enumerate(self.rows[:max(0, len(self.rows) - stride * scene.FUTURE_STEPS)]):
+            if sample is None:
+                continue
+            ahead = centres[index + stride:index + stride * scene.FUTURE_STEPS + 1:stride]
+            samples.append(sample)
+            futures.append(sample["frame"].points(ahead).astype(np.float32))
+        return samples, futures
