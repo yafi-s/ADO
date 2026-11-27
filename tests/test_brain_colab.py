@@ -401,6 +401,43 @@ class BrainColabTests(unittest.TestCase):
         self.assertEqual(len(requests), 3)
         self.assertEqual([self.spec_of(s)["argv"][-1] for s in self.fake.scripts], ["0/3", "1/3", "2/3"])
 
+    def test_a_command_that_reports_a_lost_connection_or_goes_silent_is_stopped(self):
+        import threading
+
+        class Hung:
+            """A CLI process that prints once and then never ends, like the real one did."""
+            def __init__(self, first):
+                self.killed = threading.Event()
+                outer = self
+
+                class Stream:
+                    def __iter__(self):
+                        yield first
+                        outer.killed.wait(5)
+
+                    def close(self):
+                        pass
+                self.stdout = Stream()
+
+            def kill(self):
+                self.killed.set()
+
+            def wait(self):
+                return 1
+
+        client = cb.Colab("colab", out=io.StringIO())
+        process = Hung("RuntimeError: Connection was lost.\n")
+        with patch.object(cb.subprocess, "Popen", return_value=process):
+            with self.assertRaises(cb.ColabError):
+                client.stream(["exec"])
+        self.assertTrue(process.killed.is_set())
+        client.silence = 0.2
+        process = Hung("Staging 42 shards\n")
+        with patch.object(cb.subprocess, "Popen", return_value=process):
+            with self.assertRaisesRegex(cb.ColabError, "silent"):
+                client.stream(["exec"])
+        self.assertTrue(process.killed.is_set())
+
     def test_a_batch_whose_connection_drops_is_retried(self):
         self.record_session()
         outputs = iter(["Staging\n", self.extract_ok_output(""), self.extract_ok_output("")])   # first try: no ADO_EXIT

@@ -19,12 +19,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -123,8 +125,11 @@ def build_bundle(destination, repo_root=REPO_ROOT):
 
 # ------------------------------------------------------------ session state
 
+SLOT = ""     # set by --slot: lets several sessions run side by side, each on its own GPU
+
+
 def state_path(private):
-    return Path(private) / "session.json"
+    return Path(private) / (f"session-{SLOT}.json" if SLOT else "session.json")
 
 
 def load_state(private):
@@ -421,6 +426,8 @@ def _child_env():
 class Colab:
     """Thin subprocess wrapper around Google's `colab` CLI (with a dry-run mode)."""
 
+    silence = 300     # seconds without a line before a streamed command is treated as hung
+
     def __init__(self, exe="colab", dry_run=False, out=None):
         self.exe = exe
         self.dry_run = dry_run
@@ -460,13 +467,33 @@ class Colab:
                                     errors="replace", bufsize=1, env=_child_env())
         except OSError:
             raise ColabError(f"Could not run the colab CLI ({self.exe}).") from None
+        # The CLI has printed "Connection was lost" and then sat there for 40 minutes. Read on a
+        # thread so silence can be noticed: remote jobs send a heartbeat every minute.
+        arrived = queue.Queue()
+
+        def read():
+            try:
+                for text in proc.stdout:
+                    arrived.put(text)
+            except (OSError, ValueError):
+                pass
+            arrived.put(None)
+        threading.Thread(target=read, daemon=True).start()
         lines = []
         try:
-            for line in proc.stdout:
+            while True:
+                try:
+                    line = arrived.get(timeout=self.silence)
+                except queue.Empty:
+                    raise ColabError(f"colab {args[0]} went silent for {self.silence} s.") from None
+                if line is None:
+                    break
                 line = line.rstrip("\r\n")
                 lines.append(line)
                 if line.strip() != HEARTBEAT:
                     self.say(line)
+                if "Connection was lost" in line:
+                    raise ColabError(f"colab {args[0]} lost its connection.")
             code = proc.wait()
         except BaseException:
             proc.kill()
@@ -948,6 +975,7 @@ def build_parser():
     parser.add_argument("--private", type=Path, default=DEFAULT_PRIVATE,
                         help=f"Private output directory outside the repo (default {DEFAULT_PRIVATE})")
     parser.add_argument("--dry-run", action="store_true", help="Print the commands and scripts; run nothing")
+    parser.add_argument("--slot", default="", help="Name a second or third session so runs get a GPU each")
     parser.add_argument("--idle-timeout", type=int, default=LONG_IDLE_TIMEOUT,
                         help="colab exec seconds without output before failing (0 = no limit)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -982,7 +1010,11 @@ def build_parser():
 
 def main(argv=None, repo_root=REPO_ROOT):
     args = build_parser().parse_args(argv)
+    global SLOT
     try:
+        if args.slot and not RUN_NAME.fullmatch(args.slot):
+            raise ColabError("--slot must be a short name of letters, digits, _ . or -")
+        SLOT = args.slot
         private = check_private_dir(args.private, repo_root)
         if args.command in ("train", "pull"):
             validate_run_name(args.name)
