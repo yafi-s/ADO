@@ -146,6 +146,7 @@ def pack(argv):
         ".local/carla-1.0/**/Town03_Opt.xodr"), None), help="OpenDRIVE file of the course's map")
     parser.add_argument("--partial", type=float, metavar="SECONDS",
                         help="also use a failed drive, up to this long before the car last made progress")
+    parser.add_argument("--tag", default="", help="word added to the output file names, to keep sets apart")
     parser.add_argument("--drop-stretch", type=float, nargs=2, metavar=("FROM_M", "TO_M"),
                         help="leave out ticks between these distances along the route (a stretch the driver got wrong)")
     args = parser.parse_args(argv)
@@ -177,11 +178,11 @@ def pack(argv):
             report[folder.name] = dict(note, used=False)
             continue
         prefix = "val" if header["seed"] in args.val else "train"
-        target = args.out / f"{prefix}-carla-{folder.name}.npz"
+        target = args.out / f"{prefix}-carla-{args.tag}{folder.name}.npz"
         with target.open("wb") as stream:
             np.savez_compressed(stream, **scene.stack(samples, futures))
         report[folder.name] = dict(note, used=True, split=prefix, samples=len(samples), ticks=len(rows))
-    (args.out / "manifest.json").write_text(json.dumps(report, indent=2), encoding="utf8")
+    (args.out / f"manifest{args.tag}.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     print("ADO_PACK " + json.dumps(report))
     return 0
 
