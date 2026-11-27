@@ -144,22 +144,43 @@ def pack(argv):
     parser.add_argument("--val", nargs="*", type=int, default=[], help="seeds kept whole for scoring")
     parser.add_argument("--map", type=Path, default=next(Path(__file__).resolve().parents[2].glob(
         ".local/carla-1.0/**/Town03_Opt.xodr"), None), help="OpenDRIVE file of the course's map")
+    parser.add_argument("--partial", type=float, metavar="SECONDS",
+                        help="also use a failed drive, up to this long before the car last made progress")
+    parser.add_argument("--drop-stretch", type=float, nargs=2, metavar=("FROM_M", "TO_M"),
+                        help="leave out ticks between these distances along the route (a stretch the driver got wrong)")
     args = parser.parse_args(argv)
     pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", args.map.read_text(encoding="utf8"))))
     args.out.mkdir(parents=True, exist_ok=True)
     report = {}
     for folder in sorted(p for p in args.runs.iterdir() if (p / "grade.json").is_file()):
         result = json.loads((folder / "grade.json").read_text(encoding="utf8"))
-        if not result["passed"]:
-            report[folder.name] = dict(used=False, why=result["failure_reasons"])
-            continue
         header, rows = sim.load_recording(folder / "scenes.jsonl.gz")
-        samples, futures, _ = sim.training_samples(header, rows, pieces)
+        import gzip
+        with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as stream:
+            progress = np.array([json.loads(line)["progress_m"] for line in stream])
+        keep, note = np.ones(len(rows), bool), dict(passed=result["passed"])
+        if args.drop_stretch:
+            keep &= ~((progress >= args.drop_stretch[0]) & (progress <= args.drop_stretch[1]))
+            note["dropped_ticks"] = int((~keep).sum())
+        if not result["passed"]:
+            if args.partial is None:
+                report[folder.name] = dict(used=False, why=result["failure_reasons"])
+                continue
+            # What led up to the failure is not a demonstration. Keep the drive only while it was still going well.
+            moving = np.flatnonzero(np.diff(np.maximum.accumulate(progress)) > 0.01)
+            last = int(moving[-1]) if len(moving) else 0
+            cut = max(0, last - round(args.partial / header["dt"]))
+            keep &= np.arange(len(rows)) < cut
+            note.update(why=result["failure_reasons"], kept_until_s=round(cut * header["dt"], 1))
+        samples, futures, _ = sim.training_samples(header, rows, pieces, keep)
+        if not samples:
+            report[folder.name] = dict(note, used=False)
+            continue
         prefix = "val" if header["seed"] in args.val else "train"
         target = args.out / f"{prefix}-carla-{folder.name}.npz"
         with target.open("wb") as stream:
             np.savez_compressed(stream, **scene.stack(samples, futures))
-        report[folder.name] = dict(used=True, split=prefix, samples=len(samples), ticks=len(rows))
+        report[folder.name] = dict(note, used=True, split=prefix, samples=len(samples), ticks=len(rows))
     (args.out / "manifest.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     print("ADO_PACK " + json.dumps(report))
     return 0
