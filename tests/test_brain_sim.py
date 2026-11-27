@@ -28,6 +28,43 @@ def turn_left_road():
     return {1: (scene.resample(straight, 2.0), (2,)), 2: (scene.resample(np.vstack([turn, north]), 2.0), ())}
 
 
+class Recovery(unittest.TestCase):
+    """Copies of a recorded tick with the car put off the driver's line must lead back onto it."""
+
+    def recording(self):
+        lanes = turn_left_road()
+        pieces = scene.lane_pieces(lanes)
+        # CARLA terms: the car drives east along y = 0 at 5 m/s, origin 1.4 m behind its box centre.
+        rows = [dict(ego=[2.0 + 0.5 * tick, 0.0, 0.0, 5.0, 0.0], actors=[], lights=[]) for tick in range(140)]
+        header = dict(dt=0.1, offset=[1.4, 0.0], route=[(float(x), 0.0) for x in np.arange(0.0, 120.0, 1.0)], seed=7)
+        return header, rows, pieces
+
+    def test_no_nudge_changes_nothing(self):
+        header, rows, pieces = self.recording()
+        path = sim.mirror(header["route"])
+        plain = sim.pack(rows[10], header["offset"], pieces, path)
+        same = sim.pack(sim.nudged(rows[10], 0.0, 0.0, 0.0), header["offset"], pieces, path)
+        for name in scene.ARRAYS:
+            np.testing.assert_allclose(same[name], plain[name], atol=1e-6, err_msg=name)
+
+    def test_a_nudged_car_is_shown_the_way_back(self):
+        header, rows, pieces = self.recording()
+        left = sim.nudged(rows[10], 0.5, 0.0, 0.0)
+        self.assertAlmostEqual(left["ego"][1], -0.5)                 # CARLA's smaller y is the car's left
+        plain, _, _ = sim.training_samples(header, rows, pieces)
+        samples, futures, indices = sim.training_samples(header, rows, pieces, nudges=2, seed=3)
+        self.assertEqual(len(samples), 3 * len(plain))
+        for sample, future in zip(samples, futures):
+            np.testing.assert_allclose(sample["frame"].world(future)[-3:, 1], 0.0, atol=1e-3)   # ends on the line
+            self.assertLess(abs(float(future[0, 1])), 0.4)                                      # no jump sideways
+        sideways = [abs(float(sample["frame"].origin[1])) for sample in samples]
+        self.assertGreater(max(sideways), 0.3)
+        self.assertLess(max(sideways), 0.9)        # 0.7 m, plus the box centre swinging with the turn
+        standing = [dict(row, ego=[2.0, 0.0, 0.0, 0.0, 0.0]) for row in rows]
+        self.assertEqual(len(sim.training_samples(header, standing, pieces, nudges=2)[0]),
+                         len(sim.training_samples(header, standing, pieces)[0]))
+
+
 class Conversion(unittest.TestCase):
     def test_same_scene_described_both_ways_gives_the_same_sample(self):
         lanes = turn_left_road()

@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from . import sim
 
 COURSE = dict(destination="market-loop", population_profile="city-maneuvers")
+SPEED_MARGIN_KMH = 20.0
 PASSING_LANES = (((67, -2), (67, -1)), ((67, 3), (67, 2)))
 V07 = Path(__file__).resolve().parents[2] / "models/city-maneuvers/stationary-driver.json"
 
@@ -60,6 +61,11 @@ def grade(summary, trace, student):
         failures.append("maneuver_vehicle_discontinuous_or_outside_corridor")
     if summary["sidewalk_activity"]["missing_pedestrians"]:
         failures.append("background_walker_missing")
+    # The owner's rule: going over the posted limit fails the drive only beyond 20 km/h over.
+    over = [3.6 * row["speed_mps"] - limit for row in trace
+            for limit in [row.get("posted_limit_kmh", row.get("planner", {}).get("posted_limit_kmh"))] if limit]
+    if over and max(over) > SPEED_MARGIN_KMH:
+        failures.append("more_than_20_kmh_over_the_limit")
     handled = [event["kind"] for event in summary["events"] if event["handled"]]
     return dict(passed=not failures, failure_reasons=failures, outcome=summary["outcome"],
                 duration_s=summary["duration_s"], progress_m=summary["progress_m"],
@@ -68,6 +74,9 @@ def grade(summary, trace, student):
                 encounters_handled=len(handled), encounters=len(summary["events"]),
                 unhandled=[event["kind"] for event in summary["events"] if not event["handled"]],
                 junctions_completed=sum(summary["turns_completed"].values()),
+                top_speed_kmh=round(3.6 * max(row["speed_mps"] for row in trace), 1),
+                most_over_limit_kmh=round(max(over), 1) if over else None,
+                seconds_over_limit=round(0.1 * sum(v > 0.5 for v in over), 1),
                 stand_ins=["legal lanes", "separate manoeuvres"] if student else [],
                 perception="simulator ground truth" if student else "cameras, lidar and radar")
 
@@ -148,7 +157,9 @@ def pack(argv):
                         help="also use a failed drive, up to this long before the car last made progress")
     parser.add_argument("--tag", default="", help="word added to the output file names, to keep sets apart")
     parser.add_argument("--drop-stretch", type=float, nargs=2, metavar=("FROM_M", "TO_M"),
-                        help="leave out ticks between these distances along the route (a stretch the driver got wrong)")
+                        help="in drives that failed the checks, leave out ticks between these distances along the route")
+    parser.add_argument("--nudges", type=int, default=0,
+                        help="extra copies of each moving tick with the car slightly off the driver's line and speed")
     args = parser.parse_args(argv)
     pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", args.map.read_text(encoding="utf8"))))
     args.out.mkdir(parents=True, exist_ok=True)
@@ -160,24 +171,27 @@ def pack(argv):
         with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as stream:
             progress = np.array([json.loads(line)["progress_m"] for line in stream])
         keep, note = np.ones(len(rows), bool), dict(passed=result["passed"])
-        if args.drop_stretch:
+        if args.drop_stretch and not result["passed"]:
             keep &= ~((progress >= args.drop_stretch[0]) & (progress <= args.drop_stretch[1]))
             note["dropped_ticks"] = int((~keep).sum())
         if not result["passed"]:
             if args.partial is None:
                 report[folder.name] = dict(used=False, why=result["failure_reasons"])
                 continue
-            # What led up to the failure is not a demonstration. Keep the drive only while it was still going well.
-            moving = np.flatnonzero(np.diff(np.maximum.accumulate(progress)) > 0.01)
-            last = int(moving[-1]) if len(moving) else 0
-            cut = max(0, last - round(args.partial / header["dt"]))
-            keep &= np.arange(len(rows)) < cut
-            note.update(why=result["failure_reasons"], kept_until_s=round(cut * header["dt"], 1))
-        samples, futures, _ = sim.training_samples(header, rows, pieces, keep)
+            note.update(why=result["failure_reasons"])
+            if result["outcome"] != "complete":
+                # What led up to getting stuck is not a demonstration. Keep the drive only while it still went well.
+                moving = np.flatnonzero(np.diff(np.maximum.accumulate(progress)) > 0.01)
+                last = int(moving[-1]) if len(moving) else 0
+                cut = max(0, last - round(args.partial / header["dt"]))
+                keep &= np.arange(len(rows)) < cut
+                note.update(kept_until_s=round(cut * header["dt"], 1))
+        prefix = "val" if header["seed"] in args.val else "train"
+        samples, futures, _ = sim.training_samples(header, rows, pieces, keep, 0 if prefix == "val" else args.nudges,
+                                                   header["seed"])
         if not samples:
             report[folder.name] = dict(note, used=False)
             continue
-        prefix = "val" if header["seed"] in args.val else "train"
         target = args.out / f"{prefix}-carla-{args.tag}{folder.name}.npz"
         with target.open("wb") as stream:
             np.savez_compressed(stream, **scene.stack(samples, futures))

@@ -219,7 +219,8 @@ class Driver:
         chosen = int(confidence.argmax())
         control = self.follower.control(paths[chosen], float(sample["ego"][0]))
         self.last_info = dict(chosen=chosen, confidence=round(float(confidence[chosen]), 4),
-                              planned_travel_m=round(float(np.hypot(*paths[chosen][-1])), 3))
+                              planned_travel_m=round(float(np.hypot(*paths[chosen][-1])), 3),
+                              posted_limit_kmh=round(float(self.reader.ego.get_speed_limit()), 2))
         return control
 
 
@@ -260,14 +261,32 @@ def load_recording(path):
         return header, [json.loads(line) for line in stream]
 
 
-def training_samples(header, rows, pieces, keep=None):
+def nudged(raw, sideways, turn_deg, faster):
+    """The same tick with the car `sideways` metres to its left, turned `turn_deg` to the left and `faster` m/s quicker."""
+    x, y, yaw, vx, vy = raw["ego"]
+    heading = math.radians(yaw)
+    x, y = x + sideways * math.sin(heading), y - sideways * math.cos(heading)      # CARLA's +y is the car's right
+    speed = max(0.0, math.hypot(vx, vy) + faster)
+    yaw -= turn_deg                                                              # CARLA yaw grows clockwise
+    return dict(raw, ego=[x, y, yaw, speed * math.cos(math.radians(yaw)), speed * math.sin(math.radians(yaw))])
+
+
+RETURN = 1.0 - np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0) ** 2 * (
+    3.0 - 2.0 * np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0))   # share of a nudge left after each step
+
+
+def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0):
     """Pair each recorded tick with where the car was over the next four seconds. Returns (samples, futures, indices).
 
     keep: optional per-tick booleans; ticks marked False are left out (their later positions still count as futures).
+    nudges: extra copies of each moving tick with the car put slightly off the driver's line, heading and speed.
+    Their answer is the driver's own later positions, reached over three seconds, so the planner sees how to come
+    back from a small error it will make itself. A car that is standing is never nudged.
     """
     stride = round(scene.FUTURE_DT / header["dt"])
     path, offset = mirror(header["route"]), header["offset"]
     centres = mirror([box_centre(*row["ego"][:3], *offset) for row in rows])
+    random = np.random.default_rng(seed)
     samples, futures, indices = [], [], []
     for index in range(max(0, len(rows) - stride * scene.FUTURE_STEPS)):
         if keep is not None and not keep[index]:
@@ -279,4 +298,18 @@ def training_samples(header, rows, pieces, keep=None):
         samples.append(sample)
         futures.append(sample["frame"].points(ahead).astype(np.float32))
         indices.append(index)
+        speed = math.hypot(*rows[index]["ego"][3:5])
+        if speed < 1.5 or np.hypot(*(ahead[-1] - centres[index])) < 4.0:
+            continue
+        for _ in range(nudges):
+            reach = 0.7 if speed >= 4.0 else 0.35
+            moved = nudged(rows[index], random.uniform(-reach, reach), float(np.clip(random.normal(0.0, 3.0), -6.0, 6.0)),
+                           random.uniform(-0.3, 0.3) * speed)
+            other = pack(moved, offset, pieces, path)
+            if other is None:
+                continue
+            shift = mirror([box_centre(*moved["ego"][:3], *offset)])[0] - centres[index]
+            samples.append(other)
+            futures.append(other["frame"].points(ahead + RETURN[:, None] * shift).astype(np.float32))
+            indices.append(index)
     return samples, futures, indices
