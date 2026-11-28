@@ -36,6 +36,22 @@ def drive(folder):
     steer = np.array([row["steer"] for row in trace])
     sideways = speed ** 2 * np.abs(steer) * np.interp(speed, Follower.TURN_SPEEDS, Follower.TURN_PER_STEER)
     hard = accel < -3.0
+    gap = np.array([row["reference_gap_m"] for row in trace])
+    lateral = np.abs(np.array([row["lat_error_m"] for row in trace]))
+    limit = np.array([row.get("posted_limit_kmh") or row.get("planner", {}).get("posted_limit_kmh") or np.nan
+                      for row in trace], dtype=float) / 3.6
+    following = (gap < 40.0) & (speed > 3.0)                 # moving with something ahead in its path
+    open_road = np.array([row.get("phase") == "clear road" for row in trace]) & (gap >= 59.0) & ~np.isnan(limit)
+    moving = speed > 0.5
+    # A lane change: from leaving the lane's middle (0.5 m off) to settled in the next lane (3 m off), or back.
+    changes, start = [], None
+    for index in range(1, len(lateral)):
+        if start is None and lateral[index - 1] < 0.5 <= lateral[index]:
+            start = index
+        elif start is not None and lateral[index] >= 3.0:
+            changes.append(0.1 * (index - start)); start = None
+        elif start is not None and lateral[index] < 0.5:
+            start = None
     out = dict(folder=folder.name, passed=grade["passed"], complete=summary["outcome"] == "complete",
                duration_s=summary["duration_s"], handled=grade["encounters_handled"], unhandled=grade["unhandled"],
                collisions=grade["collisions"], red=grade["red_light_violations"], yields=grade["yield_violations"],
@@ -43,7 +59,13 @@ def drive(folder):
                peak_pull=float(accel.max()), jerk_p99=float(np.percentile(np.abs(jerk), 99)),
                sideways_p99=float(np.percentile(sideways, 99)), sideways_peak=float(sideways.max()),
                hard_brakes=int((hard[1:] & ~hard[:-1]).sum()), standing_s=float((speed < 0.2).sum() * 0.1),
-               top_kmh=float(3.6 * speed.max()), over_limit_kmh=grade.get("most_over_limit_kmh"))
+               top_kmh=float(3.6 * speed.max()), over_limit_kmh=grade.get("most_over_limit_kmh"),
+               braking_over_2=float(100.0 * (accel[moving] < -2.0).mean()),
+               pull_over_2=float(100.0 * (accel[moving] > 2.0).mean()),
+               time_gap=float(np.percentile(gap[following] / speed[following], 5)) if following.sum() > 20 else None,
+               open_pace=float(100.0 * np.median(speed[open_road] / limit[open_road])) if open_road.sum() > 20 else None,
+               lane_change_s=float(np.median(changes)) if changes else None, lane_changes=len(changes),
+               sideways_in_change=float(sideways[lateral > 0.5].max()) if (lateral > 0.5).any() else None)
     for event in summary["events"]:
         value = event.get(CLEARANCES.get(event["kind"], ""))
         if event["handled"] and value is not None:
@@ -75,6 +97,13 @@ def table(groups):
     add("brake applications over 3 m/s2", lambda d: d["hard_brakes"], "{:.0f}")
     add("hardest pull-away, m/s2", lambda d: d["peak_pull"])
     add("jerk, worst 1%, m/s3", lambda d: d["jerk_p99"])
+    add("share of moving time braking over 2 m/s2, %", lambda d: d["braking_over_2"], "{:.1f}")
+    add("share of moving time pulling over 2 m/s2, %", lambda d: d["pull_over_2"], "{:.1f}")
+    add("following: closest time gap (5th percentile), s", lambda d: d["time_gap"])
+    add("open road: pace as % of the limit", lambda d: d["open_pace"], "{:.0f}")
+    add("lane changes made", lambda d: d["lane_changes"], "{:.0f}")
+    add("lane change: time to move over, s", lambda d: d["lane_change_s"], "{:.1f}")
+    add("lane change: peak sideways force, m/s2", lambda d: d["sideways_in_change"])
     add("sideways force, worst 1%, m/s2", lambda d: d["sideways_p99"])
     add("sideways force, peak, m/s2", lambda d: d["sideways_peak"])
     add("top speed, km/h", lambda d: d["top_kmh"], "{:.1f}")
