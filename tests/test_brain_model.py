@@ -129,6 +129,50 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[~blocked], future[~blocked])
         self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
 
+    def test_holds_short_of_a_vehicle_crossing_ahead(self):
+        from ado.brain.train import CLEAR_OF_CROSSER, EGO_FRONT, add_crossers
+        count = 900
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([8.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()    # 8 m/s east
+        inputs = {"ego": torch.full((count, 1), 8.0), "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
+        inputs["ego"][800:] = 0.5                                        # these cars are barely moving: left alone
+        torch.manual_seed(11)
+        out, target = add_crossers(inputs, future, 0.5)
+        placed = out["agent_mask"][:, -4]
+        car = out["agents"][:, -4]
+        changed = (target - future).abs().amax(dim=(1, 2)) > 1e-4
+        self.assertFalse(placed[800:].any() or changed[800:].any())
+        self.assertTrue((changed <= placed).all())                       # only cars given a vehicle are changed
+        self.assertGreater(int(changed.sum()), 250)
+        self.assertGreater(int((placed & ~changed).sum()), 100)          # the harmless ones
+        self.assertFalse(out["agent_mask"][:, -3:].any())                # other made-up objects keep their slots
+        speed = car[:, 4:6].norm(dim=-1)
+        # Where its course crosses the road ahead (y = 0), and when it and the car get there.
+        moving = changed & (speed > 0)
+        self.assertTrue((speed[changed] >= 4.0 - 1e-4).all())
+        when = -car[moving, 1] / car[moving, 5]
+        where = car[moving, 0] + car[moving, 4] * when
+        self.assertTrue(((when - where / 8.0).abs() <= 1.0 + 1e-3).all())           # within a second of each other
+        self.assertTrue((where >= 16.0 - 1e-3).all() and (where <= 32.0 + 1e-3).all())
+        ends = target[moving, :, 0]
+        self.assertTrue((ends <= future[moving, :, 0] + 1e-4).all())                # never ahead of the driver
+        self.assertTrue((ends[:, 1:] >= ends[:, :-1] - 1e-4).all())                 # never reverses
+        for k in range(scene.FUTURE_STEPS):                                         # short of it until it has gone
+            before = float(times[k]) <= when + 1.0
+            nose = ends[:, k] + EGO_FRONT
+            self.assertTrue((nose[before] <= where[before] - 1.0 - CLEAR_OF_CROSSER + 1e-3).all())
+        late = when + 1.0 < 2.5                                                      # gone early: the car moves on
+        self.assertTrue((ends[late, -1] > ends[late, 2] + 0.5).all())
+        # Harmless ones: already past the crossing, or standing well short of it.
+        calm = placed & ~changed
+        stands = calm & (speed == 0)
+        self.assertGreater(int(stands.sum()), 30)
+        self.assertGreater(int((calm & (speed > 0)).sum()), 30)
+        self.assertTrue((car[stands, 1].abs() >= 6.0 * 0.76 - 1e-3).all())           # 6 m back at 50 degrees or more
+        went = calm & (speed > 0)
+        self.assertTrue((-car[went, 1] / car[went, 5] <= -1.0 + 1e-3).all())         # crossed at least a second ago
+
     def test_small_objects_at_the_lane_edge_are_given_room(self):
         from ado.brain.train import MOST_SHIFT, ROOM, add_margins
         count = 600

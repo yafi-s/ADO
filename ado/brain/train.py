@@ -185,6 +185,57 @@ def add_margins(inputs, future, share):
     return dict(inputs, agents=agents, agent_mask=mask), torch.where(chosen[:, None, None], moved.to(future.dtype), future)
 
 
+CLEAR_OF_CROSSER = 2.0     # m to leave between the car's nose and the side of a vehicle crossing ahead
+
+
+def add_crossers(inputs, future, share, harmless=0.5):
+    """Counterfactual training samples: a vehicle driving across the path the car is about to take.
+
+    Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
+    oncoming traffic. For a share of the samples where the driver keeps moving, a vehicle is put on a straight
+    course that crosses the recorded path 50 to 130 degrees to it, reaching the crossing point within a second
+    of the car. The target holds short of that vehicle's track until a second after it has passed, then pulls
+    away along the recorded path. For a further `harmless` times as many samples the vehicle has already gone
+    by, or stands waiting at the side, and the target is left alone. The targets here are designed, not recorded.
+    """
+    count, device = future.shape[0], future.device
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    draw = torch.rand(count, device=device)
+    usable = (inputs["ego"][:, 0] >= 2.0) & (travelled[:, -1] >= 8.0)
+    conflict = (draw < share) & usable
+    touched = (draw < share * (1.0 + harmless)) & usable
+    rows = torch.arange(count, device=device)
+    step = torch.randint(3, scene.FUTURE_STEPS, (count,), device=device)             # the car is there in 2 to 4 s
+    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
+    arrival, station, point = seconds[step], travelled[rows, step], future[rows, step]
+    along = torch.nn.functional.normalize(future[rows, step] - logged[rows, step], dim=-1)
+    angle = torch.deg2rad(50.0 + 80.0 * torch.rand(count, device=device))
+    angle = angle * torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
+    course = torch.stack([along[:, 0] * torch.cos(angle) - along[:, 1] * torch.sin(angle),
+                          along[:, 0] * torch.sin(angle) + along[:, 1] * torch.cos(angle)], dim=-1)
+    pace = 4.0 + 8.0 * torch.rand(count, device=device)
+    passes = arrival + 2.0 * torch.rand(count, device=device) - 1.0                   # when it reaches the crossing
+    gone = torch.rand(count, device=device) < 0.5
+    passes = torch.where(conflict, passes, torch.where(gone, -1.0 - 2.0 * torch.rand(count, device=device), passes))
+    waiting = touched & ~conflict & ~gone                                            # stands 6 to 10 m short of it
+    pace = torch.where(waiting, torch.zeros_like(pace), pace)
+    back = torch.where(waiting, 6.0 + 4.0 * torch.rand(count, device=device), pace * passes)
+    row = torch.zeros(count, scene.AGENT_FEATURES, device=device)
+    row[:, 0:2] = point - back[:, None] * course
+    row[:, 2:4] = course
+    row[:, 4:6] = pace[:, None] * course
+    row[:, 6], row[:, 7], row[:, 8] = 4.6, 2.0, 1.0
+    agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+    agents[touched, -4] = row[touched].to(agents.dtype)
+    mask[touched, -4] = True
+    short = (station - (EGO_FRONT + EGO_HALF_WIDTH + CLEAR_OF_CROSSER) / torch.sin(angle).abs()).clamp_min(0.0)
+    after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
+    reached = torch.minimum(travelled, short[:, None] + 0.5 * PULL_AWAY * after ** 2)
+    held, _ = _along(logged, reached)
+    return dict(inputs, agents=agents, agent_mask=mask), torch.where(conflict[:, None, None], held.to(future.dtype), future)
+
+
 PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the recorded pace
 
 
@@ -453,6 +504,9 @@ def main(argv=None):
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
+    parser.add_argument("--crossers", type=float, default=0.0,
+                        help="share of training samples given a vehicle on a course across the path, with a target "
+                             "that holds short until it has passed (half as many more get a harmless one)")
     parser.add_argument("--stand-off", type=float, default=STAND_OFF,
                         help="gap in metres the made-up obstacle samples leave in front of a stationary vehicle")
     parser.add_argument("--walker-stand-off", type=float,
@@ -565,6 +619,8 @@ def main(argv=None):
             inputs, future = inputs_at(train, index), train["future"][index]
             if args.stalls > 0:
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
+            if args.crossers > 0:
+                inputs, future = add_crossers(inputs, future, args.crossers)
             if args.margins > 0:
                 inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:
