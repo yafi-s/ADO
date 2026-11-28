@@ -34,6 +34,7 @@ class Track:
         self.votes = np.zeros(len(frames.KINDS))
         self.votes[int(box[7])] = score
         self.score, self.hits, self.missed, self.age = float(score), 1, 0, 0
+        self.turned = 0.0           # weight of detections that point the other way, less those that agree
 
     @property
     def kind(self):
@@ -46,6 +47,7 @@ class Track:
 
 class Tracker:
     """update() takes one tick's detections in the ego frame and returns the tracked boxes in the ego frame."""
+    SETTLED = 3.0               # the most weight a box's direction can gather: about three near, confident looks
 
     def __init__(self, born=0.4, kept=0.2, patience=8, shown_after=2, reach=95.0):
         self.born, self.kept, self.patience, self.shown_after, self.reach = born, kept, patience, shown_after, reach
@@ -69,7 +71,7 @@ class Tracker:
         pairs = self._pair(seen)
         taken = set()
         for t, d in pairs:
-            self._absorb(self.tracks[t], seen[d])
+            self._absorb(self.tracks[t], seen[d], float(np.hypot(*(seen[d, :2] - frame.origin))))
             taken.add(d)
         paired = {t for t, _ in pairs}
         for index, track in enumerate(self.tracks):
@@ -79,6 +81,7 @@ class Tracker:
         for d, box in enumerate(seen):
             if d not in taken and box[8] >= self.born:
                 self.tracks.append(Track(self._next, box, box[8]))
+                self.tracks[-1].turned = -self._say(box, float(np.hypot(*(box[:2] - frame.origin))))
                 self._next += 1
         origin = frame.origin
         self.tracks = [t for t in self.tracks
@@ -113,7 +116,12 @@ class Tracker:
                 used_d.add(d)
         return pairs
 
-    def _absorb(self, track, box):
+    @staticmethod
+    def _say(box, distance):
+        """How much one detection's word on which way a box points is worth: a near, confident one counts most."""
+        return float(box[8]) * min(1.0, (25.0 / max(distance, 1.0)) ** 2)
+
+    def _absorb(self, track, box, distance):
         measured = np.array([box[0], box[1], box[3], box[4]])
         gain = track.spread @ np.linalg.inv(track.spread + self._doubt)
         track.state = track.state + gain @ (measured - track.state)
@@ -124,12 +132,25 @@ class Tracker:
         track.score = max(float(box[8]), 0.7 * track.score + 0.3 * float(box[8]))
         track.hits += 1
         track.missed = 0
-        # Which way the box points. Lidar alone cannot tell a parked car's nose from its tail, so a box may arrive
-        # turned half a circle. A moving vehicle points the way it goes; a standing one keeps the way it pointed.
+        # Which way the box points. From a few far returns the detector cannot tell a standing car's nose from its
+        # tail, so a box may arrive turned half a circle. A moving road user points the way it goes. A standing one
+        # keeps the way it pointed until detections that say otherwise outweigh those that agreed: a first far
+        # guess is then overturned by a few near looks, and one stray box turns nothing.
         heading = float(box[2])
         moving = track.speed > (0.6 if track.kind == PEDESTRIAN else 1.5)       # a walker faces the way it walks
-        towards = math.atan2(track.state[3], track.state[2]) if moving else track.heading
-        if abs(scene.wrap(heading - towards)) > math.pi / 2:
+        if moving:
+            towards = math.atan2(track.state[3], track.state[2])
+            if abs(scene.wrap(track.heading - towards)) > math.pi / 2:
+                track.heading = scene.wrap(track.heading + math.pi)
+            track.turned = -self.SETTLED
+        else:
+            against = abs(scene.wrap(heading - track.heading)) > math.pi / 2
+            track.turned = float(np.clip(track.turned + (1.0 if against else -1.0) * self._say(box, distance),
+                                         -self.SETTLED, self.SETTLED))
+            if track.turned > 0.0:
+                track.heading = scene.wrap(track.heading + math.pi)
+                track.turned = -self._say(box, distance)
+        if abs(scene.wrap(heading - track.heading)) > math.pi / 2:
             heading += math.pi
         track.heading = scene.wrap(track.heading + 0.5 * scene.wrap(heading - track.heading))
 

@@ -49,6 +49,17 @@ class Tracking(unittest.TestCase):
         for rows, _ in self.follow(20, parked)[2:]:
             self.assertLess(abs(scene.wrap(rows[0, 2])), 0.3)
 
+    def test_a_far_wrong_guess_at_a_standing_car_is_overturned_by_near_looks(self):
+        def make(tick, frame):                       # a car standing 70 m ahead; the ego closes at 5 m/s
+            x = 70.0 - frame.origin[0]
+            wrong = x > 45.0 or tick == 80           # far away the box comes out back to front, and once more up close
+            return [detection(x, 0.0, math.pi if wrong else 0.0, 0.0, 0.0, sure=0.6 if x > 45.0 else 0.9)]
+        out = self.follow(110, make)
+        self.assertGreater(abs(scene.wrap(out[30][0][0, 2])), 3.0)       # 55 m away: still the first guess
+        self.assertLess(out[64][0][0, 0], 39.0)
+        for rows, _ in out[64:]:                                         # within 39 m: put right, and it stays right
+            self.assertLess(abs(scene.wrap(rows[0, 2])), 0.3)
+
     def test_a_short_gap_is_bridged_and_a_long_one_ends_the_track(self):
         def make(tick, frame):
             if 10 <= tick < 14 or tick >= 20:
