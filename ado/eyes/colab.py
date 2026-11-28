@@ -246,7 +246,11 @@ def main(argv=None):
         return 0
     if args.command == "train":
         planner_colab.validate_run_name(args.name)
-        job = ["-m", "ado.eyes.train", "--data", DATA, "--out", f"{RUNS}/{args.name}", *shlex.split(args.extra)]
+        # A fresh VM has no onnx package, which the export at the end of a run needs. It is kept in a folder of
+        # the eyes' own (pip install --no-deps --target /content/eyes-pylib onnx) so the shared VM's packages stay as they were.
+        boot = ("import runpy, sys; sys.path.append('/content/eyes-pylib'); "
+                "runpy.run_module('ado.eyes.train', run_name='__main__', alter_sys=True)")
+        job = ["-c", boot, "--data", DATA, "--out", f"{RUNS}/{args.name}", *shlex.split(args.extra)]
         print("ADO_EYES_TRAIN " + json.dumps(ask("start", argv=job, cwd=SRC, dir=f"{RUNS}/{args.name}")), flush=True)
         return 0
     if args.command in ("watch", "report"):
