@@ -5,6 +5,7 @@
     python -m ado.eyes.colab send <drive folder> ...       recorded drives -> /content/eyes-data
     python -m ado.eyes.colab train --name e1 --extra "--epochs 20"
     python -m ado.eyes.colab watch --name e1
+    python -m ado.eyes.colab guard --name e1               stay with the run: copy its checkpoints home until it ends
     python -m ado.eyes.colab pull --name e1                -> <private>/runs/e1
 
 The VM is shared with the planner's training, whose keep-alive cell occupies
@@ -187,6 +188,10 @@ def main(argv=None):
     watch.add_argument("--lines", type=int, default=12)
     report = sub.add_parser("report")
     report.add_argument("shell_command")
+    guard = sub.add_parser("guard")
+    guard.add_argument("--name", required=True)
+    guard.add_argument("--every", type=int, default=420, help="seconds between copies")
+    guard.add_argument("--resume", action="store_true", help="first send the checkpoint kept at home back to the VM")
     pull = sub.add_parser("pull")
     pull.add_argument("--name", required=True)
     args = parser.parse_args(argv)
@@ -258,6 +263,36 @@ def main(argv=None):
         answer = ask("report", command=command)
         print(answer.get("out", "") + answer.get("err", "") + ("" if answer.get("ok") else str(answer)), flush=True)
         return 0
+    if args.command == "guard":
+        # A rented session can vanish without notice, taking a run with it. The files a run can carry on from are
+        # copied home as it goes; file transfer needs neither the kernel nor the helper.
+        planner_colab.validate_run_name(args.name)
+        folder, home = f"{RUNS}/{args.name}", PRIVATE / "runs" / args.name
+        home.mkdir(parents=True, exist_ok=True)
+        if args.resume and (home / "last.pt").is_file():
+            ask("report", command=f"mkdir -p {folder}")
+            upload(home / "last.pt", f"{folder}/last.pt", timeout=600)
+            print("ADO_EYES_GUARD sent last.pt back", flush=True)
+            return 0
+        misses = 0
+        while True:
+            got = []
+            for name in ("job.log", "last.pt", "best.pt", "eyes.onnx", "eyes.json"):
+                part = home / (name + ".part")
+                if transfer(["download", "-s", session(), f"{folder}/{name}", str(part)], 600) and part.is_file():
+                    part.replace(home / name)
+                    got.append(name)
+            log = (home / "job.log").read_text(encoding="utf8", errors="replace") if (home / "job.log").is_file() else ""
+            epochs = [line for line in log.splitlines() if "ADO_EYES_EPOCH" in line]
+            print(f"ADO_EYES_GUARD {time.strftime('%H:%M:%S')} copied {got}; {epochs[-1][:90] if epochs else 'no epoch yet'}",
+                  flush=True)
+            if "ADO_EYES_DONE" in log and "eyes.onnx" in got:
+                return 0
+            misses = 0 if got else misses + 1
+            if misses >= 3:
+                print("ADO_EYES_GUARD nothing could be copied three times running: the session may be gone", flush=True)
+                return 1
+            time.sleep(args.every)
     if args.command == "pull":
         planner_colab.validate_run_name(args.name)
         folder, archive = f"{RUNS}/{args.name}", f"/content/eyes-run-{args.name}.zip"
