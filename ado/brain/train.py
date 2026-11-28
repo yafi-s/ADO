@@ -118,7 +118,29 @@ def turn_standing(inputs, share):
     return dict(inputs, agents=out)
 
 
-def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None):
+def _ease_to(travelled, speed, limit, ease):
+    """Distance along the recorded path at each waypoint for a car that must not pass `limit`.
+
+    travelled: (N, K) recorded distance at each waypoint; speed: (N,) now; limit: (N,) or (N, K) if it moves.
+    The car keeps the recorded pace until it has to slow, then brakes at `ease` m/s2 to stand at the limit, harder
+    only when it is already too fast for that. With `ease` 0 the recorded path is simply cut off at the limit.
+    """
+    limit = limit[:, None].expand_as(travelled) if limit.dim() == 1 else limit
+    if ease <= 0:
+        return torch.minimum(travelled, limit)
+    full = torch.cat([torch.zeros_like(travelled[:, :1]), travelled], dim=1)
+    pace = (full[:, 1:] - full[:, :-1]) / scene.FUTURE_DT
+    rate = torch.maximum(torch.full_like(speed, float(ease)), speed ** 2 / (2.0 * limit[:, 0].clamp_min(0.1)))
+    gone, out, parts = torch.zeros_like(speed), [], 5
+    for k in range(travelled.shape[1]):
+        for _ in range(parts):
+            room = (limit[:, k] - gone).clamp_min(0.0)
+            gone = gone + torch.minimum(torch.minimum(pace[:, k], (2.0 * rate * room).sqrt()) * (scene.FUTURE_DT / parts), room)
+        out.append(gone)
+    return torch.minimum(torch.stack(out, dim=1), travelled)
+
+
+def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None, ease=0.0):
     """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
 
     Recorded drivers brake early, so the data hardly ever shows a car arriving
@@ -158,7 +180,7 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     limit = (distance - torch.where(walker, 0.4, 2.3) - EGO_FRONT - gap).clamp_min(0)
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
-    held, _ = _along(logged, torch.minimum(travelled, limit[:, None]))
+    held, _ = _along(logged, _ease_to(travelled, inputs["ego"][:, 0].float(), limit, ease))
     return out, torch.where(blocked[:, None, None], held, future)
 
 
@@ -208,14 +230,15 @@ CLEAR_OF_WALKER = 4.0      # the same for a pedestrian crossing ahead
 NOSE_TO_LINE = 1.0         # m to leave between the car's nose and the stop point of a red light
 
 
-def add_red_lights(inputs, future, share, harmless=0.5):
+def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
     """Counterfactual training samples: a red light on the route where the recording has none.
 
     Recorded stops at a light mostly end behind other cars, and maps differ in where they put the stop point, so
     the planner does not learn where to stop on its own. For a share of the samples where the driver keeps
     going, has no red or yellow light on its route already and could stop in time at 3 m/s2 or less, a red stop
     point is put on the route 6 to 40 m ahead, and the target slows steadily to stand with the nose NOSE_TO_LINE
-    short of it, never ahead of the recorded path. For a further `harmless` times as many the point is green, or
+    short of it, never ahead of the recorded path. A car that is slow or far off keeps the recorded pace up to the
+    point and brakes at 1 m/s2 into it, so pulling away towards a red light ends at the line and not before it. For a further `harmless` times as many the point is green, or
     red but well off the route, and the target is left alone. The targets here are designed, not recorded.
     """
     count, device = future.shape[0], future.device
@@ -226,7 +249,7 @@ def add_red_lights(inputs, future, share, harmless=0.5):
     stopping = (mask & (controls[..., 2] + controls[..., 3] > 0) & (controls[..., 6] > 0)).any(dim=1)
     speed = inputs["ego"][:, 0].float()
     distance = 6.0 + 34.0 * torch.rand(count, device=device)
-    limit = distance - EGO_FRONT - NOSE_TO_LINE
+    limit = distance - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)
     draw = torch.rand(count, device=device)
     usable = (travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1] & (speed ** 2 / (2.0 * limit) <= 3.0)
     red = (draw < share) & usable
@@ -243,16 +266,12 @@ def add_red_lights(inputs, future, share, harmless=0.5):
     row[:, 6] = (~aside).float()
     controls[touched, -1] = row[touched].to(controls.dtype)
     mask[touched, -1] = True
-    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
-    slowing = (speed ** 2 / (2.0 * limit)).clamp_min(1e-3)
-    reached = torch.where(seconds[None] < (speed / slowing)[:, None],
-                          speed[:, None] * seconds[None] - 0.5 * slowing[:, None] * seconds[None] ** 2, limit[:, None])
-    held, _ = _along(logged, torch.minimum(travelled, reached.clamp_min(0.0)))
+    held, _ = _along(logged, _ease_to(travelled, speed, limit.clamp_min(0.0), 1.0))
     return (dict(inputs, controls=controls, control_mask=mask),
             torch.where(red[:, None, None], held.to(future.dtype), future))
 
 
-def add_crossers(inputs, future, share, harmless=0.5, turning=0.0):
+def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0):
     """Counterfactual training samples: a vehicle driving across the path the car is about to take.
 
     Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
@@ -316,8 +335,7 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0):
     room = torch.where(walker, 0.4 + CLEAR_OF_WALKER, EGO_HALF_WIDTH + CLEAR_OF_CROSSER)
     short = (station - (EGO_FRONT + room) / torch.sin(angle).abs().clamp_min(0.34)).clamp_min(0.0)
     after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
-    reached = torch.minimum(travelled, short[:, None] + 0.5 * PULL_AWAY * after ** 2)
-    held, _ = _along(logged, reached)
+    held, _ = _along(logged, _ease_to(travelled, inputs["ego"][:, 0].float(), short[:, None] + 0.5 * PULL_AWAY * after ** 2, ease))
     return dict(inputs, agents=agents, agent_mask=mask), torch.where(conflict[:, None, None], held.to(future.dtype), future)
 
 
@@ -602,6 +620,11 @@ def main(argv=None):
     parser.add_argument("--crossers", type=float, default=0.0,
                         help="share of training samples given a vehicle on a course across the path, with a target "
                              "that holds short until it has passed (half as many more get a harmless one)")
+    parser.add_argument("--ease", type=float, default=0.0,
+                        help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
+                             "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--nose-to-line", type=float, default=NOSE_TO_LINE,
+                        help="gap in metres the made-up red-light samples leave between the nose and the stop point")
     parser.add_argument("--oncoming", type=float, default=0.0,
                         help="share of the left-turn training samples given a vehicle coming straight at the car "
                              "(two in three with a target that waits for it), on top of what --crossers draws")
@@ -730,14 +753,14 @@ def main(argv=None):
             if args.stalls > 0:
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
             if args.red_lights > 0:
-                inputs, future = add_red_lights(inputs, future, args.red_lights)
+                inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line)
             if args.crossers > 0 or args.oncoming > 0:
-                inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming)
+                inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease)
             if args.margins > 0:
                 inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
-                                               args.stand_off, args.walker_stand_off)
+                                               args.stand_off, args.walker_stand_off, ease=args.ease)
             if not args.no_augment:
                 inputs, future = perturb(inputs, future)
             if args.headings > 0:

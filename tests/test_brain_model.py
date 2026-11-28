@@ -202,6 +202,42 @@ class Planner(unittest.TestCase):
         out, target = add_crossers(inputs, straight, 0.0, turning=0.5)                     # no turn: nothing is added
         self.assertFalse(out["agent_mask"][:, -4].any() or bool((target != straight).any()))
 
+    def test_made_up_stops_are_braked_into_and_never_cut_short(self):
+        from ado.brain.train import EGO_FRONT, _ease_to, add_red_lights
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        travelled = (8.0 * times)[None].repeat(3, 1)                         # 8 m/s for 4 s
+        speed = torch.full((3,), 8.0)
+        limit = torch.tensor([24.0, 4.0, 100.0])
+        cut = _ease_to(travelled, speed, limit, 0.0)
+        torch.testing.assert_close(cut, torch.minimum(travelled, limit[:, None]))
+        eased = _ease_to(travelled, speed, limit, 2.0)
+        self.assertTrue((eased <= cut + 1e-4).all() and (eased[:, 1:] >= eased[:, :-1] - 1e-5).all())
+        torch.testing.assert_close(eased[2], travelled[2])                   # nothing to stop for: untouched
+        pace = torch.diff(torch.cat([torch.zeros(3, 1), eased], dim=1), dim=1) / scene.FUTURE_DT
+        slowing = -torch.diff(pace, dim=1) / scene.FUTURE_DT
+        self.assertLess(float(slowing[0].max()), 2.3)                        # 24 m off: 2 m/s2, not a wall
+        self.assertGreater(float(eased[0, -1]), 23.0)                        # and it gets there
+        self.assertTrue(8.0 < float(slowing[1].max()) and float(eased[1, -1]) <= 4.0 + 1e-4)   # 4 m off: all it has
+        moving = torch.tensor([[24.0] * 4 + [60.0] * 4])                     # the limit lifts after 2 s
+        lifted = _ease_to(travelled[:1], speed[:1], moving, 2.0)
+        self.assertGreater(float(lifted[0, -1]), float(eased[0, -1]) + 4.0)
+        # A car pulling away 12 m before a red light rolls up to it and stands there, not where it started.
+        count = 400
+        route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
+        future = torch.stack([0.5 * 1.5 * times ** 2, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()
+        inputs = {"ego": torch.full((count, 1), 0.2), "route": route.expand(count, -1, -1).clone(),
+                  "controls": torch.zeros(count, scene.CONTROLS, scene.CONTROL_FEATURES),
+                  "control_mask": torch.zeros(count, scene.CONTROLS, dtype=torch.bool)}
+        torch.manual_seed(2)
+        out, target = add_red_lights(inputs, future, 1.0, harmless=0.0, nose_to_line=2.0)
+        line = out["controls"][:, -1, 0]
+        near = out["control_mask"][:, -1] & (line < 11.0)
+        self.assertGreater(int(near.sum()), 20)
+        nose = target[near, :, 0] + EGO_FRONT
+        self.assertTrue((nose <= line[near, None] - 2.0 + 1e-3).all())
+        self.assertTrue((nose[:, -1] >= line[near] - 2.0 - 0.6).all())       # at the stop point within the 4 s
+        self.assertTrue((target[near, -1, 0] > 1.0).all())                   # it did move up
+
     def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
         from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights
         count = 900
