@@ -460,7 +460,11 @@ class Planner(unittest.TestCase):
         self.assertGreater(int((car[changed, 9] > 0).sum()), 30)                    # pedestrians among them
         when = -car[moving, 1] / car[moving, 5]
         where = car[moving, 0] + car[moving, 4] * when
-        self.assertTrue(((when - where / 8.0).abs() <= 2.0 + 1e-3).all())           # within two seconds of each other
+        on_foot = car[moving, 9] > 0
+        self.assertTrue(((when - where / 8.0).abs() <= 2.0 + 1e-3)[~on_foot].all())  # within two seconds of each other
+        self.assertTrue((when - where / 8.0 <= 2.0 + 1e-3)[on_foot].all())           # a pedestrian may be there sooner
+        self.assertTrue((when - where / 8.0 >= -4.0 - 1e-3)[on_foot].all())
+        self.assertGreater(int(((when - where / 8.0) < -2.2)[on_foot].sum()), 5)
         self.assertTrue((where >= 16.0 - 1e-3).all() and (where <= 32.0 + 1e-3).all())
         ends = target[moving, :, 0]
         self.assertTrue((ends <= future[moving, :, 0] + 1e-4).all())                # never ahead of the driver
@@ -470,14 +474,17 @@ class Planner(unittest.TestCase):
             nose = ends[:, k] + EGO_FRONT
             side = torch.where(car[moving, 9] > 0, 0.4 + 4.0, 1.0 + CLEAR_OF_CROSSER)
             self.assertTrue((nose[before] <= (where - side)[before] + 1e-3).all())
-        late = when + 1.0 < 2.5                                                      # gone early: the car moves on
+        waited = (ends[:, -1] < future[moving, -1, 0] - 6.0)
+        self.assertGreater(int((waited & on_foot & (when + 1.0 < 2.0)).sum()), 3)    # some pedestrians linger in the road
+        late = (when + 1.0 < 2.5) & ~on_foot                                         # gone early: the car moves on
         self.assertTrue((ends[late, -1] > ends[late, 2] + 0.5).all())
         # Harmless ones: already past the crossing, or standing well short of it.
         calm = placed & ~changed
         stands = calm & (speed == 0)
         self.assertGreater(int(stands.sum()), 30)
         self.assertGreater(int((calm & (speed > 0)).sum()), 30)
-        self.assertTrue((car[stands, 1].abs() >= 6.0 * 0.5 - 1e-3).all())            # 6 m back at 30 degrees off or more
+        # 6 m back at 30 degrees off or more, or a pedestrian already 3 m across at 70 degrees or more
+        self.assertTrue((car[stands, 1].abs() >= 3.0 * math.sin(math.radians(70.0)) - 1e-3).all())
         went = calm & (speed > 0)
         self.assertTrue((-car[went, 1] / car[went, 5] <= -1.0 + 1e-3).all())         # crossed at least a second ago
 

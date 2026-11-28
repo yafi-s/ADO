@@ -411,6 +411,12 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
     angle = torch.where(oncoming, facing - swung, angle)                  # its course against the path there
     pace = torch.where(walker, 0.8 + 1.2 * torch.rand(count, device=device), 4.0 + 8.0 * torch.rand(count, device=device))
     passes = arrival + 4.0 * torch.rand(count, device=device) - 2.0                   # when it reaches the crossing
+    # A pedestrian may get there up to four seconds before the car and, half the time, stays in the road for two
+    # to four seconds: one who steps out and stops cannot be told from one who walks on, so the car must come up
+    # able to stop. A planner shown only walkers who keep walking brakes once someone is standing in its lane.
+    passes = torch.where(walker, (arrival + 6.0 * torch.rand(count, device=device) - 4.0).clamp_min(0.3), passes)
+    lingers = torch.where(walker & (torch.rand(count, device=device) < 0.5), 2.0 + 2.0 * torch.rand(count, device=device),
+                          torch.zeros(count, device=device))
     gone = torch.rand(count, device=device) < 0.5
     passes = torch.where(conflict, passes, torch.where(gone, -1.0 - 2.0 * torch.rand(count, device=device), passes))
     waiting = touched & ~conflict & ~gone                                            # stands 6 to 10 m short of it
@@ -432,7 +438,7 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
     mask[touched, -4] = True
     room = torch.where(walker, 0.4 + CLEAR_OF_WALKER, EGO_HALF_WIDTH + CLEAR_OF_CROSSER)
     short = (station - (EGO_FRONT + room) / torch.sin(angle).abs().clamp_min(0.34)).clamp_min(0.0)
-    after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
+    after = (seconds[None] - (passes + lingers + 1.0)[:, None]).clamp_min(0.0)
     out = dict(inputs, agents=agents, agent_mask=mask)
     if line > 0 and "controls" in inputs:
         route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
