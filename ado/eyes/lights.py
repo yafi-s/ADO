@@ -104,3 +104,43 @@ def cutouts(table, pose, pictures, cameras, reach=REACH, least_facing=FACING):
                                bottom=bottom, distance=distance, facing=facing(centre, eye, arrows)),
                           pictures[name][top:bottom, left:right]))
     return found
+
+
+def in_view(table, x, y, yaw_deg, cameras, least_facing=0.5, reach=REACH, sharp_front=True, least_height=5.0):
+    """Which lights have a head some camera can read, from the car's place and heading alone.
+
+    A flat-ground stand-in for `cutouts` that needs no pictures and no height of the car, so it can be
+    applied to any recorded drive (ado.brain's scenes hold x, y and yaw only). A head counts when it is
+    within `reach`, turned towards the car, inside a camera's angle of view sideways with a small margin,
+    far enough ahead of that camera not to be above its picture, and tall enough in pixels.
+    Returns {light id: its stop points [(x, y), ...]}.
+    """
+    yaw = math.radians(yaw_deg)
+    here = np.array([x, y], dtype=np.float64)
+    seen = {}
+    for row in table:
+        arrows = np.array([stop[2:4] for stop in row["stops"]])
+        for head in row["heads"]:
+            head = np.asarray(head, dtype=np.float64)
+            centre, tall = head.mean(axis=0), float(np.ptp(head[:, 2]))
+            if np.hypot(*(centre[:2] - here)) > reach or facing(centre, here, arrows) < least_facing:
+                continue
+            for name, cam in cameras.items():
+                turn = yaw + math.radians(cam["yaw"])
+                eye = here + np.array([cam["x"] * math.cos(yaw) - cam["y"] * math.sin(yaw),
+                                       cam["x"] * math.sin(yaw) + cam["y"] * math.cos(yaw)])
+                sight = centre[:2] - eye
+                forward = sight[0] * math.cos(turn) + sight[1] * math.sin(turn)
+                sideways = -sight[0] * math.sin(turn) + sight[1] * math.cos(turn)
+                width = cam["width"] * (2 if name == "front" and sharp_front else 1)
+                focal = width / (2.0 * math.tan(math.radians(cam["hfov"]) / 2.0))
+                half_height = width * cam["height"] / cam["width"] / 2.0
+                if forward <= 0.5 or abs(sideways) / forward > 0.9 * math.tan(math.radians(cam["hfov"]) / 2.0):
+                    continue
+                if focal * tall / forward < least_height or focal * 5.0 / forward > 0.95 * half_height:
+                    continue                          # too small to read, or (hung about 5 m above the camera) over the top edge
+                seen[row["id"]] = [tuple(stop[:2]) for stop in row["stops"]]
+                break
+            if row["id"] in seen:
+                break
+    return seen

@@ -60,7 +60,7 @@ def train(argv):
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--val", type=int, nargs="*", default=list(range(340, 350)))
-    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args(argv)
     torch.set_num_threads(args.threads)
