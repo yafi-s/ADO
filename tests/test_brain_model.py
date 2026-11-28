@@ -164,6 +164,39 @@ class Planner(unittest.TestCase):
         still = torch.zeros(1, scene.FUTURE_STEPS, 2)                                       # standing: finite and small
         self.assertTrue(torch.isfinite(planning_loss(still[:, None] + 0.05, logits, still, 4.0)[0]))
 
+    def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
+        from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights
+        count = 900
+        route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([6.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()    # 6 m/s
+        inputs = {"ego": torch.full((count, 1), 6.0), "route": route.expand(count, -1, -1).clone(),
+                  "controls": torch.zeros(count, scene.CONTROLS, scene.CONTROL_FEATURES),
+                  "control_mask": torch.zeros(count, scene.CONTROLS, dtype=torch.bool)}
+        inputs["controls"][800:, 0, 0], inputs["controls"][800:, 0, 2], inputs["controls"][800:, 0, 6] = 20.0, 1.0, 1.0
+        inputs["control_mask"][800:, 0] = True                             # these already have a red light ahead
+        torch.manual_seed(6)
+        out, target = add_red_lights(inputs, future, 0.5)
+        placed = out["control_mask"][:, -1]
+        light = out["controls"][:, -1]
+        changed = (target - future).abs().amax(dim=(1, 2)) > 1e-4
+        self.assertFalse(placed[800:].any() or changed[800:].any())
+        red_on_route = placed & (light[:, 2] > 0) & (light[:, 6] > 0)
+        self.assertTrue((changed <= red_on_route).all())
+        self.assertGreater(int(changed.sum()), 200)
+        self.assertGreater(int((placed & (light[:, 4] > 0)).sum()), 40)                    # green ones: left alone
+        self.assertGreater(int((placed & (light[:, 2] > 0) & (light[:, 6] == 0)).sum()), 40)   # red, off the route
+        self.assertTrue((light[placed & (light[:, 6] == 0), 1].abs() >= 8.0 - 1e-3).all())
+        nose = target[red_on_route, :, 0] + EGO_FRONT
+        line = light[red_on_route, 0]
+        self.assertTrue((nose <= line[:, None] - NOSE_TO_LINE + 1e-3).all())               # never over the stop point
+        self.assertTrue((target[red_on_route, 1:, 0] >= target[red_on_route, :-1, 0] - 1e-4).all())
+        self.assertTrue((target[red_on_route, :, 0] <= future[red_on_route, :, 0] + 1e-4).all())
+        near = line < 13.0                                                # close ones are reached within the 4 s
+        self.assertGreater(int(near.sum()), 10)
+        torch.testing.assert_close(nose[near][:, -1], (line - NOSE_TO_LINE)[near], atol=0.05, rtol=0)
+        self.assertTrue((line - EGO_FRONT - NOSE_TO_LINE >= 36.0 / 6.0 - 1e-3).all())       # 3 m/s2 or gentler
+
     def test_holds_short_of_a_vehicle_crossing_ahead(self):
         from ado.brain.train import CLEAR_OF_CROSSER, EGO_FRONT, add_crossers
         count = 900
@@ -185,10 +218,11 @@ class Planner(unittest.TestCase):
         speed = car[:, 4:6].norm(dim=-1)
         # Where its course crosses the road ahead (y = 0), and when it and the car get there.
         moving = changed & (speed > 0)
-        self.assertTrue((speed[changed] >= 4.0 - 1e-4).all())
+        self.assertTrue((speed[changed] >= 0.8 - 1e-4).all())
+        self.assertGreater(int((car[changed, 9] > 0).sum()), 30)                    # pedestrians among them
         when = -car[moving, 1] / car[moving, 5]
         where = car[moving, 0] + car[moving, 4] * when
-        self.assertTrue(((when - where / 8.0).abs() <= 1.0 + 1e-3).all())           # within a second of each other
+        self.assertTrue(((when - where / 8.0).abs() <= 2.0 + 1e-3).all())           # within two seconds of each other
         self.assertTrue((where >= 16.0 - 1e-3).all() and (where <= 32.0 + 1e-3).all())
         ends = target[moving, :, 0]
         self.assertTrue((ends <= future[moving, :, 0] + 1e-4).all())                # never ahead of the driver
@@ -196,7 +230,8 @@ class Planner(unittest.TestCase):
         for k in range(scene.FUTURE_STEPS):                                         # short of it until it has gone
             before = float(times[k]) <= when + 1.0
             nose = ends[:, k] + EGO_FRONT
-            self.assertTrue((nose[before] <= where[before] - 1.0 - CLEAR_OF_CROSSER + 1e-3).all())
+            side = torch.where(car[moving, 9] > 0, 0.4 + 4.0, 1.0 + CLEAR_OF_CROSSER)
+            self.assertTrue((nose[before] <= (where - side)[before] + 1e-3).all())
         late = when + 1.0 < 2.5                                                      # gone early: the car moves on
         self.assertTrue((ends[late, -1] > ends[late, 2] + 0.5).all())
         # Harmless ones: already past the crossing, or standing well short of it.
@@ -204,7 +239,7 @@ class Planner(unittest.TestCase):
         stands = calm & (speed == 0)
         self.assertGreater(int(stands.sum()), 30)
         self.assertGreater(int((calm & (speed > 0)).sum()), 30)
-        self.assertTrue((car[stands, 1].abs() >= 6.0 * 0.76 - 1e-3).all())           # 6 m back at 50 degrees or more
+        self.assertTrue((car[stands, 1].abs() >= 6.0 * 0.5 - 1e-3).all())            # 6 m back at 30 degrees off or more
         went = calm & (speed > 0)
         self.assertTrue((-car[went, 1] / car[went, 5] <= -1.0 + 1e-3).all())         # crossed at least a second ago
 

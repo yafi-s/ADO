@@ -204,6 +204,52 @@ def add_margins(inputs, future, share):
 
 
 CLEAR_OF_CROSSER = 2.0     # m to leave between the car's nose and the side of a vehicle crossing ahead
+CLEAR_OF_WALKER = 4.0      # the same for a pedestrian crossing ahead
+NOSE_TO_LINE = 1.0         # m to leave between the car's nose and the stop point of a red light
+
+
+def add_red_lights(inputs, future, share, harmless=0.5):
+    """Counterfactual training samples: a red light on the route where the recording has none.
+
+    Recorded stops at a light mostly end behind other cars, and maps differ in where they put the stop point, so
+    the planner does not learn where to stop on its own. For a share of the samples where the driver keeps
+    going, has no red or yellow light on its route already and could stop in time at 3 m/s2 or less, a red stop
+    point is put on the route 6 to 40 m ahead, and the target slows steadily to stand with the nose NOSE_TO_LINE
+    short of it, never ahead of the recorded path. For a further `harmless` times as many the point is green, or
+    red but well off the route, and the target is left alone. The targets here are designed, not recorded.
+    """
+    count, device = future.shape[0], future.device
+    route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    controls, mask = inputs["controls"].clone(), inputs["control_mask"].clone()
+    stopping = (mask & (controls[..., 2] + controls[..., 3] > 0) & (controls[..., 6] > 0)).any(dim=1)
+    speed = inputs["ego"][:, 0].float()
+    distance = 6.0 + 34.0 * torch.rand(count, device=device)
+    limit = distance - EGO_FRONT - NOSE_TO_LINE
+    draw = torch.rand(count, device=device)
+    usable = (travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1] & (speed ** 2 / (2.0 * limit) <= 3.0)
+    red = (draw < share) & usable
+    touched = (draw < share * (1.0 + harmless)) & usable
+    green = touched & ~red & (torch.rand(count, device=device) < 0.5)
+    aside = touched & ~red & ~green
+    point, direction = _along(route, distance)
+    normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+    side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0) * (8.0 + 12.0 * torch.rand(count, device=device))
+    row = torch.zeros(count, scene.CONTROL_FEATURES, device=device)
+    row[:, 0:2] = point + torch.where(aside, side, torch.zeros_like(side))[:, None] * normal
+    row[:, 2] = (red | aside).float()
+    row[:, 4] = green.float()
+    row[:, 6] = (~aside).float()
+    controls[touched, -1] = row[touched].to(controls.dtype)
+    mask[touched, -1] = True
+    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
+    slowing = (speed ** 2 / (2.0 * limit)).clamp_min(1e-3)
+    reached = torch.where(seconds[None] < (speed / slowing)[:, None],
+                          speed[:, None] * seconds[None] - 0.5 * slowing[:, None] * seconds[None] ** 2, limit[:, None])
+    held, _ = _along(logged, torch.minimum(travelled, reached.clamp_min(0.0)))
+    return (dict(inputs, controls=controls, control_mask=mask),
+            torch.where(red[:, None, None], held.to(future.dtype), future))
 
 
 def add_crossers(inputs, future, share, harmless=0.5):
@@ -211,8 +257,8 @@ def add_crossers(inputs, future, share, harmless=0.5):
 
     Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
     oncoming traffic. For a share of the samples where the driver keeps moving, a vehicle is put on a straight
-    course that crosses the recorded path 50 to 130 degrees to it, reaching the crossing point within a second
-    of the car. The target holds short of that vehicle's track until a second after it has passed, then pulls
+    course that crosses the recorded path 40 to 150 degrees to it (three in ten are pedestrians, 70 to 110
+    degrees), reaching the crossing point within two seconds of the car. The target holds short of that vehicle's track until a second after it has passed, then pulls
     away along the recorded path. For a further `harmless` times as many samples the vehicle has already gone
     by, or stands waiting at the side, and the target is left alone. The targets here are designed, not recorded.
     """
@@ -228,12 +274,14 @@ def add_crossers(inputs, future, share, harmless=0.5):
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
     arrival, station, point = seconds[step], travelled[rows, step], future[rows, step]
     along = torch.nn.functional.normalize(future[rows, step] - logged[rows, step], dim=-1)
-    angle = torch.deg2rad(50.0 + 80.0 * torch.rand(count, device=device))
+    walker = torch.rand(count, device=device) < 0.3                  # a pedestrian stepping across, the rest vehicles
+    angle = torch.deg2rad(torch.where(walker, 70.0 + 40.0 * torch.rand(count, device=device),
+                                      40.0 + 110.0 * torch.rand(count, device=device)))
     angle = angle * torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
     course = torch.stack([along[:, 0] * torch.cos(angle) - along[:, 1] * torch.sin(angle),
                           along[:, 0] * torch.sin(angle) + along[:, 1] * torch.cos(angle)], dim=-1)
-    pace = 4.0 + 8.0 * torch.rand(count, device=device)
-    passes = arrival + 2.0 * torch.rand(count, device=device) - 1.0                   # when it reaches the crossing
+    pace = torch.where(walker, 0.8 + 1.2 * torch.rand(count, device=device), 4.0 + 8.0 * torch.rand(count, device=device))
+    passes = arrival + 4.0 * torch.rand(count, device=device) - 2.0                   # when it reaches the crossing
     gone = torch.rand(count, device=device) < 0.5
     passes = torch.where(conflict, passes, torch.where(gone, -1.0 - 2.0 * torch.rand(count, device=device), passes))
     waiting = touched & ~conflict & ~gone                                            # stands 6 to 10 m short of it
@@ -243,11 +291,14 @@ def add_crossers(inputs, future, share, harmless=0.5):
     row[:, 0:2] = point - back[:, None] * course
     row[:, 2:4] = course
     row[:, 4:6] = pace[:, None] * course
-    row[:, 6], row[:, 7], row[:, 8] = 4.6, 2.0, 1.0
+    row[:, 6] = torch.where(walker, 0.8, 4.6)
+    row[:, 7] = torch.where(walker, 0.8, 2.0)
+    row[rows, torch.where(walker, 9, 8)] = 1.0
     agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
     agents[touched, -4] = row[touched].to(agents.dtype)
     mask[touched, -4] = True
-    short = (station - (EGO_FRONT + EGO_HALF_WIDTH + CLEAR_OF_CROSSER) / torch.sin(angle).abs()).clamp_min(0.0)
+    room = torch.where(walker, 0.4 + CLEAR_OF_WALKER, EGO_HALF_WIDTH + CLEAR_OF_CROSSER)
+    short = (station - (EGO_FRONT + room) / torch.sin(angle).abs()).clamp_min(0.0)
     after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
     reached = torch.minimum(travelled, short[:, None] + 0.5 * PULL_AWAY * after ** 2)
     held, _ = _along(logged, reached)
@@ -529,6 +580,9 @@ def main(argv=None):
                         help="share of standing road users reported as facing another way, target unchanged")
     parser.add_argument("--sideways", type=float, default=1.0,
                         help="weight on the error across the logged path relative to the error along it")
+    parser.add_argument("--red-lights", type=float, default=0.0,
+                        help="share of training samples given a red stop point on the route, with a target that "
+                             "stops short of it (half as many more get a green or an off-route one)")
     parser.add_argument("--crossers", type=float, default=0.0,
                         help="share of training samples given a vehicle on a course across the path, with a target "
                              "that holds short until it has passed (half as many more get a harmless one)")
@@ -656,6 +710,8 @@ def main(argv=None):
             inputs, future = inputs_at(train, index), train["future"][index]
             if args.stalls > 0:
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
+            if args.red_lights > 0:
+                inputs, future = add_red_lights(inputs, future, args.red_lights)
             if args.crossers > 0:
                 inputs, future = add_crossers(inputs, future, args.crossers)
             if args.margins > 0:
