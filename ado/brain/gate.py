@@ -26,7 +26,7 @@ def clean(summary):
             and not summary["red_light_violations"] and not summary["yield_violations"])
 
 
-def drive(world, planner, kind, seed):
+def drive(world, planner, kind, seed, record=None):
     from crosswalk.drive import episode
     from crosswalk.world import Scenario
     made = {}
@@ -37,11 +37,15 @@ def drive(world, planner, kind, seed):
 
     def make_driver():
         made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route)
-        return sim.Driver(planner, made["reader"])
+        made["recorder"] = sim.Recorder(sim.Driver(planner, made["reader"]), made["reader"])
+        return made["recorder"] if record is not None else sim.Driver(planner, made["reader"])
 
     summary, rows, _, _ = episode(world, kind, seed, "ado-brain", None, range_only=True,
                                   scene_factory=make_scene, observation_factory=make_driver,
                                   run_id=f"{seed}-{kind}-brain")
+    if record is not None:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        made["recorder"].save(record, seed=seed, kind=kind)
     summary.update(clean=clean(summary), ego_front_m=round(made["reader"].front, 3),
                    ego_front_trained_m=sim.EGO_FRONT_TRAINED, perception="simulator ground truth")
     return summary, rows
@@ -54,6 +58,8 @@ def main(argv=None):
     parser.add_argument("--cases", nargs="+", default=list(CASES))
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
     parser.add_argument("--port", type=int, default=2468)
+    parser.add_argument("--record", action="store_true", help="also save what the planner saw on every tick")
+    parser.add_argument("--map", default=None, help="CARLA map to drive in (default: the simulator's own, Town01)")
     args = parser.parse_args(argv)
     if any(seed in HELD_OUT for seed in args.seeds):
         parser.error("seeds 101-110 are the held-out test; pick development seeds")
@@ -61,14 +67,20 @@ def main(argv=None):
     planner = Planner(args.model)
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
-    with runtime.simulator(args.port, physics_only=True) as world:
+    options = dict(map_name=args.map) if args.map else {}
+    with runtime.simulator(args.port, physics_only=True, **options) as world:
         for kind in args.cases:
             for seed in args.seeds:
                 folder = args.out / f"{seed}-{kind}"
                 if (folder / "summary.json").is_file():
                     results.append(json.loads((folder / "summary.json").read_text(encoding="utf8")))
                     continue
-                summary, rows = drive(world, planner, kind, seed)
+                try:
+                    summary, rows = drive(world, planner, kind, seed,
+                                          folder / "scenes.jsonl.gz" if args.record else None)
+                except Exception as problem:            # a scene this map cannot build is reported, not hidden
+                    print(f"{kind:12} seed {seed}: could not run ({type(problem).__name__}: {problem})"[:200], flush=True)
+                    continue
                 folder.mkdir(parents=True, exist_ok=True)
                 with gzip.open(folder / "trace.jsonl.gz", "wt", encoding="utf8") as stream:
                     stream.writelines(json.dumps(row) + "\n" for row in rows)

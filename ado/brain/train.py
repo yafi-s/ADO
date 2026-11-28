@@ -296,6 +296,9 @@ def situations(data):
     # route), and such samples teach a car at rest to stay at rest.
     crossing = heading_onto_route(data)
     groups["hold_waiting"] = groups["hold_unexplained"] & crossing
+    # Giving way: slows hard, or stands, for a moving road user heading onto the route, with no light, sign or
+    # car ahead to explain it. An unprotected turn across oncoming traffic and a pedestrian stepping out are here.
+    groups["give_way"] = (slowing | groups["hold"]) & crossing & ~signal & ~lead
     groups["hold_idle"] = groups["hold_unexplained"] & ~crossing
     go = (data["control_mask"] & (controls[..., 4] > 0) & (controls[..., 6] > 0)
           & (controls[..., :2].norm(dim=-1) < 60.0)).any(dim=1) & ~signal
@@ -315,7 +318,7 @@ def evaluate(model, data, amp=False):
         rates = {"launch": moved > 1.5, "launch_clear": moved > 1.5, "launch_green": moved > 1.5,
                  "launch_unsignalled": moved > 1.5, "hold": moved < 1.0, "hold_unexplained": moved < 1.0,
                  "hold_idle": moved < 1.0, "hold_waiting": moved < 1.0, "brake": ending < 2.0, "yield": slows,
-                 "signal": slows}
+                 "signal": slows, "give_way": slows}
         return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
                 for name, mask in groups.items() if name in rates}
 
@@ -466,6 +469,9 @@ def main(argv=None):
     parser.add_argument("--idle-holds", type=float, default=1.0,
                         help="how often to draw a sample where the car stands for no reason the sample shows, "
                              "relative to any other sample (0.1 draws a tenth of them)")
+    parser.add_argument("--give-way", type=float, default=1.0,
+                        help="how many times more often to draw a recorded sample where the driver gives way to "
+                             "a road user heading onto its route")
     parser.add_argument("--init", type=Path, help="start from the weights in this checkpoint.pt instead of from scratch")
     parser.add_argument("--extra", type=Path,
                         help="folder of further train-*.npz samples (and val-*.npz), such as drives recorded in the simulator")
@@ -528,6 +534,9 @@ def main(argv=None):
     if args.idle_holds != 1.0:
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[train_groups["hold_idle"]] = args.idle_holds
+    if args.give_way != 1.0:
+        weights = torch.ones(count, device=device) if weights is None else weights
+        weights[train_groups["give_way"]] *= args.give_way
     if count > main_count:
         # Draw the extra samples as a fixed share of every pass, however few of them there are.
         weights = torch.ones(count, device=device) if weights is None else weights
