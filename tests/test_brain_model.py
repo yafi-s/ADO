@@ -129,6 +129,24 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[~blocked], future[~blocked])
         self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
 
+    def test_standing_road_users_can_be_reported_facing_another_way(self):
+        from ado.brain.train import turn_standing
+        torch.manual_seed(4)
+        agents = torch.zeros(200, scene.AGENTS, scene.AGENT_FEATURES)
+        agents[..., 2] = 1.0                                              # everyone faces forward
+        agents[:, 1::2, 4] = 5.0                                          # every second one is moving
+        mask = torch.ones(200, scene.AGENTS, dtype=torch.bool)
+        mask[:, -4:] = False
+        out = turn_standing({"agents": agents, "agent_mask": mask}, 0.5)["agents"]
+        changed = (out[..., 2:4] - agents[..., 2:4]).abs().sum(dim=-1) > 1e-4
+        self.assertFalse(changed[:, 1::2].any())                          # moving ones are left alone
+        self.assertFalse(changed[:, -4:].any())                           # so are empty slots
+        share = changed[:, 0:-4:2].float().mean()
+        self.assertTrue(0.4 < float(share) < 0.6)
+        torch.testing.assert_close(out[..., 2:4].norm(dim=-1), torch.ones(200, scene.AGENTS), atol=1e-5, rtol=0)
+        self.assertGreater(int((out[..., 2] < -0.99).sum()), 0.15 * changed.sum())     # many are turned right round
+        torch.testing.assert_close(out[..., [0, 1, 4, 5, 6, 7]], agents[..., [0, 1, 4, 5, 6, 7]])
+
     def test_sideways_error_can_count_for_more(self):
         from ado.brain.model import planning_loss
         times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)

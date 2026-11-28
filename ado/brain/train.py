@@ -100,6 +100,24 @@ def _along(path, station):
     return (points[:, 0], direction[:, 0]) if single else (points, direction)
 
 
+def turn_standing(inputs, share):
+    """Report a share of the standing road users as facing some other way; the target does not change.
+
+    A parked car is in the way whichever way it faces, and a detector reading sensors can get a standing
+    vehicle's heading wrong by half a turn. Half of the chosen ones are turned right round, the rest by any angle.
+    """
+    agents = inputs["agents"]
+    still = inputs["agent_mask"] & (agents[..., 4:6].norm(dim=-1) < 0.3)
+    chosen = still & (torch.rand(still.shape, device=agents.device) < share)
+    angle = torch.where(torch.rand(still.shape, device=agents.device) < 0.5, math.pi,
+                        2.0 * math.pi * torch.rand(still.shape, device=agents.device))
+    cos, sin = torch.cos(angle), torch.sin(angle)
+    facing = torch.stack([cos * agents[..., 2] - sin * agents[..., 3], sin * agents[..., 2] + cos * agents[..., 3]], dim=-1)
+    out = agents.clone()
+    out[..., 2:4] = torch.where(chosen[..., None], facing.to(agents.dtype), agents[..., 2:4])
+    return dict(inputs, agents=out)
+
+
 def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None):
     """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
 
@@ -504,6 +522,8 @@ def main(argv=None):
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
+    parser.add_argument("--headings", type=float, default=0.0,
+                        help="share of standing road users reported as facing another way, target unchanged")
     parser.add_argument("--sideways", type=float, default=1.0,
                         help="weight on the error across the logged path relative to the error along it")
     parser.add_argument("--crossers", type=float, default=0.0,
@@ -641,6 +661,8 @@ def main(argv=None):
                                                args.stand_off, args.walker_stand_off)
             if not args.no_augment:
                 inputs, future = perturb(inputs, future)
+            if args.headings > 0:
+                inputs = turn_standing(inputs, args.headings)
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 paths, logits = step_model(**inputs)
             loss, _, _ = planning_loss(paths.float(), logits.float(), future, args.sideways)
