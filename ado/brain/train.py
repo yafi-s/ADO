@@ -525,6 +525,9 @@ def main(argv=None):
     parser.add_argument("--idle-holds", type=float, default=1.0,
                         help="how often to draw a sample where the car stands for no reason the sample shows, "
                              "relative to any other sample (0.1 draws a tenth of them)")
+    parser.add_argument("--off-route", type=float, default=1.0,
+                        help="how many times more often to draw a sample where the driver leaves the route's lane "
+                             "(passing something)")
     parser.add_argument("--give-way", type=float, default=1.0,
                         help="how many times more often to draw a recorded sample where the driver gives way to "
                              "a road user heading onto its route")
@@ -590,6 +593,13 @@ def main(argv=None):
     if args.idle_holds != 1.0:
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[train_groups["hold_idle"]] = args.idle_holds
+    if args.off_route != 1.0:
+        # Out of the route's lane and back: passing an obstacle or a slow car. A few seconds in each recorded drive.
+        away = torch.cat([_on_route(train["future"][start:start + 65536].float(), train["route"][start:start + 65536])
+                          for start in range(0, count, 65536)]).max(dim=1).values > 1.0
+        print(f"Out of the route's lane in {int(away.sum())} training samples.", flush=True)
+        weights = torch.ones(count, device=device) if weights is None else weights
+        weights[away] *= args.off_route
     if args.give_way != 1.0:
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[train_groups["give_way"]] *= args.give_way
