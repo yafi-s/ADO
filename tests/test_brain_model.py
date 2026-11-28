@@ -202,6 +202,35 @@ class Planner(unittest.TestCase):
         out, target = add_crossers(inputs, straight, 0.0, turning=0.5)                     # no turn: nothing is added
         self.assertFalse(out["agent_mask"][:, -4].any() or bool((target != straight).any()))
 
+    def test_a_made_up_object_moving_slowly_along_the_route_is_followed_not_driven_into(self):
+        from ado.brain.train import EGO_FRONT, add_obstacles
+        count = 800
+        route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([2.0 * times + 0.5 * 1.8 * times ** 2, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()
+        inputs = {"ego": torch.full((count, 1), 2.0), "route": route.expand(count, -1, -1).clone(),
+                  "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
+        torch.manual_seed(5)
+        out, target = add_obstacles(inputs, future, on_route=0.6, beside=0.0, stand_off=4.5, ease=2.0, slow=0.5)
+        car = out["agents"][:, -1]
+        pace = car[:, 4]
+        moving = out["agent_mask"][:, -1] & (pace > 0) & (car[:, 8] > 0)
+        standing = out["agent_mask"][:, -1] & (pace == 0)
+        self.assertGreater(int(moving.sum()), 100)
+        self.assertGreater(int(standing.sum()), 100)
+        self.assertTrue((pace[moving] >= 0.5).all() and (pace[moving] <= 5.0).all())
+        self.assertTrue((car[moving, 5].abs() < 1e-4).all())                 # along the route, which runs east
+        back = car[moving, 0:1] + pace[moving, None] * times[None] - 2.3      # its rear bumper at each waypoint
+        nose = target[moving, :, 0] + EGO_FRONT
+        self.assertTrue((nose <= back - 4.5 - 0.8 * pace[moving, None] + 1e-3).logical_or(target[moving, :, 0] < 1e-3).all())
+        self.assertTrue((target[moving, 1:, 0] >= target[moving, :-1, 0] - 1e-4).all())
+        near = moving & (car[:, 0] < 16.0)                                    # close ones: it ends up following
+        self.assertGreater(int(near.sum()), 10)
+        self.assertTrue((target[near, -1, 0] < future[near, -1, 0] - 3.0).all())
+        last = (target[near, -1, 0] - target[near, -2, 0]) / scene.FUTURE_DT
+        self.assertTrue((last <= pace[near] + 0.6).all())                    # at about its speed by the end
+
     def test_made_up_stops_are_braked_into_and_never_cut_short(self):
         from ado.brain.train import EGO_FRONT, _ease_to, add_red_lights
         times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
