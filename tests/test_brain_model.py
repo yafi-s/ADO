@@ -198,6 +198,28 @@ class Planner(unittest.TestCase):
         changed = (target - future).abs().amax(dim=(1, 2)) > 0.5
         self.assertTrue((changed <= placed).all())
         self.assertTrue(0.5 < float(changed[placed].float().mean()) < 0.75)
+        # With a green light's stop point before the junction the car waits there, not out in the junction.
+        from ado.brain.train import EGO_FRONT
+        lit = dict(inputs, route=future[:, :1].expand(-1, scene.ROUTE_POINTS, -1) * 0 + torch.stack(
+                       [3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1),
+                   controls=torch.zeros(count, scene.CONTROLS, scene.CONTROL_FEATURES),
+                   control_mask=torch.zeros(count, scene.CONTROLS, dtype=torch.bool))
+        torch.manual_seed(10)
+        plain, waits_in = add_crossers(inputs, future, 0.0, turning=1.0)
+        torch.manual_seed(10)
+        out, target = add_crossers(lit, future, 0.0, turning=1.0, line=1.0, nose_to_line=2.0)
+        shown = out["control_mask"][:, -2]
+        stop = out["controls"][:, -2]
+        self.assertGreater(int(shown.sum()), 0.3 * count)
+        self.assertTrue((stop[shown, 4] == 1).all() and (stop[shown, 6] == 1).all() and (stop[shown, 2] == 0).all())
+        gives = shown & ((target - future).abs().amax(dim=(1, 2)) > 0.5)
+        self.assertGreater(int(gives.sum()), 0.15 * count)
+        self.assertGreater(int((shown & ~gives).sum()), 20)                    # harmless ones get the light too
+        steps = torch.diff(torch.cat([torch.zeros(count, 1, 2), target], dim=1), dim=1).norm(dim=-1).cumsum(dim=1)
+        before = steps[gives, :3]                                              # the first second: nothing has passed yet
+        # the test's route runs straight east, so the stop point's x is how far along the road it is
+        self.assertTrue((before[:, :2] <= (stop[gives, None, 0] - EGO_FRONT - 2.0).clamp_min(0.0) + 1e-3).all())
+        self.assertTrue((target[gives].norm(dim=-1) <= waits_in[gives].norm(dim=-1) + 1e-3).all())   # never further in
         straight = torch.stack([5.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()
         out, target = add_crossers(inputs, straight, 0.0, turning=0.5)                     # no turn: nothing is added
         self.assertFalse(out["agent_mask"][:, -4].any() or bool((target != straight).any()))

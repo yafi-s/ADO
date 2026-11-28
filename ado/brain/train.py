@@ -359,7 +359,7 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
             torch.where(red[:, None, None], held.to(future.dtype), future))
 
 
-def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0):
+def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, line=0.0, nose_to_line=None):
     """Counterfactual training samples: a vehicle driving across the path the car is about to take.
 
     Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
@@ -368,6 +368,10 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0):
     degrees), reaching the crossing point within two seconds of the car. The target holds short of that vehicle's track until a second after it has passed, then pulls
     away along the recorded path. For a further `harmless` times as many samples the vehicle has already gone
     by, or stands waiting at the side, and the target is left alone. The targets here are designed, not recorded.
+
+    line: share of the left turns meeting oncoming traffic that also get a green light's stop point on the route,
+    6 to 16 m before the oncoming lane. There the car waits at that point, not out in the junction: on green it
+    may enter and wait, but behind the line is never wrong and the light cannot change on it there.
     """
     count, device = future.shape[0], future.device
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
@@ -425,8 +429,22 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0):
     room = torch.where(walker, 0.4 + CLEAR_OF_WALKER, EGO_HALF_WIDTH + CLEAR_OF_CROSSER)
     short = (station - (EGO_FRONT + room) / torch.sin(angle).abs().clamp_min(0.34)).clamp_min(0.0)
     after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
+    out = dict(inputs, agents=agents, agent_mask=mask)
+    if line > 0 and "controls" in inputs:
+        route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
+        controls, shown = inputs["controls"].clone(), inputs["control_mask"].clone()
+        ahead = station - (6.0 + 10.0 * torch.rand(count, device=device))       # the stop point, along the path
+        at_line = oncoming & touched & (torch.rand(count, device=device) < line) & (ahead >= 3.0) & ~shown[:, -2]
+        point, _ = _along(route, ahead)
+        light = torch.zeros(count, scene.CONTROL_FEATURES, device=device)
+        light[:, 0:2], light[:, 4], light[:, 6] = point, 1.0, 1.0                # green, on the route
+        controls[at_line, -2] = light[at_line].to(controls.dtype)
+        shown[at_line, -2] = True
+        behind = (ahead - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
+        short = torch.where(at_line, torch.minimum(short, behind), short)
+        out.update(controls=controls, control_mask=shown)
     held, _ = _along(logged, _ease_to(travelled, inputs["ego"][:, 0].float(), short[:, None] + 0.5 * PULL_AWAY * after ** 2, ease))
-    return dict(inputs, agents=agents, agent_mask=mask), torch.where(conflict[:, None, None], held.to(future.dtype), future)
+    return out, torch.where(conflict[:, None, None], held.to(future.dtype), future)
 
 
 PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the recorded pace
@@ -713,6 +731,9 @@ def main(argv=None):
     parser.add_argument("--ease", type=float, default=0.0,
                         help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
                              "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--left-at-line", type=float, default=0.0,
+                        help="share of the made-up left turns across oncoming traffic that get a green light's stop "
+                             "point before the junction, with a target that waits there")
     parser.add_argument("--bends", type=float, default=0.0,
                         help="share of the samples on a straight road that are given a sharp bend ahead, with a "
                              "target that slows for it in time and follows it round")
@@ -853,7 +874,8 @@ def main(argv=None):
             if args.red_lights > 0:
                 inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line)
             if args.crossers > 0 or args.oncoming > 0:
-                inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease)
+                inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
+                                              line=args.left_at_line, nose_to_line=args.nose_to_line)
             if args.margins > 0:
                 inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:
