@@ -12,7 +12,7 @@ import numpy as np
 
 from . import frames
 
-REACH = 80.0                # metres within which a head is looked at
+REACH = 100.0               # metres within which a head is looked at (a far-side head is 35 m beyond its stop line)
 FACING = 0.3                # heads turned further away than this show no lamps and are not looked at
 SHARP = "front_optical"     # the front camera's picture before it is reduced, when the rig provides it
 
@@ -28,7 +28,7 @@ def mount_matrix(x, y, z, yaw_deg):
     return out
 
 
-def project(vertices, to_camera, width, height, hfov_deg=90.0, pad=0.3, least_height=5.0):
+def project(vertices, to_camera, width, height, hfov_deg=90.0, pad=0.3, least_height=4.0):
     """Pixel rectangle (left, top, right, bottom) around a head whose corners are all in the picture, or None.
 
     vertices: (8, 3) corners in the frame `to_camera` maps from. pad: share of
@@ -106,7 +106,7 @@ def cutouts(table, pose, pictures, cameras, reach=REACH, least_facing=FACING):
     return found
 
 
-def in_view(table, x, y, yaw_deg, cameras, least_facing=0.5, reach=REACH, sharp_front=True, least_height=5.0):
+def in_view(table, x, y, yaw_deg, cameras, least_facing=0.5, reach=REACH, sharp_front=True, least_height=4.0):
     """Which lights have a head some camera can read, from the car's place and heading alone.
 
     A flat-ground stand-in for `cutouts` that needs no pictures and no height of the car, so it can be

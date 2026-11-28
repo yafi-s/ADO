@@ -89,6 +89,7 @@ class Tally:
         self.light = dict(ticks=0, right=0, wrong=0, missing=0)
         self.plan = []                                                    # (end gap m, travel difference m)
         self.plan_seen = []
+        self.plan_objects = []
         self._last = {}
 
     def tick(self, truth, care, drop, ids, reported, track_ids=None):
@@ -166,6 +167,7 @@ class Tally:
         light = self.light
         out["light ahead"] = dict(light, accuracy=share(light["right"], light["ticks"]))
         for name, rows in (("planner, eyes against ground truth", self.plan),
+                           ("planner, eyes' road users with true lights against ground truth", self.plan_objects),
                            ("planner, seen-only ground truth against ground truth", self.plan_seen)):
             if rows:
                 gaps = np.array(rows)
@@ -235,6 +237,8 @@ def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0,
             mine = sim.pack(seen, offset, pieces, path)
             if full is not None and mine is not None:
                 tally.plan.append(plan_gap(planner, full, mine))
+                tally.plan_objects.append(plan_gap(planner, full, sim.pack(dict(seen, lights=raw["lights"]), offset,
+                                                                          pieces, path)))
                 touched = dict(raw, actors=[actor for actor, hidden in zip(raw["actors"], drop) if not hidden])
                 tally.plan_seen.append(plan_gap(planner, full, sim.pack(touched, offset, pieces, path)))
         if tick % 500 == 0:

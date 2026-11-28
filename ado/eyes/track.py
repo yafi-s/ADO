@@ -127,7 +127,8 @@ class Tracker:
         # Which way the box points. Lidar alone cannot tell a parked car's nose from its tail, so a box may arrive
         # turned half a circle. A moving vehicle points the way it goes; a standing one keeps the way it pointed.
         heading = float(box[2])
-        towards = math.atan2(track.state[3], track.state[2]) if track.speed > 1.5 and track.kind != PEDESTRIAN else track.heading
+        moving = track.speed > (0.6 if track.kind == PEDESTRIAN else 1.5)       # a walker faces the way it walks
+        towards = math.atan2(track.state[3], track.state[2]) if moving else track.heading
         if abs(scene.wrap(heading - towards)) > math.pi / 2:
             heading += math.pi
         track.heading = scene.wrap(track.heading + 0.5 * scene.wrap(heading - track.heading))

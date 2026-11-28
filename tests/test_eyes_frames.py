@@ -161,7 +161,7 @@ class Lights(unittest.TestCase):
         self.assertEqual(seen[1], [(20.0, 0.0)])
         self.assertEqual(set(lights.in_view(table, 51.0, 2.0, 0.0, cameras)), set())       # right under it: above the picture
         self.assertEqual(set(lights.in_view(table, 45.0, -30.0, 90.0, cameras)), {2})      # coming up the crossing street
-        self.assertEqual(set(lights.in_view(table, -100.0, 0.0, 0.0, cameras)), set())     # too far
+        self.assertEqual(set(lights.in_view(table, -130.0, 0.0, 0.0, cameras)), set())     # too far
 
     def test_facing(self):
         arrows = [[1.0, 0.0]]                                 # the light controls traffic heading +x
