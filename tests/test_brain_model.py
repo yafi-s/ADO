@@ -366,7 +366,7 @@ class Planner(unittest.TestCase):
                   "control_mask": torch.zeros(count, scene.CONTROLS, dtype=torch.bool)}
         inputs["route"][800:] = torch.stack([along, torch.zeros_like(along)], dim=-1)       # these roads run straight on
         torch.manual_seed(13)
-        out, target = add_left_waits(inputs, future, 0.5, nose_to_line=2.0)
+        out, target = add_left_waits(inputs, future, 0.5, nose_to_line=2.0, line_any=True, setting_off=0.4)
         placed = out["agent_mask"][:, -5]
         car = out["agents"][:, -5]
         changed = (target - future).abs().amax(dim=(1, 2)) > 1e-4
@@ -445,7 +445,7 @@ class Planner(unittest.TestCase):
         inputs["ego"][700:800] = 0.3                                     # these are pulling away from rest: used
         future[700:800, :, 0] = 0.5 * 1.5 * times ** 2
         torch.manual_seed(11)
-        out, target = add_crossers(inputs, future, 0.5)
+        out, target = add_crossers(inputs, future, 0.5, linger=0.5)
         self.assertGreater(int(((target - future).abs().amax(dim=(1, 2)) > 1e-4)[700:800].sum()), 15)
         self.assertTrue((target[700:800, :, 0] <= future[700:800, :, 0] + 1e-4).all())
         placed = out["agent_mask"][:, -4]

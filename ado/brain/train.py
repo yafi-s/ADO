@@ -359,7 +359,8 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
             torch.where(red[:, None, None], held.to(future.dtype), future))
 
 
-def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, line=0.0, nose_to_line=None):
+def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, line=0.0, nose_to_line=None,
+                 linger=0.0):
     """Counterfactual training samples: a vehicle driving across the path the car is about to take.
 
     Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
@@ -411,12 +412,15 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
     angle = torch.where(oncoming, facing - swung, angle)                  # its course against the path there
     pace = torch.where(walker, 0.8 + 1.2 * torch.rand(count, device=device), 4.0 + 8.0 * torch.rand(count, device=device))
     passes = arrival + 4.0 * torch.rand(count, device=device) - 2.0                   # when it reaches the crossing
-    # A pedestrian may get there up to four seconds before the car and, half the time, stays in the road for two
+    # A pedestrian may get there up to four seconds before the car and, a share `linger` of them, stays in the road for two
     # to four seconds: one who steps out and stops cannot be told from one who walks on, so the car must come up
     # able to stop. A planner shown only walkers who keep walking brakes once someone is standing in its lane.
-    passes = torch.where(walker, (arrival + 6.0 * torch.rand(count, device=device) - 4.0).clamp_min(0.3), passes)
-    lingers = torch.where(walker & (torch.rand(count, device=device) < 0.5), 2.0 + 2.0 * torch.rand(count, device=device),
-                          torch.zeros(count, device=device))
+    # (With `linger` 0 pedestrians keep the two-second window and walk on, as in the runs up to v10h.)
+    lingers = torch.zeros(count, device=device)
+    if linger > 0:
+        passes = torch.where(walker, (arrival + 6.0 * torch.rand(count, device=device) - 4.0).clamp_min(0.3), passes)
+        lingers = torch.where(walker & (torch.rand(count, device=device) < linger),
+                              2.0 + 2.0 * torch.rand(count, device=device), lingers)
     gone = torch.rand(count, device=device) < 0.5
     passes = torch.where(conflict, passes, torch.where(gone, -1.0 - 2.0 * torch.rand(count, device=device), passes))
     waiting = touched & ~conflict & ~gone                                            # stands 6 to 10 m short of it
@@ -460,7 +464,8 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
 PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the recorded pace
 
 
-def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose_to_line=None):
+def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose_to_line=None, line_any=False,
+                   setting_off=0.0):
     """Counterfactual training samples: oncoming traffic while the left turn is still ahead of the car.
 
     add_crossers puts a vehicle across the next four seconds of driving, so a planner learns to give way only once
@@ -496,20 +501,21 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     behind = (ahead - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
     lined = ((torch.rand(count, device=device) < line) & (ahead >= 3.0) & ~inputs["control_mask"][:, -2]
              & (speed ** 2 / (2.0 * behind.clamp_min(0.25)) <= 3.0))
-    passes = torch.where(lined, 0.3 + torch.rand(count, device=device) * (arrives + 2.7), passes)
+    if line_any:                      # tried in v10i and v10k: the car then rolled over the line; kept for the record
+        passes = torch.where(lined, 0.3 + torch.rand(count, device=device) * (arrives + 2.7), passes)
     kind = torch.randint(0, 3, (count,), device=device)                             # of the harmless ones
     passes = torch.where(conflict, passes, torch.where(kind == 0, -1.0 - 2.0 * torch.rand(count, device=device),
                                                        arrives + 7.0 + 3.0 * torch.rand(count, device=device)))
     waiting = touched & ~conflict & (kind == 1)                                      # stands 6 to 10 m short of it
     pace = torch.where(waiting, torch.zeros_like(pace), pace)
     back = torch.where(waiting, 6.0 + 4.0 * torch.rand(count, device=device), pace * passes)
-    # Four in ten of the vehicles to wait for are only just moving off, 15 to 50 m from the corner, and gather
+    # A share `setting_off` of the vehicles to wait for are only just moving off, 15 to 50 m from the corner, and gather
     # speed: at its speed now such a car looks far too slow to matter, and it is the one met at a junction.
     slow = 0.5 + 3.0 * torch.rand(count, device=device)
     gain = 1.5 + torch.rand(count, device=device)
     off = 15.0 + 35.0 * torch.rand(count, device=device)
     there = (-slow + (slow ** 2 + 2.0 * gain * off).sqrt()) / gain                   # when it reaches the corner
-    moving_off = (conflict & (torch.rand(count, device=device) < 0.4) & (there <= arrives + 3.0)
+    moving_off = (conflict & (torch.rand(count, device=device) < setting_off) & (there <= arrives + 3.0)
                   & (lined | (there >= arrives - 2.0)))
     pace, passes, back = (torch.where(moving_off, slow, pace), torch.where(moving_off, there, passes),
                           torch.where(moving_off, off, back))
@@ -826,6 +832,13 @@ def main(argv=None):
     parser.add_argument("--ease", type=float, default=0.0,
                         help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
                              "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--walkers-linger", type=float, default=0.0,
+                        help="share of the made-up crossing pedestrians who stay in the road two to four seconds (they "
+                             "may then also reach the path up to four seconds before the car)")
+    parser.add_argument("--left-line-any", action="store_true",
+                        help="with --left-ahead: behind a stop point, wait for any oncoming car still on its way")
+    parser.add_argument("--setting-off", type=float, default=0.0,
+                        help="with --left-ahead: share of the oncoming cars that start slow and gather speed")
     parser.add_argument("--left-ahead", type=float, default=0.0,
                         help="share of the samples coming up to a left turn that meet oncoming traffic while the "
                              "turn is still ahead, with a target that waits before the junction")
@@ -973,10 +986,12 @@ def main(argv=None):
                 inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line)
             if args.left_ahead > 0:
                 inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
-                                                line=args.left_at_line, nose_to_line=args.nose_to_line)
+                                                line=args.left_at_line, nose_to_line=args.nose_to_line,
+                                                line_any=args.left_line_any, setting_off=args.setting_off)
             if args.crossers > 0 or args.oncoming > 0:
                 inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
-                                              line=args.left_at_line, nose_to_line=args.nose_to_line)
+                                              line=args.left_at_line, nose_to_line=args.nose_to_line,
+                                              linger=args.walkers_linger)
             if args.margins > 0:
                 inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:
