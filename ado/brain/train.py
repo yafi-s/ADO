@@ -252,7 +252,7 @@ def add_red_lights(inputs, future, share, harmless=0.5):
             torch.where(red[:, None, None], held.to(future.dtype), future))
 
 
-def add_crossers(inputs, future, share, harmless=0.5):
+def add_crossers(inputs, future, share, harmless=0.5, turning=0.0):
     """Counterfactual training samples: a vehicle driving across the path the car is about to take.
 
     Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
@@ -285,6 +285,14 @@ def add_crossers(inputs, future, share, harmless=0.5):
     # because oncoming traffic is nearly always something to ignore.
     swung = torch.atan2(along[:, 1], along[:, 0])
     oncoming = ~walker & (swung > math.radians(20.0)) & (torch.rand(count, device=device) < 0.7)
+    if turning > 0:
+        # Left turns are a few in a hundred of the samples, so the draw above reaches very few of them. A set share
+        # of the left turns meet oncoming traffic whatever that draw said: two in three have to give way, and the
+        # rest see it already gone by or standing short, so that turning left does not itself come to mean waiting.
+        more = usable & (swung > math.radians(20.0)) & (torch.rand(count, device=device) < turning)
+        gives = torch.rand(count, device=device) < 2.0 / 3.0
+        conflict, touched = torch.where(more, gives, conflict), touched | more
+        walker, oncoming = walker & ~more, oncoming | more
     facing = math.pi + torch.deg2rad(16.0 * torch.rand(count, device=device) - 8.0)
     course = torch.where(oncoming[:, None], torch.stack([torch.cos(facing), torch.sin(facing)], dim=-1), course)
     angle = torch.where(oncoming, facing - swung, angle)                  # its course against the path there
@@ -594,6 +602,9 @@ def main(argv=None):
     parser.add_argument("--crossers", type=float, default=0.0,
                         help="share of training samples given a vehicle on a course across the path, with a target "
                              "that holds short until it has passed (half as many more get a harmless one)")
+    parser.add_argument("--oncoming", type=float, default=0.0,
+                        help="share of the left-turn training samples given a vehicle coming straight at the car "
+                             "(two in three with a target that waits for it), on top of what --crossers draws")
     parser.add_argument("--stand-off", type=float, default=STAND_OFF,
                         help="gap in metres the made-up obstacle samples leave in front of a stationary vehicle")
     parser.add_argument("--walker-stand-off", type=float,
@@ -720,8 +731,8 @@ def main(argv=None):
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
             if args.red_lights > 0:
                 inputs, future = add_red_lights(inputs, future, args.red_lights)
-            if args.crossers > 0:
-                inputs, future = add_crossers(inputs, future, args.crossers)
+            if args.crossers > 0 or args.oncoming > 0:
+                inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming)
             if args.margins > 0:
                 inputs, future = add_margins(inputs, future, args.margins)
             if args.obstacles > 0:

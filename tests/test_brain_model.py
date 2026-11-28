@@ -189,6 +189,18 @@ class Planner(unittest.TestCase):
         # the car keeps to the left of the oncoming vehicle's line until it has gone by: never across it early
         across_early = (target[head_on, :3, 1] > car[head_on, None, 1] - 1.0).any(dim=1)
         self.assertLess(float(across_early.float().mean()), 0.05)
+        # A set share of left turns can be given one whatever the ordinary draw: here half, two in three giving way.
+        torch.manual_seed(10)
+        out, target = add_crossers(inputs, future, 0.0, turning=0.5)
+        car, placed = out["agents"][:, -4], out["agent_mask"][:, -4]
+        self.assertTrue(0.4 * count < int(placed.sum()) < 0.6 * count)
+        self.assertTrue((car[placed, 8] > 0).all() and (car[placed, 2] < -0.98).all())      # all vehicles, head on
+        changed = (target - future).abs().amax(dim=(1, 2)) > 0.5
+        self.assertTrue((changed <= placed).all())
+        self.assertTrue(0.5 < float(changed[placed].float().mean()) < 0.75)
+        straight = torch.stack([5.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()
+        out, target = add_crossers(inputs, straight, 0.0, turning=0.5)                     # no turn: nothing is added
+        self.assertFalse(out["agent_mask"][:, -4].any() or bool((target != straight).any()))
 
     def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
         from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights
