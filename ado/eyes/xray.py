@@ -21,6 +21,12 @@ And the full list with one kind of detector error put in, sized like the errors 
   jitter       every box is moved by about 0.15 m and turned by about 3 degrees
   velocity     every moving road user's velocity is off by about 0.4 m/s; standing ones are given 0.2 m/s
 
+    python -m ado.eyes.xray relist --cut touched --drives <labelled drive folder> ... --out <folder>
+
+writes each drive again with its ground truth cut down that way, in the form `ado.brain.city pack` reads, so
+the planner can be trained on lists without the road users no lidar return ever touched. That needs the tape's
+labels, so it works on drives recorded with ado.eyes.record only.
+
 Needs the carla module (for the map) and onnxruntime; no simulator, no PyTorch.
 """
 import argparse
@@ -66,7 +72,31 @@ def cut(raw, which, near, trail, faced, parked, random=None):
     return out
 
 
+def relist(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--drives", type=Path, nargs="+", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--cut", choices=("touched", "taught"), default="touched")
+    args = parser.parse_args(argv)
+    for folder in args.drives:
+        recorded = tape.Tape(folder)
+        header, rows = recorded.scenes()
+        labels = label.load(folder)
+        listed, kept, total = [], 0, 0
+        for tick, raw in enumerate(rows):
+            at = label.at(labels, tick)
+            listed.append(cut(raw, args.cut, labels["near"][at], labels["trail"][at], set(), []))
+            kept, total = kept + len(listed[-1]["actors"]), total + len(raw["actors"])
+        score.relist(folder, args.out, dict(header, road_users=f"ground truth, only those {args.cut} by the lidar"), listed)
+        print(f"ADO_EYES_RELIST {folder.name}: kept {kept} of {total} road-user sightings", flush=True)
+    return 0
+
+
 def main(argv=None):
+    import sys
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["relist"]:
+        return relist(argv[1:])
     import carla
 
     from ado.brain.runtime import Planner

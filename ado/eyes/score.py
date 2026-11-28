@@ -232,7 +232,7 @@ def relist(folder, target, header, listed):
     target = Path(target) / Path(folder).name
     target.mkdir(parents=True, exist_ok=True)
     with gzip.open(target / "scenes.jsonl.gz", "wt", encoding="utf8") as stream:
-        for row in (dict(header, road_users_and_lights="as reported by ado.eyes"), *listed):
+        for row in (header, *listed):
             stream.write(json.dumps(row))
             stream.write(chr(10))
     for name in ("trace.jsonl.gz", "summary.json", "grade.json"):
@@ -288,7 +288,7 @@ def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0,
         if tick % 500 == 0:
             note(f"{Path(folder).name}: tick {tick} of {drive.ticks}")
     if relist_to is not None:
-        relist(folder, relist_to, drive.scene_header, listed)
+        relist(folder, relist_to, dict(drive.scene_header, road_users_and_lights="as reported by ado.eyes"), listed)
     if keep is not None:
         with Path(keep).open("wb") as stream:
             np.savez_compressed(stream, boxes=np.concatenate(kept).astype(np.float32),
