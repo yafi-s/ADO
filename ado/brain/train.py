@@ -236,7 +236,7 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
     Recorded stops at a light mostly end behind other cars, and maps differ in where they put the stop point, so
     the planner does not learn where to stop on its own. For a share of the samples where the driver keeps
     going, has no red or yellow light on its route already and could stop in time at 3 m/s2 or less, a red stop
-    point is put on the route 6 to 40 m ahead, and the target slows steadily to stand with the nose NOSE_TO_LINE
+    point is put on the route 3 to 40 m ahead, and the target slows steadily to stand with the nose NOSE_TO_LINE
     short of it, never ahead of the recorded path. A car that is slow or far off keeps the recorded pace up to the
     point and brakes at 1 m/s2 into it, so pulling away towards a red light ends at the line and not before it. For a further `harmless` times as many the point is green, or
     red but well off the route, and the target is left alone. The targets here are designed, not recorded.
@@ -248,10 +248,12 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
     controls, mask = inputs["controls"].clone(), inputs["control_mask"].clone()
     stopping = (mask & (controls[..., 2] + controls[..., 3] > 0) & (controls[..., 6] > 0)).any(dim=1)
     speed = inputs["ego"][:, 0].float()
-    distance = 6.0 + 34.0 * torch.rand(count, device=device)
-    limit = distance - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)
+    distance = 3.0 + 37.0 * torch.rand(count, device=device)
+    # A point nearer than the gap to leave is one the car has already rolled up to: it stays where it is.
+    limit = (distance - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
     draw = torch.rand(count, device=device)
-    usable = (travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1] & (speed ** 2 / (2.0 * limit) <= 3.0)
+    usable = ((travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1]
+              & (speed ** 2 / (2.0 * limit.clamp_min(0.25)) <= 3.0))
     red = (draw < share) & usable
     touched = (draw < share * (1.0 + harmless)) & usable
     green = touched & ~red & (torch.rand(count, device=device) < 0.5)
@@ -266,7 +268,7 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
     row[:, 6] = (~aside).float()
     controls[touched, -1] = row[touched].to(controls.dtype)
     mask[touched, -1] = True
-    held, _ = _along(logged, _ease_to(travelled, speed, limit.clamp_min(0.0), 1.0))
+    held, _ = _along(logged, _ease_to(travelled, speed, limit, 1.0))
     return (dict(inputs, controls=controls, control_mask=mask),
             torch.where(red[:, None, None], held.to(future.dtype), future))
 

@@ -231,12 +231,15 @@ class Planner(unittest.TestCase):
         torch.manual_seed(2)
         out, target = add_red_lights(inputs, future, 1.0, harmless=0.0, nose_to_line=2.0)
         line = out["controls"][:, -1, 0]
-        near = out["control_mask"][:, -1] & (line < 11.0)
+        near = out["control_mask"][:, -1] & (line > 5.5) & (line < 11.0)
         self.assertGreater(int(near.sum()), 20)
         nose = target[near, :, 0] + EGO_FRONT
         self.assertTrue((nose <= line[near, None] - 2.0 + 1e-3).all())
         self.assertTrue((nose[:, -1] >= line[near] - 2.0 - 0.6).all())       # at the stop point within the 4 s
         self.assertTrue((target[near, -1, 0] > 1.0).all())                   # it did move up
+        there = out["control_mask"][:, -1] & (line < 4.4)                    # already as close as it should get
+        self.assertGreater(int(there.sum()), 5)
+        self.assertLess(float(target[there].abs().max()), 1e-4)              # it stays where it is
 
     def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
         from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights
