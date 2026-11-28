@@ -504,6 +504,8 @@ def main(argv=None):
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
+    parser.add_argument("--sideways", type=float, default=1.0,
+                        help="weight on the error across the logged path relative to the error along it")
     parser.add_argument("--crossers", type=float, default=0.0,
                         help="share of training samples given a vehicle on a course across the path, with a target "
                              "that holds short until it has passed (half as many more get a harmless one)")
@@ -630,7 +632,7 @@ def main(argv=None):
                 inputs, future = perturb(inputs, future)
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 paths, logits = step_model(**inputs)
-            loss, _, _ = planning_loss(paths.float(), logits.float(), future)
+            loss, _, _ = planning_loss(paths.float(), logits.float(), future, args.sideways)
             if not torch.isfinite(loss):
                 # Never train on a broken batch. If it keeps happening, go back to the best weights and slow down.
                 skipped += 1

@@ -129,6 +129,23 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[~blocked], future[~blocked])
         self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
 
+    def test_sideways_error_can_count_for_more(self):
+        from ado.brain.model import planning_loss
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([8.0 * times, torch.zeros_like(times)], dim=-1)[None]          # 8 m/s straight ahead
+        logits = torch.zeros(1, 1)
+        wide = (future + torch.tensor([0.0, 0.3]))[:, None]                                 # 0.3 m to the side
+        late = (future - torch.tensor([0.3, 0.0]))[:, None]                                 # 0.3 m behind
+        plain_wide, plain_late = planning_loss(wide, logits, future)[1], planning_loss(late, logits, future)[1]
+        self.assertAlmostEqual(float(plain_wide), float(plain_late), places=6)              # as before: no difference
+        heavy_wide, heavy_late = planning_loss(wide, logits, future, 4.0)[1], planning_loss(late, logits, future, 4.0)[1]
+        self.assertGreater(float(heavy_wide), 5.0 * float(heavy_late))
+        turned = torch.stack([torch.zeros_like(times), 8.0 * times], dim=-1)[None]          # the same road heading left
+        aside = (turned + torch.tensor([0.3, 0.0]))[:, None]
+        self.assertAlmostEqual(float(planning_loss(aside, logits, turned, 4.0)[1]), float(heavy_wide), places=5)
+        still = torch.zeros(1, scene.FUTURE_STEPS, 2)                                       # standing: finite and small
+        self.assertTrue(torch.isfinite(planning_loss(still[:, None] + 0.05, logits, still, 4.0)[0]))
+
     def test_holds_short_of_a_vehicle_crossing_ahead(self):
         from ado.brain.train import CLEAR_OF_CROSSER, EGO_FRONT, add_crossers
         count = 900

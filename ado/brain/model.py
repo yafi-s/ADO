@@ -107,11 +107,27 @@ class Brain(nn.Module):
         return steps.cumsum(dim=2), self.score(queries).squeeze(-1)
 
 
-def planning_loss(paths, logits, future):
-    """Train the closest candidate towards the logged path, and the scores to pick that candidate."""
+def planning_loss(paths, logits, future, sideways=1.0):
+    """Train the closest candidate towards the logged path, and the scores to pick that candidate.
+
+    sideways: weight on the part of the error that lies across the logged path. Errors along the road (pace) are
+    metres and errors across it are decimetres, yet a decimetre across is what puts a car on a lane line. Above 1
+    the two parts are scored apart, the sideways part more heavily and without easing off below half a metre.
+    """
     error = ((paths - future[:, None]) ** 2).sum(dim=-1).add(1e-6).sqrt().mean(dim=-1)      # (B, modes)
     best = error.argmin(dim=1)
     chosen = paths[torch.arange(len(paths), device=paths.device), best]
-    regression = nn.functional.smooth_l1_loss(chosen, future, beta=0.5)
+    if sideways == 1.0:
+        regression = nn.functional.smooth_l1_loss(chosen, future, beta=0.5)
+    else:
+        step = future - torch.cat([torch.zeros_like(future[:, :1]), future[:, :-1]], dim=1)
+        ahead = torch.zeros_like(step)
+        ahead[..., 0] = 1.0                                             # a car that barely moves faces forward
+        along = torch.where(step.norm(dim=-1, keepdim=True) > 0.2, nn.functional.normalize(step, dim=-1), ahead)
+        across = torch.stack([-along[..., 1], along[..., 0]], dim=-1)
+        miss = chosen - future
+        zero = torch.zeros_like(miss[..., 0])
+        regression = 0.5 * (nn.functional.smooth_l1_loss((miss * along).sum(dim=-1), zero, beta=0.5)
+                            + sideways * nn.functional.smooth_l1_loss((miss * across).sum(dim=-1), zero, beta=0.1))
     classification = nn.functional.cross_entropy(logits, best)
     return regression + 0.5 * classification, regression.detach(), classification.detach()
