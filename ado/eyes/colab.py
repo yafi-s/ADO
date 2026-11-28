@@ -216,19 +216,28 @@ def main(argv=None):
         print("ADO_EYES_PUSH " + json.dumps(ask("unpack", archive="/content/eyes-up-src.zip", target=SRC, wipe=True)))
         return 0
     if args.command == "send":
-        PRIVATE.mkdir(parents=True, exist_ok=True)
+        # One file at a time: a whole drive in one upload (about 400 MB) is refused, a 26 MB chunk goes through.
         for folder in args.folders:
             started = time.time()
-            with tempfile.TemporaryDirectory(dir=PRIVATE) as scratch:
-                bundle = Path(scratch) / f"{folder.name}.zip"
-                with zipfile.ZipFile(bundle, "w", zipfile.ZIP_STORED) as packed:
-                    for path in sorted(folder.iterdir()):
-                        if path.name in KEPT or path.name.startswith("sweeps-"):
-                            packed.write(path, path.name)
-                size = bundle.stat().st_size / 2 ** 20
-                upload(bundle, f"/content/eyes-up-{folder.name}.zip")
-            answer = ask("unpack", archive=f"/content/eyes-up-{folder.name}.zip", target=f"{DATA}/{folder.name}", wipe=True)
-            print(f"ADO_EYES_SENT {folder.name} {size:.0f} MB in {time.time() - started:.0f} s " + json.dumps(answer), flush=True)
+            target = f"{DATA}/{folder.name}"
+            listing = ask("report", command=f"mkdir -p {target} && cd {target} && stat -c '%s %n' * 2>/dev/null")
+            there = dict((name, int(size)) for size, name in
+                         (line.split(" ", 1) for line in listing.get("out", "").splitlines() if " " in line))
+            files = [path for path in sorted(folder.iterdir()) if path.name in KEPT or path.name.startswith("sweeps-")]
+            sent = 0
+            for path in files:
+                if there.get(path.name) == path.stat().st_size:
+                    continue
+                upload(path, f"{target}/{path.name}", timeout=900)
+                sent += path.stat().st_size
+            listing = ask("report", command=f"cd {target} && stat -c '%s %n' *")
+            there = dict((name, int(size)) for size, name in
+                         (line.split(" ", 1) for line in listing.get("out", "").splitlines() if " " in line))
+            missing = [path.name for path in files if there.get(path.name) != path.stat().st_size]
+            print(f"ADO_EYES_SENT {folder.name} {sent / 2 ** 20:.0f} MB in {time.time() - started:.0f} s, "
+                  f"{len(files)} files" + (f", INCOMPLETE {missing}" if missing else ""), flush=True)
+            if missing:
+                return 1
         return 0
     if args.command == "train":
         planner_colab.validate_run_name(args.name)

@@ -73,8 +73,12 @@ class Witness(sim.Recorder):
 
 
 class Reader(runtime.EyesReader):
+    lights_from_truth = False
+
     def raw(self):
         self.last = super().raw()
+        if self.lights_from_truth:
+            self.last["lights"] = self.truth["lights"]
         return self.last
 
 
@@ -93,6 +97,7 @@ def run(world, args, planner, detector, lamp_reader):
                                extent=[box.extent.x, box.extent.y, box.extent.z]))
         eyes = runtime.Eyes(detector, lamp_reader, layout)
         made["reader"] = Reader(world, ego, Course.made.route, eyes, record.Tap)
+        made["reader"].lights_from_truth = args.lights == "truth"
         made["witness"] = Witness(sim.Driver(planner, made["reader"]), made["reader"])
         made["witness"].seen = []
         return made["witness"]
@@ -121,6 +126,8 @@ def main(argv=None):
     parser.add_argument("--quality", default="Low")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--least", type=float, default=0.3, help="confidence a detection needs")
+    parser.add_argument("--lights", choices=("eyes", "truth"), default="eyes",
+                        help="truth: take every light's state from the simulator, to test the detector alone")
     args = parser.parse_args(argv)
     if (args.out / "summary.json").is_file():
         parser.error(f"{args.out} already holds a drive")
@@ -147,10 +154,12 @@ def main(argv=None):
     full = args.steps >= 9000
     result = city.grade(summary, trace, True) if full or summary["outcome"] != "timeout" else None
     summary["ego_front_m"] = round(made["reader"].front, 3)
-    summary["models"] = dict(brain=str(args.brain), eyes=str(args.eyes), lamps=str(args.lamps) if args.lamps else None)
+    summary["models"] = dict(brain=str(args.brain), eyes=str(args.eyes), lamps=str(args.lamps) if args.lamps else None,
+                             lights=args.lights)
     write_json(args.out / "summary.json", summary)
     if result is not None:
-        result["perception"] = PERCEPTION
+        result["perception"] = PERCEPTION if args.lights == "eyes" else (
+            "eyes for road users (lidar and radar); light states from simulator ground truth; own pose and map given")
         write_json(args.out / "grade.json", result)
     handled = sum(event["handled"] for event in summary["events"])
     print(f"ADO_EYES_DRIVE seed {args.seed}: {summary['outcome']} at {summary['progress_m']:.1f} of "
