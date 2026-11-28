@@ -1,0 +1,134 @@
+"""Teach the lamp reader the colour of a traffic-light head from the cut-outs on recorded tapes.
+
+    python -m ado.eyes.lamps pack --drives <folder> ... --out lamps.npz      (needs OpenCV; no PyTorch)
+    python -m ado.eyes.lamps train --data lamps.npz --out <run folder>       (needs PyTorch; minutes on a CPU)
+
+`pack` reads every cut-out of the given drives, scales it to the reader's
+input size and stores it with the state the simulator said the light was in.
+`train` fits the small network of ado.eyes.model.LampReader, holding out the
+drives whose seed is listed under --val, and writes lamps.onnx with its
+accuracy by distance on the held-out drives.
+
+The answer "dark" is for a head that shows no lit lamp. The simulator's lights
+are almost never off, so there are few examples of it: the reader mostly
+learns red, yellow and green, and the car-side code only believes an answer
+the reader is sure of.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import runtime, tape
+
+ANSWER = {"Red": 0, "Yellow": 1, "Green": 2, "Off": 3, "Unknown": 3}       # tape state -> index into runtime.LAMPS
+
+
+def pack(argv):
+    import cv2
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--drives", type=Path, nargs="+", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--every", type=int, default=2, help="use every n-th tick: neighbouring ticks look the same")
+    args = parser.parse_args(argv)
+    pictures, answer, facts = [], [], []
+    for folder in args.drives:
+        recorded = tape.Tape(folder)
+        seed = int(folder.name.split("-", 1)[0])
+        for tick in range(0, len(recorded), args.every):
+            for row, png in recorded.lamps(tick):
+                crop = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)[:, :, ::-1]
+                pictures.append(cv2.resize(np.ascontiguousarray(crop), runtime.LAMP_SIZE, interpolation=cv2.INTER_AREA))
+                answer.append(ANSWER[recorded.header["lamp_states"][row["state"]]])
+                facts.append((seed, tick, row["light"], row["distance"], row["facing"], row["bottom"] - row["top"]))
+        print(f"{folder.name}: {len(pictures)} cut-outs so far", flush=True)
+    with args.out.open("wb") as stream:
+        np.savez_compressed(stream, picture=np.stack(pictures), answer=np.array(answer, np.int8),
+                            facts=np.array(facts, np.float32))
+    print("ADO_EYES_LAMPS_PACKED " + json.dumps(dict(cutouts=len(pictures), by_answer=np.bincount(answer, minlength=4).tolist())))
+    return 0
+
+
+def train(argv):
+    import torch
+    from torch.nn import functional as F
+
+    from . import model
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--val", type=int, nargs="*", default=list(range(340, 350)))
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--threads", type=int, default=4)
+    args = parser.parse_args(argv)
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(0)
+    args.out.mkdir(parents=True, exist_ok=True)
+    with np.load(args.data) as data:
+        picture, answer, facts = data["picture"], data["answer"].astype(np.int64), data["facts"]
+    held = np.isin(facts[:, 0].astype(int), args.val)
+    x = torch.from_numpy(picture).permute(0, 3, 1, 2).float() / 255.0
+    y = torch.from_numpy(answer)
+    counts = np.bincount(answer[~held], minlength=len(runtime.LAMPS)).astype(np.float64)
+    weight = torch.tensor(np.where(counts > 0, counts.sum() / np.maximum(counts, 1.0), 0.0) ** 0.5, dtype=torch.float32)
+    reader = model.LampReader(len(runtime.LAMPS))
+    optimiser = torch.optim.AdamW(reader.parameters(), lr=3e-3, weight_decay=0.01)
+    train_index = np.flatnonzero(~held)
+    steps = args.epochs * (len(train_index) // 256 + 1)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, 3e-3, total_steps=steps)
+    random = np.random.default_rng(0)
+    started = time.time()
+    for epoch in range(args.epochs):
+        reader.train()
+        random.shuffle(train_index)
+        total = 0.0
+        for start in range(0, len(train_index), 256):
+            pick = torch.from_numpy(train_index[start:start + 256])
+            batch = x[pick]
+            # The cut-out is never placed twice the same: shift it a little and change its brightness.
+            shift = random.integers(-2, 3, 2)
+            batch = torch.roll(batch, (int(shift[0]), int(shift[1])), (2, 3)) * float(random.uniform(0.8, 1.2))
+            loss = F.cross_entropy(reader(batch.clamp(0, 1)), y[pick], weight=weight)
+            optimiser.zero_grad()
+            loss.backward()
+            optimiser.step()
+            schedule.step()
+            total += float(loss) * len(pick)
+        print(f"epoch {epoch} loss {total / len(train_index):.4f} {(time.time() - started) / 60:.1f} min", flush=True)
+    reader.eval()
+    report = dict(train_cutouts=int((~held).sum()), held_out_cutouts=int(held.sum()), by_answer=counts.tolist())
+    if held.any():
+        with torch.no_grad():
+            odds = torch.softmax(torch.cat([reader(x[i:i + 2048]) for i in np.arange(0, len(x), 2048)]), 1).numpy()
+        guess, sure = odds.argmax(1), odds.max(1)
+        report["held_out_accuracy"] = round(float((guess[held] == answer[held]).mean()), 4)
+        for low, high in ((0, 20), (20, 40), (40, 60), (60, 81)):
+            pick = held & (facts[:, 3] >= low) & (facts[:, 3] < high)
+            if pick.any():
+                confident = pick & (sure >= 0.9)
+                report[f"{low}-{high} m"] = dict(
+                    cutouts=int(pick.sum()), accuracy=round(float((guess[pick] == answer[pick]).mean()), 4),
+                    share_sure=round(float(confident.sum() / pick.sum()), 4),
+                    accuracy_when_sure=round(float((guess[confident] == answer[confident]).mean()), 4) if confident.any() else None)
+    torch.onnx.export(reader, torch.zeros(1, 3, runtime.LAMP_SIZE[1], runtime.LAMP_SIZE[0]), str(args.out / "lamps.onnx"),
+                      input_names=["picture"], output_names=["logits"], dynamic_axes={"picture": {0: "n"}, "logits": {0: "n"}},
+                      opset_version=17, dynamo=False)
+    (args.out / "lamps.json").write_text(json.dumps(dict(report, answers=list(runtime.LAMPS)), indent=1), encoding="utf8")
+    print("ADO_EYES_LAMPS " + json.dumps(report), flush=True)
+    return 0
+
+
+def main(argv=None):
+    import sys
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["pack"]:
+        return pack(argv[1:])
+    if argv[:1] == ["train"]:
+        return train(argv[1:])
+    raise SystemExit("usage: python -m ado.eyes.lamps pack|train ...")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

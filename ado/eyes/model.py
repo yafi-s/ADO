@@ -83,7 +83,7 @@ def loss(heat_logits, answers, target_heat, target_answers, centres, judged, vel
 
 
 class LampReader(nn.Module):
-    """Reads the colour of one traffic-light head from a small cut-out. Classes: ado.eyes.lamps.STATES."""
+    """Reads the colour of one traffic-light head from a small cut-out. Answers: ado.eyes.runtime.LAMPS."""
 
     def __init__(self, classes=4):
         super().__init__()
