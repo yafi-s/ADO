@@ -375,7 +375,11 @@ class Planner(unittest.TestCase):
         self.assertGreater(int(changed.sum()), 200)
         self.assertGreater(int((placed & ~changed).sum()), 80)                       # the harmless ones
         self.assertTrue((car[placed, 8] == 1).all() and (car[placed, 2] < -0.98).all())      # vehicles, head on
-        moving = changed & (car[:, 4].abs() > 0)
+        setting_off = changed & (car[:, 4].abs() > 0) & (car[:, 4].abs() < 3.6)      # only just moving, and near
+        self.assertGreater(int(setting_off.sum()), 40)
+        self.assertTrue((car[setting_off, 0] - 24.0 <= 50.0 + 1e-3).all() and (car[setting_off, 0] - 24.0 >= 15.0 - 1e-3).all())
+        self.assertTrue((target[setting_off, 3, 0] + EGO_FRONT <= 24.0 - 3.0 + 1e-3).all())   # waited for all the same
+        moving = changed & (car[:, 4].abs() >= 4.0 - 1e-3)                           # the ones at a steady speed
         when = (car[moving, 0] - 24.0) / -car[moving, 4]                             # when it reaches the corner
         self.assertTrue((when >= 0.3 - 1e-3).all() and (when <= 4.0 + 3.0 + 1e-3).all())         # the car would at 4 s
         open_road = moving & ~out["control_mask"][:, -2]                             # no stop point: only a near miss

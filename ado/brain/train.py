@@ -503,6 +503,16 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     waiting = touched & ~conflict & (kind == 1)                                      # stands 6 to 10 m short of it
     pace = torch.where(waiting, torch.zeros_like(pace), pace)
     back = torch.where(waiting, 6.0 + 4.0 * torch.rand(count, device=device), pace * passes)
+    # Four in ten of the vehicles to wait for are only just moving off, 15 to 50 m from the corner, and gather
+    # speed: at its speed now such a car looks far too slow to matter, and it is the one met at a junction.
+    slow = 0.5 + 3.0 * torch.rand(count, device=device)
+    gain = 1.5 + torch.rand(count, device=device)
+    off = 15.0 + 35.0 * torch.rand(count, device=device)
+    there = (-slow + (slow ** 2 + 2.0 * gain * off).sqrt()) / gain                   # when it reaches the corner
+    moving_off = (conflict & (torch.rand(count, device=device) < 0.4) & (there <= arrives + 3.0)
+                  & (lined | (there >= arrives - 2.0)))
+    pace, passes, back = (torch.where(moving_off, slow, pace), torch.where(moving_off, there, passes),
+                          torch.where(moving_off, off, back))
     touched = touched & (back.abs() <= scene.AGENT_RANGE - corner - 5.0)             # only where it can be seen
     conflict = conflict & touched
     facing = math.pi + torch.deg2rad(16.0 * torch.rand(count, device=device) - 8.0)
