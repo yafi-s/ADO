@@ -368,9 +368,14 @@ class Planner(unittest.TestCase):
         future = torch.stack([8.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()    # 8 m/s east
         inputs = {"ego": torch.full((count, 1), 8.0), "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
                   "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
-        inputs["ego"][800:] = 0.5                                        # these cars are barely moving: left alone
+        inputs["ego"][800:] = 0.2                                        # these cars are staying where they are:
+        future[800:] *= 0.05                                             # nothing to cross, so they are left alone
+        inputs["ego"][700:800] = 0.3                                     # these are pulling away from rest: used
+        future[700:800, :, 0] = 0.5 * 1.5 * times ** 2
         torch.manual_seed(11)
         out, target = add_crossers(inputs, future, 0.5)
+        self.assertGreater(int(((target - future).abs().amax(dim=(1, 2)) > 1e-4)[700:800].sum()), 15)
+        self.assertTrue((target[700:800, :, 0] <= future[700:800, :, 0] + 1e-4).all())
         placed = out["agent_mask"][:, -4]
         car = out["agents"][:, -4]
         changed = (target - future).abs().amax(dim=(1, 2)) > 1e-4
@@ -382,6 +387,7 @@ class Planner(unittest.TestCase):
         speed = car[:, 4:6].norm(dim=-1)
         # Where its course crosses the road ahead (y = 0), and when it and the car get there.
         moving = changed & (speed > 0)
+        moving[700:] = False                                             # the timing checks below are for 8 m/s
         self.assertTrue((speed[changed] >= 0.8 - 1e-4).all())
         self.assertGreater(int((car[changed, 9] > 0).sum()), 30)                    # pedestrians among them
         when = -car[moving, 1] / car[moving, 5]

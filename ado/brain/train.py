@@ -373,7 +373,9 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0):
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     draw = torch.rand(count, device=device)
-    usable = (inputs["ego"][:, 0] >= 2.0) & (travelled[:, -1] >= 8.0)
+    # Any car that is about to cover some ground, a crawling or standing one included: the last metres before
+    # someone crossing are where a planner shown only cars at speed keeps creeping forward.
+    usable = travelled[:, -1] >= 4.0
     conflict = (draw < share) & usable
     touched = (draw < share * (1.0 + harmless)) & usable
     rows = torch.arange(count, device=device)
