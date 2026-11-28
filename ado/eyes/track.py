@@ -49,14 +49,18 @@ class Tracker:
     """update() takes one tick's detections in the ego frame and returns the tracked boxes in the ego frame."""
     SETTLED = 3.0               # the most weight a box's direction can gather: about three near, confident looks
 
-    def __init__(self, born=0.4, kept=0.2, patience=8, shown_after=2, reach=95.0):
+    def __init__(self, born=0.4, kept=0.2, patience=8, shown_after=2, reach=95.0, drift=(0.03, 0.25), doubt=(0.12, 4.0)):
+        """drift: how far a road user's place (m) and velocity (m/s) may stray from steady motion within a tick.
+        doubt: how far off one detection's place and velocity may be. The detector places a box within about
+        0.1 m but its word on velocity can be well off (it reported a car doing 1.6 m/s as doing 2.8), so velocity
+        is left to come almost wholly from how the tracked place moves."""
         self.born, self.kept, self.patience, self.shown_after, self.reach = born, kept, patience, shown_after, reach
         self.tracks, self._next = [], 1
         move = np.eye(4)
         move[0, 2] = move[1, 3] = DT
         self._move = move
-        self._drift = np.diag([0.05, 0.05, 0.6, 0.6]) ** 2          # what a road user may do within a tick
-        self._doubt = np.diag([0.25, 0.25, 1.2, 1.2]) ** 2          # how far off one detection may be
+        self._drift = np.diag([drift[0], drift[0], drift[1], drift[1]]) ** 2
+        self._doubt = np.diag([doubt[0], doubt[0], doubt[1], doubt[1]]) ** 2
 
     def update(self, boxes, frame):
         """boxes: (N, 9) from bev.decode, ego frame. frame: scene.Frame of the ego now. -> (rows (M, 9), ids (M,)).
