@@ -350,6 +350,48 @@ class Planner(unittest.TestCase):
         self.assertGreater(int(there.sum()), 5)
         self.assertLess(float(target[there].abs().max()), 1e-4)              # it stays where it is
 
+    def test_waits_before_the_junction_for_oncoming_traffic_when_the_left_turn_is_still_ahead(self):
+        from ado.brain.train import EGO_FRONT, add_left_waits
+        count = 900
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        # A road that runs east for 24 m and then turns left (north); the car does 6 m/s, so the recorded four
+        # seconds only just reach the corner.
+        along = 3.0 * torch.arange(1, scene.ROUTE_POINTS + 1)
+        route = torch.stack([along.clamp_max(24.0), (along - 24.0).clamp_min(0.0)], dim=-1)
+        future = torch.stack([6.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()
+        inputs = {"ego": torch.full((count, 1), 6.0), "route": route.expand(count, -1, -1).clone(),
+                  "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool),
+                  "controls": torch.zeros(count, scene.CONTROLS, scene.CONTROL_FEATURES),
+                  "control_mask": torch.zeros(count, scene.CONTROLS, dtype=torch.bool)}
+        inputs["route"][800:] = torch.stack([along, torch.zeros_like(along)], dim=-1)       # these roads run straight on
+        torch.manual_seed(13)
+        out, target = add_left_waits(inputs, future, 0.5, nose_to_line=2.0)
+        placed = out["agent_mask"][:, -5]
+        car = out["agents"][:, -5]
+        changed = (target - future).abs().amax(dim=(1, 2)) > 1e-4
+        self.assertFalse(placed[800:].any() or changed[800:].any())
+        self.assertTrue((changed <= placed).all())
+        self.assertGreater(int(changed.sum()), 200)
+        self.assertGreater(int((placed & ~changed).sum()), 80)                       # the harmless ones
+        self.assertTrue((car[placed, 8] == 1).all() and (car[placed, 2] < -0.98).all())      # vehicles, head on
+        moving = changed & (car[:, 4].abs() > 0)
+        when = (car[moving, 0] - 24.0) / -car[moving, 4]                             # when it reaches the corner
+        self.assertTrue((when >= 4.0 - 2.0 - 1e-3).all() and (when <= 4.0 + 3.0 + 1e-3).all())   # the car would at 4 s
+        gone = target[moving, :, 0]
+        self.assertTrue((gone <= future[moving, :, 0] + 1e-4).all() and (gone[:, 1:] >= gone[:, :-1] - 1e-4).all())
+        for k in range(scene.FUTURE_STEPS):                                          # before the junction until it has gone
+            still = float(times[k]) <= when + 1.0
+            self.assertTrue((gone[still, k] + EGO_FRONT <= 24.0 - 3.0 + 1e-3).all())
+        shown = out["control_mask"][:, -2] & changed
+        self.assertGreater(int(shown.sum()), 100)                                    # most wait at a stop point
+        stop = out["controls"][shown, -2]
+        self.assertTrue((stop[:, 4] == 1).all() and (stop[:, 0] <= 24.0 - 6.0 + 1e-3).all())
+        first = target[shown, :2, 0] + EGO_FRONT
+        self.assertTrue((first <= (stop[:, None, 0] - 2.0).clamp_min(EGO_FRONT) + 1e-3).all())
+        slowing = -torch.diff(torch.diff(torch.cat([torch.zeros(int(moving.sum()), 1), gone], dim=1), dim=1), dim=1) / scene.FUTURE_DT ** 2
+        self.assertLess(float(slowing.max()), 3.5)                                   # braked into, not a wall
+
     def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
         from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights
         count = 900

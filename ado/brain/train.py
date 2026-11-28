@@ -416,6 +416,10 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
     waiting = touched & ~conflict & ~gone                                            # stands 6 to 10 m short of it
     pace = torch.where(waiting, torch.zeros_like(pace), pace)
     back = torch.where(waiting, 6.0 + 4.0 * torch.rand(count, device=device), pace * passes)
+    # Half the pedestrians who stand are on the far side, already across: someone standing clear of the road on
+    # either side is no reason to wait, and a planner never shown one sat behind one for good.
+    across = waiting & walker & (torch.rand(count, device=device) < 0.5)
+    back = torch.where(across, -(3.0 + 5.0 * torch.rand(count, device=device)), back)
     row = torch.zeros(count, scene.AGENT_FEATURES, device=device)
     row[:, 0:2] = point - back[:, None] * course
     row[:, 2:4] = course
@@ -448,6 +452,76 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
 
 
 PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back up to the recorded pace
+
+
+def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose_to_line=None):
+    """Counterfactual training samples: oncoming traffic while the left turn is still ahead of the car.
+
+    add_crossers puts a vehicle across the next four seconds of driving, so a planner learns to give way only once
+    it is already turning, in the junction, and has to brake hard there. Here the route turns left 9 to 45 m ahead,
+    further than the recorded path may reach, and a vehicle comes the other way to be at that corner from two
+    seconds before the car would be to three seconds after. The target slows early and waits before the junction:
+    at the stop point of a green light put on the route 6 to 16 m before the corner (a share `line` of them), or
+    else a car's length short of the corner, until a second after the vehicle has gone by. For a further
+    `harmless` times as many the vehicle has already gone by, stands waiting, or is far enough off to turn in
+    front of, and the target is left alone. The targets here are designed, not recorded.
+    """
+    count, device = future.shape[0], future.device
+    rows = torch.arange(count, device=device)
+    route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1).float()
+    steps = route[:, 1:] - route[:, :-1]
+    swung = torch.atan2(steps[..., 1], steps[..., 0]) > math.radians(30.0)
+    first = swung.float().argmax(dim=1)
+    corner = scene.ROUTE_SPACING * first.float()                    # how far along the route the turn is
+    speed = inputs["ego"][:, 0].float()
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    usable = swung.any(dim=1) & (corner >= 9.0) & (corner <= 45.0) & (travelled[:, -1] >= 4.0) & ~inputs["agent_mask"][:, -5]
+    draw = torch.rand(count, device=device)
+    conflict = (draw < share) & usable
+    touched = (draw < share * (1.0 + harmless)) & usable
+    arrives = corner / speed.clamp_min(2.0)
+    pace = 4.0 + 8.0 * torch.rand(count, device=device)
+    passes = arrives + 5.0 * torch.rand(count, device=device) - 2.0
+    kind = torch.randint(0, 3, (count,), device=device)                             # of the harmless ones
+    passes = torch.where(conflict, passes, torch.where(kind == 0, -1.0 - 2.0 * torch.rand(count, device=device),
+                                                       arrives + 7.0 + 3.0 * torch.rand(count, device=device)))
+    waiting = touched & ~conflict & (kind == 1)                                      # stands 6 to 10 m short of it
+    pace = torch.where(waiting, torch.zeros_like(pace), pace)
+    back = torch.where(waiting, 6.0 + 4.0 * torch.rand(count, device=device), pace * passes)
+    touched = touched & (back.abs() <= scene.AGENT_RANGE - corner - 5.0)             # only where it can be seen
+    conflict = conflict & touched
+    facing = math.pi + torch.deg2rad(16.0 * torch.rand(count, device=device) - 8.0)
+    course = torch.stack([torch.cos(facing), torch.sin(facing)], dim=-1)
+    hold = (corner - EGO_FRONT - EGO_HALF_WIDTH - CLEAR_OF_CROSSER - 2.0).clamp_min(0.0)
+    controls, shown = inputs["controls"].clone(), inputs["control_mask"].clone()
+    ahead = corner - (6.0 + 10.0 * torch.rand(count, device=device))
+    behind = (ahead - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
+    # A stop point the car could no longer stop behind at 3 m/s2 is not put there; nor is a vehicle it could no
+    # longer wait for before the junction, which would only teach it to drive on regardless.
+    at_line = (touched & (torch.rand(count, device=device) < line) & (ahead >= 3.0) & ~shown[:, -2]
+               & (speed ** 2 / (2.0 * behind.clamp_min(0.25)) <= 3.0))
+    hold = torch.where(at_line, torch.minimum(hold, behind), hold)
+    late = conflict & (speed ** 2 / (2.0 * hold.clamp_min(0.25)) > 3.0)
+    touched, conflict, at_line = touched & ~late, conflict & ~late, at_line & ~late
+    car = torch.zeros(count, scene.AGENT_FEATURES, device=device)
+    car[:, 0:2] = route[rows, first] - back[:, None] * course
+    car[:, 2:4], car[:, 4:6] = course, pace[:, None] * course
+    car[:, 6], car[:, 7], car[:, 8] = 4.6, 2.0, 1.0
+    agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+    agents[touched, -5] = car[touched].to(agents.dtype)
+    mask[touched, -5] = True
+    point, _ = _along(route, ahead)
+    light = torch.zeros(count, scene.CONTROL_FEATURES, device=device)
+    light[:, 0:2], light[:, 4], light[:, 6] = point, 1.0, 1.0
+    controls[at_line, -2] = light[at_line].to(controls.dtype)
+    shown[at_line, -2] = True
+    out = dict(inputs, agents=agents, agent_mask=mask, controls=controls, control_mask=shown)
+    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
+    after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
+    held, _ = _along(logged, _ease_to(travelled, speed, hold[:, None] + 0.5 * PULL_AWAY * after ** 2, ease))
+    return out, torch.where(conflict[:, None, None], held.to(future.dtype), future)
+
 
 
 def add_stalls(inputs, future, share, allowed):
@@ -731,6 +805,9 @@ def main(argv=None):
     parser.add_argument("--ease", type=float, default=0.0,
                         help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
                              "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--left-ahead", type=float, default=0.0,
+                        help="share of the samples coming up to a left turn that meet oncoming traffic while the "
+                             "turn is still ahead, with a target that waits before the junction")
     parser.add_argument("--left-at-line", type=float, default=0.0,
                         help="share of the made-up left turns across oncoming traffic that get a green light's stop "
                              "point before the junction, with a target that waits there")
@@ -873,6 +950,9 @@ def main(argv=None):
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
             if args.red_lights > 0:
                 inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line)
+            if args.left_ahead > 0:
+                inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
+                                                line=args.left_at_line, nose_to_line=args.nose_to_line)
             if args.crossers > 0 or args.oncoming > 0:
                 inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
                                               line=args.left_at_line, nose_to_line=args.nose_to_line)
