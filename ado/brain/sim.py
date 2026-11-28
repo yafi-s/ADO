@@ -136,9 +136,13 @@ class SceneReader:
     """Reads the live world. This is the only part that touches simulator objects."""
     REACH = 100.0
 
-    def __init__(self, world, ego, route, road_map=None, readable=False):
+    def __init__(self, world, ego, route, road_map=None, readable=False, hold=0.0):
         self.world, self.ego = world, ego
         self.table = self.cameras = None
+        # With readable lights: seconds a light stays listed, in the colour last read, after it was last readable.
+        # The sensor stack does the same (ado.eyes.runtime.LightWatch holds a read for 2 s), so a head that is
+        # briefly out of every camera's view is not taken for no light at all.
+        self.hold, self._read = float(hold), {}
         if readable:                      # list only the lights a camera on the car could read
             from ado.eyes.record import light_table, rig_layout
             self.table, self.cameras = light_table(world), rig_layout()["cameras"]
@@ -182,7 +186,16 @@ class SceneReader:
         ego = [round(v, 3) for v in (here.x, here.y, pose.rotation.yaw, velocity.x, velocity.y)]
         if self.table is not None:
             lights = readable_lights(lights, ego, self.table, self.cameras)
+            if self.hold > 0:
+                lights = self._held(lights, self.world.get_snapshot().timestamp.elapsed_seconds)
         return dict(ego=ego, actors=actors, lights=lights)
+
+    def _held(self, lights, now):
+        for name, x, y in lights:
+            self._read[(x, y)] = (name, now)
+        listed = {(x, y) for _, x, y in lights}
+        self._read = {at: read for at, read in self._read.items() if now - read[1] <= self.hold + 1e-6}
+        return lights + [[name, x, y] for (x, y), (name, _) in self._read.items() if (x, y) not in listed]
 
     def sample(self):
         return pack(self.raw(), self.offset, self.pieces, self.path)

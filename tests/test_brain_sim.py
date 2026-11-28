@@ -186,6 +186,19 @@ class Following(unittest.TestCase):
 
 
 @unittest.skipIf(carla is None or not TOWN01.is_file(), "needs the carla module and the local Town01 OpenDRIVE file")
+class LightMemory(unittest.TestCase):
+    def test_a_light_last_read_red_stays_listed_for_the_hold_and_no_longer(self):
+        reader = sim.SceneReader.__new__(sim.SceneReader)            # the memory needs no simulator
+        reader.hold, reader._read = 2.0, {}
+        red, green = ["red", 10.0, 0.0], ["green", 40.0, 5.0]
+        self.assertEqual(reader._held([red, green], 0.0), [red, green])
+        self.assertEqual(reader._held([green], 1.0), [green, red])   # the red head has left view: still listed
+        self.assertEqual(reader._held([], 2.0), [red, green])
+        self.assertEqual(reader._held([], 2.5), [green])             # red last read at 0 s: gone after 2 s
+        self.assertEqual(reader._held([["green", 10.0, 0.0]], 2.6), [["green", 10.0, 0.0], green])   # a new read wins
+        self.assertEqual(reader._held([], 5.0), [])
+
+
 class Town01(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

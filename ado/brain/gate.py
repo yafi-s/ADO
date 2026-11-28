@@ -26,7 +26,7 @@ def clean(summary):
             and not summary["red_light_violations"] and not summary["yield_violations"])
 
 
-def drive(world, planner, kind, seed, record=None, readable=False):
+def drive(world, planner, kind, seed, record=None, readable=False, hold=0.0):
     from crosswalk.drive import episode
     from crosswalk.world import Scenario
     made = {}
@@ -36,7 +36,7 @@ def drive(world, planner, kind, seed, record=None, readable=False):
         return made["scene"]
 
     def make_driver():
-        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable)
+        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable, hold=hold)
         made["recorder"] = sim.Recorder(sim.Driver(planner, made["reader"]), made["reader"])
         return made["recorder"] if record is not None else sim.Driver(planner, made["reader"])
 
@@ -60,6 +60,9 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=2468)
     parser.add_argument("--readable-lights", action="store_true",
                         help="list only the traffic lights a camera on the car could read")
+    parser.add_argument("--light-hold", type=float, default=0.0, metavar="SECONDS",
+                        help="with --readable-lights: keep a light listed in its last read colour this long after it "
+                             "was last readable, as the sensor stack does (2)")
     parser.add_argument("--record", action="store_true", help="also save what the planner saw on every tick")
     parser.add_argument("--map", default=None, help="CARLA map to drive in (default: the simulator's own, Town01)")
     args = parser.parse_args(argv)
@@ -79,7 +82,8 @@ def main(argv=None):
                     continue
                 try:
                     summary, rows = drive(world, planner, kind, seed,
-                                          folder / "scenes.jsonl.gz" if args.record else None, args.readable_lights)
+                                          folder / "scenes.jsonl.gz" if args.record else None, args.readable_lights,
+                                          args.light_hold)
                 except Exception as problem:            # a scene this map cannot build is reported, not hidden
                     print(f"{kind:12} seed {seed}: could not run ({type(problem).__name__}: {problem})"[:200], flush=True)
                     continue

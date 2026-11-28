@@ -119,7 +119,8 @@ def run(world, args, planner=None):
     started = time.time()
     if student:
         def observer():
-            made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route, readable=args.readable_lights)
+            made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route, readable=args.readable_lights,
+                                             hold=args.light_hold)
             driver = sim.Driver(planner, made["reader"])
             if args.record:
                 driver = made["recorder"] = sim.Recorder(driver, made["reader"])
@@ -254,6 +255,9 @@ def main(argv=None):
     parser.add_argument("--record", action="store_true", help="student: also save what the planner saw on every tick")
     parser.add_argument("--readable-lights", action="store_true",
                         help="student: list only the traffic lights a camera on the car could read")
+    parser.add_argument("--light-hold", type=float, default=0.0, metavar="SECONDS",
+                        help="student, with --readable-lights: keep a light listed in its last read colour this long "
+                             "after it was last readable, as the sensor stack does (2)")
     parser.add_argument("--film", action="store_true",
                         help="student: film the drive from a chase camera (implies --rendered)")
     parser.add_argument("--rendered", action="store_true", help="student: use a rendering server (still no cameras)")
