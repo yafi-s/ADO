@@ -140,6 +140,81 @@ def _ease_to(travelled, speed, limit, ease):
     return torch.minimum(torch.stack(out, dim=1), travelled)
 
 
+BEND_SIDEWAYS = 2.0        # m/s2 across the car that a made-up bend is taken at
+
+
+def _bent(points, start, radius, angle):
+    """Bend the world: points (..., 2) on a straight road become points on one that turns through `angle` on an arc
+    of `radius` beginning `start` metres ahead (+ is a left turn). Returns the points and how far each has turned."""
+    side = torch.sign(angle)
+    x, y = points[..., 0], points[..., 1] * side
+    along = (x - start).clamp_min(0.0)
+    turned = torch.minimum(along / radius, angle.abs())
+    past = along - turned * radius
+    reach = torch.where(turned > 0, (radius - y).clamp_min(0.5), radius - y)
+    out_x = torch.minimum(x, start.expand_as(x)) + reach * torch.sin(turned) + past * torch.cos(turned)
+    out_y = radius - reach * torch.cos(turned) + past * torch.sin(turned)
+    return torch.stack([out_x, out_y * side], dim=-1), turned * side
+
+
+def add_bends(inputs, future, share, ease=2.0):
+    """Counterfactual training samples: a sharp bend put into a straight road.
+
+    Recorded drivers reach a tight corner already slow, so the data never shows one coming up at speed, and the
+    planner arrives at a 6 m corner at 35 km/h. For a share of the samples on a straight road everything from 8 to
+    35 m ahead is bent through 60 to 100 degrees on a 5 to 14 m radius: route, lanes, road users, lights and the
+    recorded path. The target follows the bent path and brakes at `ease` m/s2 to be at the speed the bend can be
+    taken at (BEND_SIDEWAYS across the car) where it begins, holds that round it and pulls away after. A bend
+    that could not be slowed for at 3 m/s2 is not made. The targets here are designed, not recorded.
+    """
+    count, device = future.shape[0], future.device
+    speed = inputs["ego"][:, 0].float()
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    straight = (inputs["route"][..., 1].abs().amax(dim=1) < 1.0) & (future[..., 1].abs().amax(dim=1) < 0.5)
+    start = 8.0 + 27.0 * torch.rand(count, device=device)
+    radius = 5.0 + 9.0 * torch.rand(count, device=device)
+    angle = torch.deg2rad(60.0 + 40.0 * torch.rand(count, device=device))
+    angle = angle * torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
+    corner = (BEND_SIDEWAYS * radius).sqrt()
+    needed = (speed ** 2 - corner ** 2) / (2.0 * start)
+    chosen = (torch.rand(count, device=device) < share) & straight & (travelled[:, -1] >= 6.0) & (needed <= 3.0)
+
+    def bend(values):
+        shape = (count,) + (1,) * (values.dim() - 2)
+        return _bent(values, start.view(shape), radius.view(shape), angle.view(shape))
+
+    def spin(vectors, by):
+        cos, sin = torch.cos(by), torch.sin(by)
+        return torch.stack([cos * vectors[..., 0] - sin * vectors[..., 1], sin * vectors[..., 0] + cos * vectors[..., 1]], dim=-1)
+
+    agents = inputs["agents"].clone().float()
+    agents[..., 0:2], by = bend(inputs["agents"][..., 0:2].float())
+    agents[..., 2:4], agents[..., 4:6] = spin(inputs["agents"][..., 2:4].float(), by), spin(inputs["agents"][..., 4:6].float(), by)
+    controls = inputs["controls"].clone().float()
+    controls[..., 0:2] = bend(inputs["controls"][..., 0:2].float())[0]
+    bent = dict(agents=agents.to(inputs["agents"].dtype) * inputs["agent_mask"][..., None],
+                lanes=(bend(inputs["lanes"].float())[0] * inputs["lane_mask"][..., None, None]).to(inputs["lanes"].dtype),
+                controls=controls.to(inputs["controls"].dtype) * inputs["control_mask"][..., None],
+                route=bend(inputs["route"].float())[0].to(inputs["route"].dtype))
+    # Along the road as it was: slow for the bend, hold the bend's speed round it, pull away after it.
+    rate = torch.maximum(torch.full_like(speed, float(ease)), needed)
+    leave = start + radius * angle.abs()
+    full = torch.cat([torch.zeros_like(travelled[:, :1]), travelled], dim=1)
+    pace = (full[:, 1:] - full[:, :-1]) / scene.FUTURE_DT
+    gone, out, parts = torch.zeros_like(speed), [], 5
+    for k in range(travelled.shape[1]):
+        for _ in range(parts):
+            cap = (corner ** 2 + 2.0 * rate * (start - gone).clamp_min(0.0) + 2.0 * PULL_AWAY * (gone - leave).clamp_min(0.0)).sqrt()
+            gone = gone + torch.minimum(pace[:, k], cap) * (scene.FUTURE_DT / parts)
+        out.append(gone)
+    path, _ = _along(logged, torch.minimum(torch.stack(out, dim=1), travelled))
+    target = bend(path.float())[0].to(future.dtype)
+    made = {name: torch.where(chosen.view((count,) + (1,) * (value.dim() - 1)), bent[name], value) if name in bent else value
+            for name, value in inputs.items()}
+    return made, torch.where(chosen[:, None, None], target, future)
+
+
 def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None, ease=0.0,
                   slow=0.0):
     """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
@@ -636,6 +711,9 @@ def main(argv=None):
     parser.add_argument("--ease", type=float, default=0.0,
                         help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
                              "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--bends", type=float, default=0.0,
+                        help="share of the samples on a straight road that are given a sharp bend ahead, with a "
+                             "target that slows for it in time and follows it round")
     parser.add_argument("--slow-leads", type=float, default=0.0,
                         help="share of the made-up objects on the route that move along it slowly instead of standing, "
                              "with a target that closes up and follows")
@@ -766,6 +844,8 @@ def main(argv=None):
                 group["lr"] = rate
             index = order[start:start + args.batch]
             inputs, future = inputs_at(train, index), train["future"][index]
+            if args.bends > 0:
+                inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0)
             if args.stalls > 0:
                 inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
             if args.red_lights > 0:

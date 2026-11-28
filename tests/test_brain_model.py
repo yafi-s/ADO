@@ -202,6 +202,64 @@ class Planner(unittest.TestCase):
         out, target = add_crossers(inputs, straight, 0.0, turning=0.5)                     # no turn: nothing is added
         self.assertFalse(out["agent_mask"][:, -4].any() or bool((target != straight).any()))
 
+    def test_a_made_up_bend_is_slowed_for_in_time_and_followed_round(self):
+        from ado.brain.train import BEND_SIDEWAYS, _bent, add_bends
+        # The bending itself: a left turn of 90 degrees on a 10 m radius starting 20 m ahead.
+        start, radius, angle = torch.tensor([20.0]), torch.tensor([10.0]), torch.tensor([math.pi / 2])
+        points = torch.tensor([[[5.0, 1.0], [20.0, 0.0], [20.0 + 10.0 * math.pi / 2, 0.0], [20.0 + 10.0 * math.pi / 2 + 7.0, -2.0]]])
+        moved, turned = _bent(points, start[:, None], radius[:, None], angle[:, None])
+        torch.testing.assert_close(moved[0, 0], points[0, 0])                       # before the bend: untouched
+        torch.testing.assert_close(moved[0, 2], torch.tensor([30.0, 10.0]), atol=1e-4, rtol=0)   # the end of the arc
+        torch.testing.assert_close(moved[0, 3], torch.tensor([32.0, 17.0]), atol=1e-4, rtol=0)   # 7 m on, 2 m to its right
+        torch.testing.assert_close(turned[0], torch.tensor([0.0, 0.0, math.pi / 2, math.pi / 2]), atol=1e-5, rtol=0)
+        mirrored, _ = _bent(points * torch.tensor([1.0, -1.0]), start[:, None], radius[:, None], -angle[:, None])
+        torch.testing.assert_close(mirrored, moved * torch.tensor([1.0, -1.0]), atol=1e-5, rtol=0)
+
+        count = 600
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        future = torch.stack([9.0 * times, torch.zeros_like(times)], dim=-1).expand(count, -1, -1).clone()    # 9 m/s
+        route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
+        inputs = {"ego": torch.full((count, 1), 9.0), "route": route.expand(count, -1, -1).clone(),
+                  "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool),
+                  "lanes": torch.zeros(count, scene.LANES, scene.LANE_POINTS, 2),
+                  "lane_mask": torch.zeros(count, scene.LANES, dtype=torch.bool),
+                  "controls": torch.zeros(count, scene.CONTROLS, scene.CONTROL_FEATURES),
+                  "control_mask": torch.zeros(count, scene.CONTROLS, dtype=torch.bool)}
+        inputs["lanes"][:, 0] = torch.stack([2.0 * torch.arange(scene.LANE_POINTS) + 20.0, torch.zeros(scene.LANE_POINTS)], dim=-1)
+        inputs["lane_mask"][:, 0] = True
+        inputs["agents"][:, 0, :6] = torch.tensor([50.0, 0.0, 1.0, 0.0, 6.0, 0.0])   # a car 50 m up the road, going our way
+        inputs["agent_mask"][:, 0] = True
+        inputs["route"][500:, :, 1] = 0.05 * inputs["route"][500:, :, 0]             # these roads already curve away
+        torch.manual_seed(12)
+        out, target = add_bends(inputs, future, 0.8)
+        bent = (out["route"] - inputs["route"]).abs().amax(dim=(1, 2)) > 1.0
+        self.assertFalse(bent[500:].any() or bool((target[500:] != future[500:]).any()))
+        self.assertGreater(int(bent[:500].sum()), 150)
+        self.assertTrue(((target - future).abs().amax(dim=(1, 2)) > 1e-4)[~bent].sum() == 0)
+        r = out["route"][bent]
+        gaps = (r[:, 1:] - r[:, :-1]).norm(dim=-1)
+        torch.testing.assert_close(gaps, torch.full_like(gaps, 3.0), atol=0.35, rtol=0)   # still a road: no tears
+        swing = torch.atan2(r[:, -1, 1] - r[:, -2, 1], r[:, -1, 0] - r[:, -2, 0]).abs()
+        self.assertTrue((swing > math.radians(55)).all() and (swing < math.radians(105)).all())
+        car = out["agents"][bent, 0]
+        self.assertTrue((car[:, 2] < 0.6).all())                                    # the car beyond it has turned too
+        torch.testing.assert_close(car[:, 4:6].norm(dim=-1), torch.full((int(bent.sum()),), 6.0), atol=1e-3, rtol=0)
+        # The target stays on the bent route, never ahead of the recorded pace, and is slow enough where it turns.
+        path = torch.cat([torch.zeros(int(bent.sum()), 1, 2), target[bent]], dim=1)
+        steps = path[:, 1:] - path[:, :-1]
+        pace = steps.norm(dim=-1) / scene.FUTURE_DT
+        self.assertTrue((pace <= 9.0 + 1e-3).all())
+        nearest = (target[bent][:, :, None] - torch.cat([torch.zeros_like(r[:, :1]), r], dim=1)[:, None]).norm(dim=-1).min(dim=2).values
+        self.assertLess(float(nearest.max()), 1.6)                                  # route points are 3 m apart
+        heading = torch.atan2(steps[..., 1], steps[..., 0])
+        turning = (heading[:, 1:] - heading[:, :-1]).abs() / scene.FUTURE_DT        # rad/s
+        sideways = turning * pace[:, 1:]
+        self.assertLess(float(sideways.max()), BEND_SIDEWAYS + 0.8)
+        slowing = -(pace[:, 1:] - pace[:, :-1]) / scene.FUTURE_DT
+        self.assertLess(float(slowing.max()), 3.2)
+        self.assertGreater(float((pace.amin(dim=1) < 6.0).float().mean()), 0.5)     # most reach the bend within 4 s
+
     def test_a_made_up_object_moving_slowly_along_the_route_is_followed_not_driven_into(self):
         from ado.brain.train import EGO_FRONT, add_obstacles
         count = 800
