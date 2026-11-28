@@ -37,8 +37,9 @@ def _session(path, threads):
 class Detector:
     def __init__(self, path, threads=4, least=0.3):
         self.meta = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf8"))
-        if self.meta["channels"] != bev.CHANNELS or tuple(self.meta["x_range"]) != bev.X_RANGE or self.meta["cell"] != bev.CELL:
+        if self.meta["channels"] != bev.CHANNELS or self.meta["cell"] != bev.CELL or self.meta["stride"] != bev.STRIDE:
             raise ValueError(f"{path} was trained for another grid than this code builds")
+        bev.use(tuple(self.meta["x_range"]), tuple(self.meta["y_range"]))     # the stretch of road it was trained on
         self.session, self.least = _session(path, threads), least
         self.lidar, self.radar = self.meta["lidar"], self.meta.get("radar", True)
 

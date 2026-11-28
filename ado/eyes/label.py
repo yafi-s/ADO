@@ -25,7 +25,7 @@ import numpy as np
 from . import bev, frames, tape
 
 GROW = 0.15                 # metres added around a box when counting returns
-REACHES = ((0.0, 20.0), (20.0, 40.0), (40.0, 70.0))
+REACHES = ((0.0, 20.0), (20.0, 40.0), (40.0, 70.0), (70.0, 100.0))
 
 
 def inside(points, boxes, floor, grow=GROW):

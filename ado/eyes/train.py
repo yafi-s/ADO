@@ -12,6 +12,7 @@ import argparse
 import json
 import math
 import time
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +39,11 @@ class Ticks(Dataset):
         if random is not None:
             tick = min(self.drives[d].ticks - 1, tick + int(random.integers(0, 2)))
         return tuple(torch.from_numpy(a) for a in data.example(self.drives[d], tick, random, self.use_radar))
+
+
+def _grid(x_range, y_range, _worker=None):
+    """Loader processes that are started afresh would build the default grid: give each the one in use."""
+    bev.use(x_range, y_range)
 
 
 def seed_of(folder):
@@ -73,9 +79,14 @@ def main(argv=None):
     parser.add_argument("--val-stride", type=int, default=10)
     parser.add_argument("--no-radar", action="store_true")
     parser.add_argument("--limit-drives", type=int, help="use only the first n training drives (for a quick trial)")
+    parser.add_argument("--x-range", type=float, nargs=2, metavar=("BEHIND", "AHEAD"),
+                        help="metres of road the grid covers along the car, e.g. -100 100 (default -48 80)")
+    parser.add_argument("--y-range", type=float, nargs=2, metavar=("RIGHT", "LEFT"),
+                        help="metres the grid covers across the car (default -52 52)")
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     log = (args.out / "train.log").open("a", encoding="utf8")
+    bev.use(tuple(args.x_range) if args.x_range else None, tuple(args.y_range) if args.y_range else None)
 
     def note(text):
         line = time.strftime("%H:%M:%S ") + text
@@ -87,12 +98,13 @@ def main(argv=None):
     train_folders = [p for p in folders if seed_of(p) not in args.val][:args.limit_drives]
     val_folders = [p for p in folders if seed_of(p) in args.val]
     note(f"train drives {[p.name for p in train_folders]} val drives {[p.name for p in val_folders]}")
+    note(f"grid {bev.X_RANGE} x {bev.Y_RANGE} m, {bev.ROWS} x {bev.COLUMNS} cells")
     train_set = Ticks([data.Drive(p) for p in train_folders], args.stride, augment=True, use_radar=not args.no_radar)
     val_set = Ticks([data.Drive(p) for p in val_folders], args.val_stride, use_radar=not args.no_radar)
     note(f"{len(train_set)} training ticks an epoch, {len(val_set)} held-out ticks")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     loader = dict(batch_size=args.batch, num_workers=args.workers, persistent_workers=args.workers > 0,
-                  pin_memory=device.type == "cuda")
+                  pin_memory=device.type == "cuda", worker_init_fn=partial(_grid, bev.X_RANGE, bev.Y_RANGE))
     train_loader = DataLoader(train_set, shuffle=True, drop_last=True, **loader)
     val_loader = DataLoader(val_set, shuffle=False, **loader) if len(val_set) else None
 

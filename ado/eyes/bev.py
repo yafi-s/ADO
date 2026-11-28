@@ -34,6 +34,21 @@ FULL = 8.0                                                      # points in a ce
 KINDS = len(frames.KINDS)
 ANSWERS = 8                                                     # dx dy log-length log-width sin cos vx vy
 SPEED_UNIT = 10.0                                               # m/s per unit of the velocity answers
+DEFAULT_RANGES = (X_RANGE, Y_RANGE)                             # the first detectors' grid: 48 m behind, 80 m ahead
+
+
+def use(x_range=None, y_range=None):
+    """Set the stretch of road the grid covers, for this process. The network is the same for any stretch (it
+    is all convolutions); a detector file says which one it was trained on, and that is the one to use with it.
+    The planner was trained on road users up to 100 m away all round; the first detectors saw 48 m behind and
+    80 m ahead, and a planner fed by them pulled out in front of a car coming up from 69 m behind."""
+    global X_RANGE, Y_RANGE, ROWS, COLUMNS
+    x_range, y_range = x_range or DEFAULT_RANGES[0], y_range or DEFAULT_RANGES[1]
+    rows, columns = (x_range[1] - x_range[0]) / CELL, (y_range[1] - y_range[0]) / CELL
+    if rows <= 0 or columns <= 0 or rows % (8 * STRIDE) or columns % (8 * STRIDE):
+        raise ValueError(f"grid {x_range} x {y_range} m must be a whole number of {8 * STRIDE * CELL} m steps each way")
+    X_RANGE, Y_RANGE = (float(x_range[0]), float(x_range[1])), (float(y_range[0]), float(y_range[1]))
+    ROWS, COLUMNS = round(rows), round(columns)
 
 
 def _count(points, edges, out):

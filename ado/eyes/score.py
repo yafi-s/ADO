@@ -6,7 +6,7 @@ The whole perception step (ado.eyes.runtime.Eyes: detector, tracker, lamp
 reader) is run over each tape tick by tick, exactly as on the car, and what it
 reports is compared with the simulator's ground truth of the same tick:
 
-  * by kind and by distance (0-20, 20-40, 40-70 m): how many of the road users
+  * by kind and by distance (0-20, 20-40, 40-70, 70-100 m): how many of the road users
     the lidar touched were found ("recall, seen"), how many of all road users
     the planner's ground truth lists, hidden ones included ("recall, all"), and
     how many reported boxes were real ("precision");

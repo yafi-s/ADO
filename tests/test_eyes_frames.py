@@ -211,5 +211,48 @@ class Tapes(unittest.TestCase):
             self.assertEqual(read.truth()[5]["frame"], 5)
 
 
+
+
+class GridStretchTest(unittest.TestCase):
+    """The stretch of road the grid covers is a setting of the detector file, not of the code."""
+
+    def tearDown(self):
+        from ado.eyes import bev
+        bev.use()
+
+    def test_a_box_far_behind_survives_targets_and_decode_on_the_long_grid(self):
+        import numpy as np
+        from ado.eyes import bev
+        bev.use((-100.0, 100.0), (-52.0, 52.0))
+        self.assertEqual((bev.ROWS, bev.COLUMNS), (800, 416))
+        box = np.array([[-69.4, 3.8, 0.02, 11.1, 0.0, 4.7, 2.0, 0.0]])
+        heat, answers, _, _ = bev.targets(box)
+        got = bev.decode(heat, answers)
+        self.assertEqual(len(got), 1)
+        np.testing.assert_allclose(got[0, :7], box[0, :7], atol=1e-3)
+
+    def test_the_default_grid_cannot_hold_that_box_and_is_restored(self):
+        import numpy as np
+        from ado.eyes import bev
+        bev.use((-100.0, 100.0), (-52.0, 52.0))
+        bev.use()
+        self.assertEqual((bev.X_RANGE, bev.ROWS, bev.COLUMNS), ((-48.0, 80.0), 512, 416))
+        heat, _, _, _ = bev.targets(np.array([[-69.4, 3.8, 0.02, 11.1, 0.0, 4.7, 2.0, 0.0]]))
+        self.assertEqual(float(heat.max()), 0.0)
+
+    def test_a_grid_the_network_cannot_halve_evenly_is_refused(self):
+        from ado.eyes import bev
+        with self.assertRaises(ValueError):
+            bev.use((-100.0, 99.0), (-52.0, 52.0))
+
+    def test_points_far_behind_are_counted_only_on_the_long_grid(self):
+        import numpy as np
+        from ado.eyes import bev
+        points = np.array([[-80.0, 2.0, 1.0]] * 4, np.float32)
+        self.assertEqual(float(bev.raster(points).sum()), 0.0)
+        bev.use((-100.0, 100.0), (-52.0, 52.0))
+        self.assertGreater(float(bev.raster(points).sum()), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
