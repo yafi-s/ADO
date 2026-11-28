@@ -22,8 +22,10 @@ and reports how far apart the chosen paths end. That is the question that
 matters for driving: does the planner decide the same from the eyes as from
 the ground truth.
 
-A reported box and a labelled one are "the same" when they are of the same
-kind and their centres are within GATES of each other. Boxes on road users the
+Only road users inside the detector's grid are counted (ado.eyes.bev: 48 m
+behind to 80 m ahead, 52 m to either side). A reported box and a labelled one
+are "the same" when they are of the same kind and their centres are within
+GATES of each other. Boxes on road users the
 lidar barely touched, and on the map's own parked cars, count neither for nor
 against precision.
 """
@@ -63,6 +65,10 @@ def pair(truth, reported, gates=GATES):
     return pairs
 
 
+def in_grid(box):
+    return bev.X_RANGE[0] <= box[0] < bev.X_RANGE[1] and bev.Y_RANGE[0] <= box[1] < bev.Y_RANGE[1]
+
+
 def band(distance):
     for index, (low, high) in enumerate(REACHES):
         if low <= distance < high:
@@ -92,7 +98,7 @@ class Tally:
         found = {t: r for t, r in pairs}
         for index, box in enumerate(truth):
             where = band(float(np.hypot(box[0], box[1])))
-            if where is None or ids[index] < 0:
+            if where is None or ids[index] < 0 or not in_grid(box):
                 continue
             kind = int(box[7])
             self.all[kind, where] += 1
