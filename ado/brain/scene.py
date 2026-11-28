@@ -251,10 +251,15 @@ def pack_lanes(pieces, frame):
     return out, mask
 
 
-def pack_agents(rows, frame):
+PROP_SIDE = 8.0        # m from the route beyond which a box with no kind gives up its place to anything else
+
+
+def pack_agents(rows, frame, route=None):
     """rows: world (kind, x, y, heading, vx, vy, length, width). Nearest AGENTS within range.
 
-    A kind outside KINDS (a cone, a barrier board) is kept as a box with none of the three kind flags set.
+    A kind outside KINDS (a cone, a barrier board) is kept as a box with none of the three kind flags set. Given
+    the route (ego frame), such boxes further than PROP_SIDE from it are listed only after everything else: a
+    cluster of street furniture beside the road once filled all the places and hid an oncoming car 70 m off.
     """
     out = np.zeros(ARRAYS["agents"][0], np.float32)
     mask = np.zeros(AGENTS, bool)
@@ -267,7 +272,10 @@ def pack_agents(rows, frame):
     numeric, kinds = numeric[ok], kinds[ok]
     xy = frame.points(numeric[:, :2])
     distance = np.hypot(xy[:, 0], xy[:, 1])
-    order = distance.argsort(kind="stable")
+    last = np.zeros(len(xy), bool)
+    if route is not None and (kinds < 0).any():
+        last = (kinds < 0) & (segment_distance(xy, np.vstack([[0.0, 0.0], np.asarray(route, dtype=np.float64)])) > PROP_SIDE)
+    order = np.lexsort((distance, last))
     order = order[distance[order] <= AGENT_RANGE][:AGENTS]
     n = len(order)
     heading = numeric[order, 2] - frame.heading
@@ -305,7 +313,7 @@ def make_sample(speed, frame, agents, pieces, controls, route):
     """Assemble one model input. `route` is already in the ego frame."""
     route = np.asarray(route, dtype=np.float32).reshape(ROUTE_POINTS, 2)
     sample = {"ego": np.array([speed], np.float32), "route": route}
-    sample["agents"], sample["agent_mask"] = pack_agents(agents, frame)
+    sample["agents"], sample["agent_mask"] = pack_agents(agents, frame, route)
     sample["lanes"], sample["lane_mask"] = pack_lanes(pieces, frame)
     sample["controls"], sample["control_mask"] = pack_controls(controls, frame, route)
     return sample

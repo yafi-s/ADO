@@ -117,6 +117,25 @@ class Packing(unittest.TestCase):
         self.assertEqual(stacked["agents"].dtype, np.float16)
         self.assertEqual(stacked["future"].shape, (2, 8, 2))
 
+    def test_street_furniture_far_from_the_route_does_not_crowd_out_a_road_user(self):
+        frame = scene.Frame(0.0, 0.0, 0.0)
+        route = np.stack([3.0 * np.arange(1, scene.ROUTE_POINTS + 1), np.zeros(scene.ROUTE_POINTS)], axis=1)
+        # forty boxes with no kind, 15 to 25 m to the right of the road, all nearer than the car 70 m ahead
+        clutter = [("object", 20.0 + 0.5 * i, -15.0 - 0.25 * i, 0.0, 0.0, 0.0, 1.0, 1.0) for i in range(40)]
+        cone = ("object", 30.0, 1.0, 0.0, 0.0, 0.0, 0.4, 0.4)                       # a cone in the road: still matters
+        car = ("vehicle", 70.0, 3.5, np.pi, -5.0, 0.0, 4.6, 2.0)
+        rows = clutter + [cone, car]
+        plain, mask = scene.pack_agents(rows, frame)
+        self.assertTrue(mask.all())
+        self.assertFalse((plain[:, 8] > 0).any())                                    # nearest 32: the car is not listed
+        sorted_, mask = scene.pack_agents(rows, frame, route)
+        self.assertTrue(mask.all())
+        np.testing.assert_allclose(sorted_[0, 0:2], [30.0, 1.0], atol=1e-5)          # the cone, then the car
+        np.testing.assert_allclose(sorted_[1, 0:2], [70.0, 3.5], atol=1e-5)
+        self.assertEqual(sorted_[1, 8], 1.0)
+        self.assertFalse((sorted_[2:, 8:11] > 0).any())                              # the rest is clutter, nearest first
+        self.assertTrue((np.diff(np.hypot(sorted_[2:, 0], sorted_[2:, 1])) >= -1e-5).all())
+
     def test_rotated_world_gives_the_same_sample(self):
         lanes = road()
         angle, shift = 1.1, np.array([200.0, -75.0])
