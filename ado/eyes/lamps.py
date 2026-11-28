@@ -115,6 +115,8 @@ def train(argv):
     torch.onnx.export(reader, torch.zeros(1, 3, runtime.LAMP_SIZE[1], runtime.LAMP_SIZE[0]), str(args.out / "lamps.onnx"),
                       input_names=["picture"], output_names=["logits"], dynamic_axes={"picture": {0: "n"}, "logits": {0: "n"}},
                       opset_version=17, dynamo=False)
+    # The reader is only to be trusted on cut-outs like those it learnt from: no further away and no smaller.
+    report.update(reach_m=round(float(facts[~held, 3].max()), 1), least_height_px=int(facts[~held, 5].min()))
     (args.out / "lamps.json").write_text(json.dumps(dict(report, answers=list(runtime.LAMPS)), indent=1), encoding="utf8")
     print("ADO_EYES_LAMPS " + json.dumps(report), flush=True)
     return 0

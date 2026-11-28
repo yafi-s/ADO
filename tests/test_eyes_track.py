@@ -130,6 +130,9 @@ class FakeReader:
     def __init__(self):
         self.say = 0
 
+    def trusted(self, facts):
+        return facts["distance"] <= 80.0
+
     def read(self, crops):
         odds = np.full((len(crops), 4), 0.02, np.float32)
         odds[:, self.say] = 0.94
@@ -141,7 +144,9 @@ class Lights(unittest.TestCase):
         table = [dict(id=5, stops=[[50.0, 2.0, 1.0, 0.0], [50.0, 5.5, 1.0, 0.0]], heads=[])]
         reader = FakeReader()
         watch = runtime.LightWatch(table, reader, hold=3)
-        crop = (dict(light=5, facing=0.9), np.zeros((30, 14, 3), np.uint8))
+        crop = (dict(light=5, facing=0.9, distance=40.0), np.zeros((30, 14, 3), np.uint8))
+        far = (dict(light=5, facing=0.9, distance=95.0), np.zeros((9, 5, 3), np.uint8))
+        self.assertEqual(watch.absorb([far], (10.0, 2.0, 0.0, 0.0, 0.0, 0.0), 100.0), [])       # beyond what it learnt
         pose = (10.0, 2.0, 0.0, 0.0, 0.0, 0.0)
         self.assertEqual(watch.absorb([crop], pose, 100.0), [["red", 50.0, 2.0], ["red", 50.0, 5.5]])
         self.assertEqual(len(watch.absorb([], pose, 100.0)), 2)                    # out of view: still believed

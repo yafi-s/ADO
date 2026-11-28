@@ -62,6 +62,12 @@ def lamp_input(crops):
 class LampReader:
     def __init__(self, path, threads=1):
         self.session = _session(path, threads)
+        meta = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf8"))
+        self.reach, self.least_height = float(meta["reach_m"]), int(meta["least_height_px"])
+
+    def trusted(self, facts):
+        """True for a cut-out no further away and no smaller than those the reader learnt from."""
+        return facts["distance"] <= self.reach and facts["bottom"] - facts["top"] >= self.least_height
 
     def read(self, crops):
         """-> (N, 4) probabilities over LAMPS."""
@@ -88,6 +94,8 @@ class LightWatch:
     def absorb(self, found, pose, reach):
         """found: (facts, RGB cut-out) pairs of this tick, as lights.cutouts or a tape gives them."""
         votes = {}
+        if self.reader is not None:
+            found = [(facts, crop) for facts, crop in found if self.reader.trusted(facts)]
         if found and self.reader is not None:
             odds = self.reader.read([crop for _, crop in found])
             for (facts, crop), row in zip(found, odds):
