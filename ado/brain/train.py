@@ -522,6 +522,9 @@ def main(argv=None):
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
+    parser.add_argument("--ema", type=float, default=0.0,
+                        help="keep a running average of the weights with this decay (0.999) and save that, "
+                             "in place of the best single pass")
     parser.add_argument("--headings", type=float, default=0.0,
                         help="share of standing road users reported as facing another way, target unchanged")
     parser.add_argument("--sideways", type=float, default=1.0,
@@ -632,6 +635,7 @@ def main(argv=None):
 
     clear_to_go = ~heading_onto_route(train) if args.stalls > 0 else None
 
+    average = copy.deepcopy(model).eval().requires_grad_(False) if args.ema > 0 else None
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
     probed = saved = time.time()
@@ -681,27 +685,34 @@ def main(argv=None):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
             scaler.update()
+            if average is not None:
+                # A running average of the weights: steadier from run to run than wherever the last steps ended.
+                keep = min(args.ema, (1.0 + step) / (10.0 + step))
+                with torch.no_grad():
+                    for kept, fresh in zip(average.parameters(), model.parameters()):
+                        kept.lerp_(fresh.detach(), 1.0 - keep)
             running, batches, step = running + float(loss.detach()), batches + 1, step + 1
         if not batches:
             break
         epoch += 1
         model.eval()
-        top, every = predict(model, val, amp=amp)
+        judged = model if average is None else average
+        top, every = predict(judged, val, amp=amp)
         ade = float(_ade(top, val["future"]).mean())
         min_ade = float(_ade(every, val["future"][:, None]).min(dim=1).values.mean())
         history.append(dict(epoch=epoch, loss=running / batches, val_ade=ade, val_min_ade=min_ade,
                             seconds=time.time() - tick))
         score, note = ade, ""
         if extra_val is not None:
-            extra_ade = float(_ade(predict(model, extra_val, amp=amp)[0], extra_val["future"]).mean())
+            extra_ade = float(_ade(predict(judged, extra_val, amp=amp)[0], extra_val["future"]).mean())
             history[-1]["extra_val_ade"] = extra_ade
             score, note = 0.5 * (ade + extra_ade), f"  extra ADE {extra_ade:.3f} m"
         print(f"epoch {epoch:3d}  loss {running / batches:.4f}  val ADE {ade:.3f} m  "
               f"best-of-{args.modes} {min_ade:.3f} m{note}  {time.time() - tick:.1f} s", flush=True)
-        if score < best:
-            best, best_state = score, copy.deepcopy(model.state_dict())
+        if average is not None or score < best:        # with averaging, the latest average is the model
+            best, best_state = score, copy.deepcopy(judged.state_dict())
         if time.time() - probed > args.probe_minutes * 60:
-            probe = obstacle_probe(model, val, amp=amp, limit=2000)
+            probe = obstacle_probe(judged, val, amp=amp, limit=2000)
             history[-1]["probe"] = probe
             print("  obstacle probe: " + json.dumps({k: round(v, 3) for k, v in probe.items()
                                                     if isinstance(v, float)}), flush=True)
