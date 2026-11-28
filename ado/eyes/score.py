@@ -17,7 +17,8 @@ reports is compared with the simulator's ground truth of the same tick:
   * for the traffic light ahead on the route: how often its state was right,
     wrong, or not reported.
 
-With --brain it also runs the planner on both descriptions of every tenth tick
+With --relist it also writes each drive again as the eyes saw it, in the form
+the planner's packer reads. With --brain it also runs the planner on both descriptions of every tenth tick
 and reports how far apart the chosen paths end. That is the question that
 matters for driving: does the planner decide the same from the eyes as from
 the ground truth.
@@ -220,13 +221,32 @@ class Replay:
         return boxes[boxes[:, 8] >= self.least]          # kept at the first pass's --least: it can only be raised
 
 
+def relist(folder, target, header, listed):
+    """Write a recorded drive again as the eyes saw it: the same ticks, car and route, the eyes' road users and lights.
+
+    The result has the files `python -m ado.brain.city pack` reads, so the planner can be trained on what the
+    eyes really report while its answers still come from where the driver went.
+    """
+    import gzip
+    import shutil
+    target = Path(target) / Path(folder).name
+    target.mkdir(parents=True, exist_ok=True)
+    with gzip.open(target / "scenes.jsonl.gz", "wt", encoding="utf8") as stream:
+        for row in (dict(header, road_users_and_lights="as reported by ado.eyes"), *listed):
+            stream.write(json.dumps(row))
+            stream.write(chr(10))
+    for name in ("trace.jsonl.gz", "summary.json", "grade.json"):
+        if (Path(folder) / name).is_file():
+            shutil.copyfile(Path(folder) / name, target / name)
+
+
 def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0, last=None, plan_every=10, note=print,
-                keep=None):
+                keep=None, relist_to=None):
     import cv2
     drive = data.Drive(folder)
     recorded = tape.Tape(folder)
     eyes = eyes_factory(recorded.header, folder)
-    kept = []
+    kept, listed = [], []
     tally.new_drive()
     offset = drive.scene_header["offset"]
     path = sim.mirror(drive.scene_header["route"])
@@ -237,6 +257,7 @@ def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0,
         found = [(facts, cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)[:, :, ::-1])
                  for facts, png in recorded.lamps(tick)]
         seen["lights"] = eyes.watch.absorb(found, pose, sim.SceneReader.REACH)
+        listed.append(seen)
         at = label.at(drive.labels, tick)
         truth = drive.labels["box"][at].astype(np.float64)
         care, drop = data.taught(drive.labels["near"][at], drive.labels["trail"][at])
@@ -266,6 +287,8 @@ def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0,
                 tally.plan_seen.append(plan_gap(planner, full, sim.pack(touched, offset, pieces, path)))
         if tick % 500 == 0:
             note(f"{Path(folder).name}: tick {tick} of {drive.ticks}")
+    if relist_to is not None:
+        relist(folder, relist_to, drive.scene_header, listed)
     if keep is not None:
         with Path(keep).open("wb") as stream:
             np.savez_compressed(stream, boxes=np.concatenate(kept).astype(np.float32),
@@ -283,6 +306,8 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--last", type=int, help="stop each drive at this tick")
     parser.add_argument("--least", type=float, default=0.3, help="confidence a detection needs")
+    parser.add_argument("--relist", type=Path, metavar="FOLDER",
+                        help="also write each drive there as the eyes saw it, for `ado.brain.city pack`")
     parser.add_argument("--keep", action="store_true",
                         help="save the network's boxes beside --out, and use saved ones when they are there")
     args = parser.parse_args(argv)
@@ -307,7 +332,8 @@ def main(argv=None):
 
     for folder in args.drives:
         fresh = args.keep and not kept_file(folder).is_file() and args.last is None
-        score_drive(folder, make, tally, planner, pieces, last=args.last, keep=kept_file(folder) if fresh else None)
+        score_drive(folder, make, tally, planner, pieces, last=args.last, keep=kept_file(folder) if fresh else None,
+                    relist_to=args.relist)
     report = dict(model=str(args.model), lamps=str(args.lamps) if args.lamps else None,
                   drives=[p.name for p in args.drives], tracker=not args.no_tracker, least=args.least,
                   gates_m=dict(zip(frames.KINDS, GATES)), **tally.report())

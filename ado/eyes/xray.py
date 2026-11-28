@@ -16,6 +16,11 @@ Cut-down lists:
   touched+faced
   parked       the full list plus the map's own parked vehicles, which the eyes will also report
 
+And the full list with one kind of detector error put in, sized like the errors the first detector makes:
+  turned       every standing vehicle is listed back to front
+  jitter       every box is moved by about 0.15 m and turned by about 3 degrees
+  velocity     every moving road user's velocity is off by about 0.4 m/s; standing ones are given 0.2 m/s
+
 Needs the carla module (for the map) and onnxruntime; no simulator, no PyTorch.
 """
 import argparse
@@ -29,12 +34,27 @@ from ado.brain import scene, sim
 
 from . import data, label, score, tape
 
-CUTS = ("touched", "taught", "faced", "touched+faced", "parked")
+CUTS = ("touched", "taught", "faced", "touched+faced", "parked", "turned", "jitter", "velocity")
 
 
-def cut(raw, which, near, trail, faced, parked):
+def cut(raw, which, near, trail, faced, parked, random=None):
     care, drop = data.taught(near, trail)
     out = dict(raw)
+    if which in ("turned", "jitter", "velocity"):
+        actors = [list(actor) for actor in raw["actors"]]
+        for actor in actors:                    # kind x y yaw vx vy half-length half-width offset-x offset-y
+            speed = math.hypot(actor[4], actor[5])
+            if which == "turned" and actor[0] == "vehicle" and speed < 0.3:
+                actor[3] += 180.0
+            if which == "jitter":
+                actor[1] += random.normal(0.0, 0.15)
+                actor[2] += random.normal(0.0, 0.15)
+                actor[3] += random.normal(0.0, 3.0)
+            if which == "velocity" and actor[0] != "object":
+                size = 0.4 if speed >= 0.3 else 0.2
+                actor[4] += random.normal(0.0, size)
+                actor[5] += random.normal(0.0, size)
+        out["actors"] = actors
     if which in ("touched", "touched+faced"):
         out["actors"] = [a for a, hidden in zip(raw["actors"], drop) if not hidden]
     if which == "taught":
@@ -59,6 +79,7 @@ def main(argv=None):
     planner = Planner(args.brain)
     xodr = next(Path(__file__).resolve().parents[2].glob(".local/carla-1.0/**/Town03_Opt.xodr"))
     pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))))
+    random = np.random.default_rng(0)
     gaps = {name: [] for name in CUTS}
     worst = {name: [] for name in CUTS}
     for folder in args.drives:
@@ -78,7 +99,8 @@ def main(argv=None):
             faced = {stop for facts, _ in recorded.lamps(tick) if facts["facing"] >= 0.5 for stop in stops[facts["light"]]}
             near_parked = [p for p in parked if math.hypot(p[1] - raw["ego"][0], p[2] - raw["ego"][1]) <= 100.0]
             for name in CUTS:
-                less = sim.pack(cut(raw, name, labels["near"][at], labels["trail"][at], faced, near_parked), offset, pieces, path)
+                less = sim.pack(cut(raw, name, labels["near"][at], labels["trail"][at], faced, near_parked, random),
+                                offset, pieces, path)
                 gap = score.plan_gap(planner, full, less)
                 gaps[name].append(gap)
                 worst[name].append((abs(gap[1]), folder.name, tick))
