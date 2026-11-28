@@ -483,6 +483,14 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     arrives = corner / speed.clamp_min(2.0)
     pace = 4.0 + 8.0 * torch.rand(count, device=device)
     passes = arrives + 5.0 * torch.rand(count, device=device) - 2.0
+    # Where a stop point is shown the car waits behind it for any vehicle still on its way to the corner, however
+    # soon it will be gone: rolling over the line to arrive just after it is fine driving but is entering a
+    # junction that is not yet clear.
+    ahead = corner - (6.0 + 10.0 * torch.rand(count, device=device))
+    behind = (ahead - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
+    lined = ((torch.rand(count, device=device) < line) & (ahead >= 3.0) & ~inputs["control_mask"][:, -2]
+             & (speed ** 2 / (2.0 * behind.clamp_min(0.25)) <= 3.0))
+    passes = torch.where(lined, 0.3 + torch.rand(count, device=device) * (arrives + 2.7), passes)
     kind = torch.randint(0, 3, (count,), device=device)                             # of the harmless ones
     passes = torch.where(conflict, passes, torch.where(kind == 0, -1.0 - 2.0 * torch.rand(count, device=device),
                                                        arrives + 7.0 + 3.0 * torch.rand(count, device=device)))
@@ -495,12 +503,9 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     course = torch.stack([torch.cos(facing), torch.sin(facing)], dim=-1)
     hold = (corner - EGO_FRONT - EGO_HALF_WIDTH - CLEAR_OF_CROSSER - 2.0).clamp_min(0.0)
     controls, shown = inputs["controls"].clone(), inputs["control_mask"].clone()
-    ahead = corner - (6.0 + 10.0 * torch.rand(count, device=device))
-    behind = (ahead - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
-    # A stop point the car could no longer stop behind at 3 m/s2 is not put there; nor is a vehicle it could no
-    # longer wait for before the junction, which would only teach it to drive on regardless.
-    at_line = (touched & (torch.rand(count, device=device) < line) & (ahead >= 3.0) & ~shown[:, -2]
-               & (speed ** 2 / (2.0 * behind.clamp_min(0.25)) <= 3.0))
+    # A stop point the car could no longer stop behind at 3 m/s2 is not put there (see `lined`); nor is a vehicle
+    # it could no longer wait for before the junction, which would only teach it to drive on regardless.
+    at_line = touched & lined
     hold = torch.where(at_line, torch.minimum(hold, behind), hold)
     late = conflict & (speed ** 2 / (2.0 * hold.clamp_min(0.25)) > 3.0)
     touched, conflict, at_line = touched & ~late, conflict & ~late, at_line & ~late

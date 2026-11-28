@@ -377,7 +377,11 @@ class Planner(unittest.TestCase):
         self.assertTrue((car[placed, 8] == 1).all() and (car[placed, 2] < -0.98).all())      # vehicles, head on
         moving = changed & (car[:, 4].abs() > 0)
         when = (car[moving, 0] - 24.0) / -car[moving, 4]                             # when it reaches the corner
-        self.assertTrue((when >= 4.0 - 2.0 - 1e-3).all() and (when <= 4.0 + 3.0 + 1e-3).all())   # the car would at 4 s
+        self.assertTrue((when >= 0.3 - 1e-3).all() and (when <= 4.0 + 3.0 + 1e-3).all())         # the car would at 4 s
+        open_road = moving & ~out["control_mask"][:, -2]                             # no stop point: only a near miss
+        when_open = (car[open_road, 0] - 24.0) / -car[open_road, 4]
+        self.assertTrue((when_open >= 4.0 - 2.0 - 1e-3).all())
+        when = (car[moving, 0] - 24.0) / -car[moving, 4]
         gone = target[moving, :, 0]
         self.assertTrue((gone <= future[moving, :, 0] + 1e-4).all() and (gone[:, 1:] >= gone[:, :-1] - 1e-4).all())
         for k in range(scene.FUTURE_STEPS):                                          # before the junction until it has gone
