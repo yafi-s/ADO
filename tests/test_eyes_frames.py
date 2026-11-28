@@ -149,6 +149,20 @@ class Lights(unittest.TestCase):
         left, top, right, bottom = lights.project(self.head(*spot), camera, 320, 180)
         self.assertAlmostEqual((left + right) / 2, 160, delta=2)
 
+    def test_which_lights_a_camera_can_read_from_place_and_heading_alone(self):
+        cameras = {"front": dict(x=1.3, y=0.0, z=1.65, yaw=0.0, width=640, height=360, hfov=90.0),
+                   "left": dict(x=1.3, y=-0.75, z=1.65, yaw=-70.0, width=320, height=180, hfov=90.0)}
+        ahead = dict(id=1, stops=[[20.0, 0.0, 1.0, 0.0]], heads=[self.head(55.0, 2.0, 6.1).tolist()])
+        crossing = dict(id=2, stops=[[40.0, -20.0, 0.0, 1.0]], heads=[self.head(45.0, 14.0, 6.1).tolist()])
+        behind = dict(id=3, stops=[[-30.0, 0.0, 1.0, 0.0]], heads=[self.head(-10.0, 2.0, 6.1).tolist()])
+        table = [ahead, crossing, behind]
+        seen = lights.in_view(table, 0.0, 0.0, 0.0, cameras)
+        self.assertEqual(set(seen), {1})                     # the crossing street's light shows us its side
+        self.assertEqual(seen[1], [(20.0, 0.0)])
+        self.assertEqual(set(lights.in_view(table, 51.0, 2.0, 0.0, cameras)), set())       # right under it: above the picture
+        self.assertEqual(set(lights.in_view(table, 45.0, -30.0, 90.0, cameras)), {2})      # coming up the crossing street
+        self.assertEqual(set(lights.in_view(table, -100.0, 0.0, 0.0, cameras)), set())     # too far
+
     def test_facing(self):
         arrows = [[1.0, 0.0]]                                 # the light controls traffic heading +x
         self.assertGreater(lights.facing((50, 0, 5), (10, 0), arrows), 0.99)       # we come along +x: we see its lamps
