@@ -24,6 +24,8 @@ import time
 from functools import partial
 from pathlib import Path
 
+import numpy as np
+
 from ado.brain import city, sim
 
 from . import record, runtime
@@ -67,7 +69,8 @@ class Witness(sim.Recorder):
         def noted(*args, **kwargs):
             control = value(*args, **kwargs)
             self.rows.append(self._reader.truth)
-            self.seen.append(self._reader.last)
+            # The detector's own boxes go along, so a changed tracker can be tried on this drive afterwards.
+            self.seen.append(dict(self._reader.last, detections=np.round(self._reader.eyes.detections, 3).tolist()))
             return control
         return noted
 

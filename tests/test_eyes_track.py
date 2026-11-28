@@ -60,6 +60,19 @@ class Tracking(unittest.TestCase):
         for rows, _ in out[64:]:                                         # within 39 m: put right, and it stays right
             self.assertLess(abs(scene.wrap(rows[0, 2])), 0.3)
 
+    def test_a_walker_that_stops_keeps_facing_the_way_it_walked(self):
+        random = np.random.default_rng(4)
+
+        def make(tick, frame):                       # walks across the road to the left at 1.3 m/s, then stands in it
+            y = min(-4.0 + 1.3 * 0.1 * tick, 0.0)
+            speed = 1.3 if y < 0.0 else 0.0
+            return [detection(20.0 - frame.origin[0], y, random.uniform(-math.pi, math.pi), 0.0, speed, kind=1,
+                              length=0.8, width=0.8)]
+        out = self.follow(60, make, ego_speed=2.0)
+        for rows, _ in out[15:]:                     # whatever the detector says about the square box's direction
+            self.assertAlmostEqual(float(rows[0, 2]), math.pi / 2, delta=0.35)
+        np.testing.assert_array_equal(out[-1][0][0, 3:5], [0.0, 0.0])
+
     def test_a_short_gap_is_bridged_and_a_long_one_ends_the_track(self):
         def make(tick, frame):
             if 10 <= tick < 14 or tick >= 20:

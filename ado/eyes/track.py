@@ -35,6 +35,7 @@ class Track:
         self.votes[int(box[7])] = score
         self.score, self.hits, self.missed, self.age = float(score), 1, 0, 0
         self.turned = 0.0           # weight of detections that point the other way, less those that agree
+        self.walked = False         # a walker that has been seen walking: its heading is then known from that
 
     @property
     def kind(self):
@@ -142,6 +143,14 @@ class Tracker:
         # guess is then overturned by a few near looks, and one stray box turns nothing.
         heading = float(box[2])
         moving = track.speed > (0.6 if track.kind == PEDESTRIAN else 1.5)       # a walker faces the way it walks
+        if track.kind == PEDESTRIAN and (moving or track.walked):
+            # A walker's box is a square: the detector's word on which way it faces is a guess. It faces the way
+            # it walks, and one that has stopped is taken to face the way it last walked.
+            if moving:
+                towards = math.atan2(track.state[3], track.state[2])
+                track.heading = scene.wrap(track.heading + 0.3 * scene.wrap(towards - track.heading))
+                track.walked = True
+            return
         if moving:
             towards = math.atan2(track.state[3], track.state[2])
             if abs(scene.wrap(track.heading - towards)) > math.pi / 2:
