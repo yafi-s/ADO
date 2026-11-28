@@ -562,6 +562,18 @@ class Planner(unittest.TestCase):
         torch.testing.assert_close(target[stalled][:, :, 0], (0.5 * PULL_AWAY * times ** 2).expand(100, -1), atol=1e-4, rtol=0)
         self.assertTrue((target[:, :, 0] <= future[:, :, 0] + 1e-4).all())    # never ahead of the driver
         self.assertEqual(float(inputs["ego"].min()), 10.0)                     # the input batch is left alone
+        # With bystanders, half of the at-rest copies have someone standing clear of the road, and still pull away.
+        crowd = dict(inputs, agents=torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                     agent_mask=torch.zeros(count, scene.AGENTS, dtype=torch.bool))
+        torch.manual_seed(2)
+        out, with_people = add_stalls(crowd, future, 1.0, allowed, bystanders=0.5)
+        there = out["agent_mask"][:, -6]
+        person = out["agents"][:, -6]
+        self.assertTrue(20 < int(there.sum()) < 80 and not there[:100].any() and not there[200:].any())
+        self.assertTrue((person[there, 9] == 1).all() and (person[there, 4:6] == 0).all())
+        self.assertTrue((person[there, 1].abs() >= 3.0 - 1e-3).all() and (person[there, 1].abs() <= 8.0 + 1e-3).all())
+        self.assertTrue((person[there, 0] >= 0).all() and (person[there, 0] <= 14.0 + 1e-3).all())
+        torch.testing.assert_close(with_people, target)                        # the answer is the same: go
 
     def test_situations_tell_a_parked_car_from_one_that_waits(self):
         from ado.brain.train import situations

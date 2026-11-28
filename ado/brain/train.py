@@ -570,13 +570,18 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
 
 
 
-def add_stalls(inputs, future, share, allowed):
+def add_stalls(inputs, future, share, allowed, bystanders=0.0):
     """Counterfactual training samples: the car at rest in a scene the recorded driver drove straight through.
 
     Recorded cars at rest mostly stay at rest, so a planner that ever stops for no reason never learns to leave.
     For a share of the samples where the driver keeps going (and `allowed`: no road user is heading onto the
     route) the ego speed is set to zero and the target follows the recorded path, pulling away at PULL_AWAY and
     never getting ahead of where the driver was. This part of the target is designed, not recorded.
+
+    bystanders: share of those that also get a pedestrian standing still 3 to 8 m to one side of the path, up to
+    14 m ahead. Having stopped for someone crossing, the planner in about half the training runs then sat for
+    good beside them once they stood on the far pavement; nothing it was shown had the car at rest, someone
+    standing clear of the road, and the answer "go".
     """
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
@@ -586,7 +591,23 @@ def add_stalls(inputs, future, share, allowed):
     held, _ = _along(logged, torch.minimum(travelled, 0.5 * PULL_AWAY * seconds ** 2))
     ego = inputs["ego"].clone()
     ego[chosen, 0] = 0.0
-    return dict(inputs, ego=ego), torch.where(chosen[:, None, None], held.to(future.dtype), future)
+    out = dict(inputs, ego=ego)
+    if bystanders > 0:
+        count, device = len(future), future.device
+        beside = chosen & (torch.rand(count, device=device) < bystanders) & ~inputs["agent_mask"][:, -6]
+        point, direction = _along(logged, 14.0 * torch.rand(count, device=device))
+        normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+        side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0) * (3.0 + 5.0 * torch.rand(count, device=device))
+        facing = 2.0 * math.pi * torch.rand(count, device=device)
+        person = torch.zeros(count, scene.AGENT_FEATURES, device=device)
+        person[:, 0:2] = point + side[:, None] * normal
+        person[:, 2], person[:, 3] = torch.cos(facing), torch.sin(facing)
+        person[:, 6], person[:, 7], person[:, 9] = 0.8, 0.8, 1.0
+        agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+        agents[beside, -6] = person[beside].to(agents.dtype)
+        mask[beside, -6] = True
+        out.update(agents=agents, agent_mask=mask)
+    return out, torch.where(chosen[:, None, None], held.to(future.dtype), future)
 
 
 @torch.no_grad()
@@ -851,6 +872,9 @@ def main(argv=None):
     parser.add_argument("--ease", type=float, default=0.0,
                         help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
                              "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--bystanders", type=float, default=0.0,
+                        help="with --stalls: share of the at-rest copies that get a pedestrian standing clear of the "
+                             "road beside them (the car still pulls away)")
     parser.add_argument("--walkers-linger", type=float, default=0.0,
                         help="share of the made-up crossing pedestrians who stay in the road two to four seconds (they "
                              "may then also reach the path up to four seconds before the car)")
@@ -1003,7 +1027,7 @@ def main(argv=None):
             if args.bends > 0:
                 inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0)
             if args.stalls > 0:
-                inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index])
+                inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index], args.bystanders)
             if args.red_lights > 0:
                 inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line)
             if args.left_ahead > 0:
