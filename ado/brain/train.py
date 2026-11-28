@@ -597,7 +597,8 @@ def main(argv=None):
         # Out of the route's lane and back: passing an obstacle or a slow car. A few seconds in each recorded drive.
         away = torch.cat([_on_route(train["future"][start:start + 65536].float(), train["route"][start:start + 65536])
                           for start in range(0, count, 65536)]).max(dim=1).values > 1.0
-        print(f"Out of the route's lane in {int(away.sum())} training samples.", flush=True)
+        away[:main_count] = False       # Waymo's routes are looser than the simulator's: only the --extra drives count
+        print(f"Out of the route's lane in {int(away.sum())} of the extra training samples.", flush=True)
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[away] *= args.off_route
     if args.give_way != 1.0:
