@@ -117,12 +117,31 @@ def pack(raw, offset, pieces, path):
     return build_sample(frame, math.hypot(vx, vy), [agent_row(*row) for row in raw["actors"]], raw["lights"], pieces, path)
 
 
+def readable_lights(lights, ego, table, cameras):
+    """Of the light rows [state, x, y] a tick lists, those whose signal head a camera on the car could read.
+
+    The simulator knows the state of every light within reach, most of which face other streets. A driver that
+    reads sensors only ever gets the ones it can see, so the planner is trained and tested on those.
+    table, cameras: the map's light table and the car's camera layout (ado.eyes.record.light_table, rig_layout).
+    """
+    from ado.eyes.lights import in_view
+    seen = in_view(table, ego[0], ego[1], ego[2], cameras)
+    points = np.array([stop for stops in seen.values() for stop in stops], dtype=np.float64).reshape(-1, 2)
+    if not len(points):
+        return []
+    return [row for row in lights if np.hypot(*(points - np.array(row[1:3], dtype=np.float64)).T).min() < 0.5]
+
+
 class SceneReader:
     """Reads the live world. This is the only part that touches simulator objects."""
     REACH = 100.0
 
-    def __init__(self, world, ego, route, road_map=None):
+    def __init__(self, world, ego, route, road_map=None, readable=False):
         self.world, self.ego = world, ego
+        self.table = self.cameras = None
+        if readable:                      # list only the lights a camera on the car could read
+            from ado.eyes.record import light_table, rig_layout
+            self.table, self.cameras = light_table(world), rig_layout()["cameras"]
         self.map_name = (road_map or world.get_map()).name.rsplit("/", 1)[-1]
         self.pieces = scene.lane_pieces(lanes_from_map(road_map or world.get_map()))
         self.route = [(round(p.x, 3), round(p.y, 3)) for p in route]
@@ -160,8 +179,10 @@ class SceneReader:
             name = LIGHTS.get(str(light.get_state()).rsplit(".", 1)[-1])
             if name:
                 lights.extend([name, x, y] for x, y in stops if math.hypot(x - here.x, y - here.y) <= self.REACH)
-        return dict(ego=[round(v, 3) for v in (here.x, here.y, pose.rotation.yaw, velocity.x, velocity.y)],
-                    actors=actors, lights=lights)
+        ego = [round(v, 3) for v in (here.x, here.y, pose.rotation.yaw, velocity.x, velocity.y)]
+        if self.table is not None:
+            lights = readable_lights(lights, ego, self.table, self.cameras)
+        return dict(ego=ego, actors=actors, lights=lights)
 
     def sample(self):
         return pack(self.raw(), self.offset, self.pieces, self.path)

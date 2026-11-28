@@ -26,7 +26,7 @@ def clean(summary):
             and not summary["red_light_violations"] and not summary["yield_violations"])
 
 
-def drive(world, planner, kind, seed, record=None):
+def drive(world, planner, kind, seed, record=None, readable=False):
     from crosswalk.drive import episode
     from crosswalk.world import Scenario
     made = {}
@@ -36,7 +36,7 @@ def drive(world, planner, kind, seed, record=None):
         return made["scene"]
 
     def make_driver():
-        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route)
+        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable)
         made["recorder"] = sim.Recorder(sim.Driver(planner, made["reader"]), made["reader"])
         return made["recorder"] if record is not None else sim.Driver(planner, made["reader"])
 
@@ -58,6 +58,8 @@ def main(argv=None):
     parser.add_argument("--cases", nargs="+", default=list(CASES))
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
     parser.add_argument("--port", type=int, default=2468)
+    parser.add_argument("--readable-lights", action="store_true",
+                        help="list only the traffic lights a camera on the car could read")
     parser.add_argument("--record", action="store_true", help="also save what the planner saw on every tick")
     parser.add_argument("--map", default=None, help="CARLA map to drive in (default: the simulator's own, Town01)")
     args = parser.parse_args(argv)
@@ -77,7 +79,7 @@ def main(argv=None):
                     continue
                 try:
                     summary, rows = drive(world, planner, kind, seed,
-                                          folder / "scenes.jsonl.gz" if args.record else None)
+                                          folder / "scenes.jsonl.gz" if args.record else None, args.readable_lights)
                 except Exception as problem:            # a scene this map cannot build is reported, not hidden
                     print(f"{kind:12} seed {seed}: could not run ({type(problem).__name__}: {problem})"[:200], flush=True)
                     continue

@@ -35,7 +35,7 @@ PASSING_LANES = (((67, -2), (67, -1)), ((67, 3), (67, 2)))
 V07 = Path(__file__).resolve().parents[2] / "models/city-maneuvers/stationary-driver.json"
 
 
-def grade(summary, trace, student):
+def grade(summary, trace, student, readable=False):
     from crosswalk.journey import required_event_kinds
     from crosswalk.journey_capture import _result
     from crosswalk.maneuver_scene import score_sequence
@@ -75,7 +75,8 @@ def grade(summary, trace, student):
                 most_over_limit_kmh=round(max(over), 1) if over else None,
                 seconds_over_limit=round(0.1 * sum(v > 0.5 for v in over), 1),
                 stand_ins=["legal lanes", "separate manoeuvres"] if student else [],
-                perception="simulator ground truth" if student else "cameras, lidar and radar")
+                perception=("simulator ground truth" + (", lights limited to those a camera can read" if readable else ""))
+                if student else "cameras, lidar and radar")
 
 
 def _scene_class(student):
@@ -118,7 +119,7 @@ def run(world, args, planner=None):
     started = time.time()
     if student:
         def observer():
-            made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route)
+            made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route, readable=args.readable_lights)
             driver = sim.Driver(planner, made["reader"])
             if args.record:
                 driver = made["recorder"] = sim.Recorder(driver, made["reader"])
@@ -164,6 +165,9 @@ def pack(argv):
     parser.add_argument("--runs", type=Path, required=True, help="folder of teacher drives")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--val", nargs="*", type=int, default=[], help="seeds kept whole for scoring")
+    parser.add_argument("--readable-lights", type=Path, metavar="EYES_JSON",
+                        help="list only the lights a camera could read; the file is the eyes.json of any sensor "
+                             "recording of this map (its light table and camera layout)")
     parser.add_argument("--leave-out", nargs="*", type=int, default=[], help="seeds not to use at all (kept for testing)")
     parser.add_argument("--map", type=Path, default=next(Path(__file__).resolve().parents[2].glob(
         ".local/carla-1.0/**/Town03_Opt.xodr"), None), help="OpenDRIVE file of the course's map")
@@ -181,6 +185,9 @@ def pack(argv):
                         help="extra copies of each moving tick with the car slightly off the driver's line and speed")
     args = parser.parse_args(argv)
     pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", args.map.read_text(encoding="utf8"))))
+    if args.readable_lights:
+        layout = json.loads(args.readable_lights.read_text(encoding="utf8"))
+        lights_seen = (layout["lights"], layout["cameras"])
     args.out.mkdir(parents=True, exist_ok=True)
     report = {}
     for folder in sorted(p for p in args.runs.iterdir() if (p / "grade.json").is_file()):
@@ -188,6 +195,8 @@ def pack(argv):
         header, rows = sim.load_recording(folder / "scenes.jsonl.gz")
         if header["seed"] in args.leave_out:
             continue
+        if args.readable_lights:
+            rows = [dict(row, lights=sim.readable_lights(row["lights"], row["ego"], *lights_seen)) for row in rows]
         import gzip
         with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as stream:
             progress = np.array([json.loads(line)["progress_m"] for line in stream])
@@ -243,6 +252,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int)
     parser.add_argument("--quality", default="Low")
     parser.add_argument("--record", action="store_true", help="student: also save what the planner saw on every tick")
+    parser.add_argument("--readable-lights", action="store_true",
+                        help="student: list only the traffic lights a camera on the car could read")
     parser.add_argument("--film", action="store_true",
                         help="student: film the drive from a chase camera (implies --rendered)")
     parser.add_argument("--rendered", action="store_true", help="student: use a rendering server (still no cameras)")
@@ -272,7 +283,8 @@ def main(argv=None):
     if "film" in made:
         write_json(args.out / "chase-frames.json", made["film"])
     full = args.steps >= 9000
-    result = grade(summary, trace, student) if full or summary["outcome"] != "timeout" else None
+    result = (grade(summary, trace, student, student and args.readable_lights)
+              if full or summary["outcome"] != "timeout" else None)
     summary["ego_front_m"] = round(made["reader"].front, 3)
     write_json(args.out / "summary.json", summary)
     if result is not None:
