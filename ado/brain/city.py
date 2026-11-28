@@ -121,7 +121,8 @@ def run(world, args, planner=None):
         def observer():
             made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route, readable=args.readable_lights,
                                              hold=args.light_hold, eyes_reach=args.eyes_reach)
-            driver = sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=args.speed_drag, near_in_bends=args.near_in_bends))
+            driver = sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=args.speed_drag, near_in_bends=args.near_in_bends,
+                                             stop_where_planned=args.stop_where_planned))
             if args.record:
                 driver = made["recorder"] = sim.Recorder(driver, made["reader"])
             return driver
@@ -255,6 +256,8 @@ def main(argv=None):
     parser.add_argument("--record", action="store_true", help="student: also save what the planner saw on every tick")
     parser.add_argument("--readable-lights", action="store_true",
                         help="student: list only the traffic lights a camera on the car could read")
+    parser.add_argument("--stop-where-planned", action="store_true",
+                        help="student: when the plan ends at rest, brake to be standing within the distance it covers")
     parser.add_argument("--eyes-reach", action="store_true",
                         help="student: list only road users inside the box the detector covers (48 m behind, 80 m "
                              "ahead, 52 m to either side)")

@@ -218,6 +218,22 @@ class SensorReach(unittest.TestCase):
         self.assertEqual(sim.within_reach(rows, ego, (100.0, 100.0, 100.0)), rows)
 
 
+class StoppingWherePlanned(unittest.TestCase):
+    def test_a_plan_that_ends_at_rest_is_braked_for_by_distance(self):
+        # Rolling at 1 m/s with a plan that goes 0.6 m more and stops, most of it in the second half second:
+        # matching the plan's speed there (0.6 m/s) asks for little, and the car would roll on past.
+        creep = np.column_stack([[0.25, 0.55, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6], np.zeros(8)])
+        _, _, soft = sim.Follower(drag_by_speed=True).control(creep, 1.0)
+        _, throttle, firm = sim.Follower(drag_by_speed=True, stop_where_planned=True).control(creep, 1.0)
+        self.assertGreater(firm, soft + 0.02)
+        self.assertEqual(throttle, 0.0)
+        needed = 1.0 ** 2 / (2 * 0.6)                                # 0.83 m/s2 stops it in 0.6 m
+        self.assertAlmostEqual(firm * sim.Follower.BRAKING_PER_UNIT + 0.15, needed, delta=0.25)
+        cruise = np.column_stack([6.0 * 0.5 * np.arange(1, 9), np.zeros(8)])       # a plan that keeps going: unchanged
+        self.assertEqual(sim.Follower(drag_by_speed=True).control(cruise, 6.0),
+                         sim.Follower(drag_by_speed=True, stop_where_planned=True).control(cruise, 6.0))
+
+
 class LightMemory(unittest.TestCase):
     def test_a_light_last_read_red_stays_listed_for_the_hold_and_no_longer(self):
         reader = sim.SceneReader.__new__(sim.SceneReader)            # the memory needs no simulator

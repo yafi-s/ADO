@@ -234,8 +234,9 @@ class Follower:
     # recorded drives of this car (yaw rate over speed against the command); it turns less the faster it goes.
     TURN_SPEEDS, TURN_PER_STEER = (3.0, 5.0, 7.0, 9.0), (0.342, 0.334, 0.317, 0.305)
 
-    def __init__(self, wheelbase=2.85, dt=0.1, drag_by_speed=False, near_in_bends=False):
+    def __init__(self, wheelbase=2.85, dt=0.1, drag_by_speed=False, near_in_bends=False, stop_where_planned=False):
         self.wheelbase, self.dt, self.drag_by_speed, self.near_in_bends = wheelbase, dt, drag_by_speed, near_in_bends
+        self.stop_where_planned = stop_where_planned
         self.steer = self.carry = 0.0
 
     # What the pedals really do, measured from recorded drives of this car: the acceleration (m/s2) the car
@@ -257,6 +258,11 @@ class Follower:
         error = target - speed
         self.carry = float(np.clip(self.carry + 0.15 * error * self.dt, -0.5, 0.5))
         wanted = error / self.SETTLE + self.carry
+        if self.stop_where_planned and along[-1] - along[-2] < 0.05 and speed > 0.2:
+            # The plan ends standing still a known distance on. Matching its speed half a second ahead never gets
+            # there: each new plan rolls on a little before it stops, and the car creeps a metre a second over a
+            # stop line. Brake at least hard enough to be at rest within the distance the plan covers.
+            wanted = min(wanted, -speed ** 2 / (2.0 * max(float(along[-1]), 0.15)))
         throttle = float(np.interp(wanted, self.PULL, self.THROTTLE))
         drag = float(np.interp(speed, self.DRAG_SPEEDS, self.DRAG)) if self.drag_by_speed else 0.4
         brake = float(np.clip(-(wanted + drag) / self.BRAKING_PER_UNIT, 0.0, 1.0))
