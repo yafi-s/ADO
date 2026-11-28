@@ -3,6 +3,7 @@
 Needs PyTorch, onnx and onnxruntime, which the simulator environment does not
 install. The test is skipped there and runs wherever training runs.
 """
+import math
 import json
 import tempfile
 import unittest
@@ -163,6 +164,31 @@ class Planner(unittest.TestCase):
         self.assertAlmostEqual(float(planning_loss(aside, logits, turned, 4.0)[1]), float(heavy_wide), places=5)
         still = torch.zeros(1, scene.FUTURE_STEPS, 2)                                       # standing: finite and small
         self.assertTrue(torch.isfinite(planning_loss(still[:, None] + 0.05, logits, still, 4.0)[0]))
+
+    def test_a_left_turn_meets_a_vehicle_coming_straight_at_it(self):
+        from ado.brain.train import add_crossers
+        count = 600
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        angle = (times / 4.0) * (math.pi / 2)                             # a quarter turn to the left in 4 s
+        radius = 4.0 * 5.0 / (math.pi / 2)
+        future = torch.stack([radius * torch.sin(angle), radius * (1 - torch.cos(angle))], dim=-1).expand(count, -1, -1).clone()
+        inputs = {"ego": torch.full((count, 1), 5.0), "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
+                  "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
+        torch.manual_seed(9)
+        out, target = add_crossers(inputs, future, 1.0, harmless=0.0)
+        car = out["agents"][:, -4]
+        head_on = (car[:, 8] > 0) & (car[:, 2] < -0.98)                    # a vehicle facing back down the road
+        self.assertGreater(int(head_on.sum()), 0.35 * count)
+        self.assertTrue((car[head_on, 0] > 5.0).all())                     # ahead of the car
+        self.assertTrue((car[head_on, 1] > 0.5).all())                     # in the lane to its left
+        self.assertTrue((car[head_on, 4] < -3.9).all())                    # and coming this way
+        held = target[head_on]
+        self.assertTrue((held[:, 1:].norm(dim=-1) >= held[:, :-1].norm(dim=-1) - 1e-3).all())
+        moved = (target[head_on] - future[head_on]).abs().amax(dim=(1, 2)) > 0.5
+        self.assertGreater(float(moved.float().mean()), 0.9)               # nearly all of them hold short
+        # the car keeps to the left of the oncoming vehicle's line until it has gone by: never across it early
+        across_early = (target[head_on, :3, 1] > car[head_on, None, 1] - 1.0).any(dim=1)
+        self.assertLess(float(across_early.float().mean()), 0.05)
 
     def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
         from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights

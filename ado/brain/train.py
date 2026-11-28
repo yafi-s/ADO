@@ -280,6 +280,14 @@ def add_crossers(inputs, future, share, harmless=0.5):
     angle = angle * torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
     course = torch.stack([along[:, 0] * torch.cos(angle) - along[:, 1] * torch.sin(angle),
                           along[:, 0] * torch.sin(angle) + along[:, 1] * torch.cos(angle)], dim=-1)
+    # Where the path has swung left by then, the car is turning across the lane it now faces: most of those get
+    # a vehicle coming straight at it down that lane, the commonest reason to give way and the hardest to learn,
+    # because oncoming traffic is nearly always something to ignore.
+    swung = torch.atan2(along[:, 1], along[:, 0])
+    oncoming = ~walker & (swung > math.radians(20.0)) & (torch.rand(count, device=device) < 0.7)
+    facing = math.pi + torch.deg2rad(16.0 * torch.rand(count, device=device) - 8.0)
+    course = torch.where(oncoming[:, None], torch.stack([torch.cos(facing), torch.sin(facing)], dim=-1), course)
+    angle = torch.where(oncoming, facing - swung, angle)                  # its course against the path there
     pace = torch.where(walker, 0.8 + 1.2 * torch.rand(count, device=device), 4.0 + 8.0 * torch.rand(count, device=device))
     passes = arrival + 4.0 * torch.rand(count, device=device) - 2.0                   # when it reaches the crossing
     gone = torch.rand(count, device=device) < 0.5
@@ -298,7 +306,7 @@ def add_crossers(inputs, future, share, harmless=0.5):
     agents[touched, -4] = row[touched].to(agents.dtype)
     mask[touched, -4] = True
     room = torch.where(walker, 0.4 + CLEAR_OF_WALKER, EGO_HALF_WIDTH + CLEAR_OF_CROSSER)
-    short = (station - (EGO_FRONT + room) / torch.sin(angle).abs()).clamp_min(0.0)
+    short = (station - (EGO_FRONT + room) / torch.sin(angle).abs().clamp_min(0.34)).clamp_min(0.0)
     after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
     reached = torch.minimum(travelled, short[:, None] + 0.5 * PULL_AWAY * after ** 2)
     held, _ = _along(logged, reached)
