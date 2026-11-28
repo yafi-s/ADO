@@ -121,7 +121,7 @@ def run(world, args, planner=None):
         def observer():
             made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route, readable=args.readable_lights,
                                              hold=args.light_hold)
-            driver = sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=args.speed_drag))
+            driver = sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=args.speed_drag, near_in_bends=args.near_in_bends))
             if args.record:
                 driver = made["recorder"] = sim.Recorder(driver, made["reader"])
             return driver
@@ -255,6 +255,8 @@ def main(argv=None):
     parser.add_argument("--record", action="store_true", help="student: also save what the planner saw on every tick")
     parser.add_argument("--readable-lights", action="store_true",
                         help="student: list only the traffic lights a camera on the car could read")
+    parser.add_argument("--near-in-bends", action="store_true",
+                        help="student: steer for a nearer point where the plan turns, so tight corners are not cut")
     parser.add_argument("--speed-drag", action="store_true",
                         help="student: the pedals allow for how little the car slows by itself at a crawl")
     parser.add_argument("--light-hold", type=float, default=0.0, metavar="SECONDS",

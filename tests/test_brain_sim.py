@@ -186,6 +186,27 @@ class Following(unittest.TestCase):
 
 
 @unittest.skipIf(carla is None or not TOWN01.is_file(), "needs the carla module and the local Town01 OpenDRIVE file")
+class TightBends(unittest.TestCase):
+    def test_the_aim_point_comes_nearer_where_the_plan_turns(self):
+        seconds = 0.5 * np.arange(1, 9)
+
+        def right_turn(distance, radius=5.0, start=3.0):            # straight for 3 m, then a 5 m radius to the right
+            if distance <= start:
+                return [distance, 0.0]
+            angle = (distance - start) / radius
+            return [start + radius * np.sin(angle), -(radius - radius * np.cos(angle))]
+
+        bend = np.array([right_turn(d) for d in 6.0 * seconds])    # taken at 6 m/s: the usual aim is 6 m ahead
+        far, _, _ = sim.Follower().control(bend, 6.0)
+        near, _, _ = sim.Follower(near_in_bends=True).control(bend, 6.0)
+        self.assertGreater(far, near)                               # both steer right; the nearer aim turns in later
+        self.assertGreater(near, 0.0)
+        straight = np.column_stack([6.0 * seconds, np.zeros(8)])
+        self.assertEqual(sim.Follower().control(straight, 6.0), sim.Follower(near_in_bends=True).control(straight, 6.0))
+        gentle = np.column_stack([6.0 * seconds, -0.002 * (6.0 * seconds) ** 2])   # a wide curve: left as it was
+        self.assertEqual(sim.Follower().control(gentle, 6.0), sim.Follower(near_in_bends=True).control(gentle, 6.0))
+
+
 class LightMemory(unittest.TestCase):
     def test_a_light_last_read_red_stays_listed_for_the_hold_and_no_longer(self):
         reader = sim.SceneReader.__new__(sim.SceneReader)            # the memory needs no simulator

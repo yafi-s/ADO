@@ -212,8 +212,8 @@ class Follower:
     # recorded drives of this car (yaw rate over speed against the command); it turns less the faster it goes.
     TURN_SPEEDS, TURN_PER_STEER = (3.0, 5.0, 7.0, 9.0), (0.342, 0.334, 0.317, 0.305)
 
-    def __init__(self, wheelbase=2.85, dt=0.1, drag_by_speed=False):
-        self.wheelbase, self.dt, self.drag_by_speed = wheelbase, dt, drag_by_speed
+    def __init__(self, wheelbase=2.85, dt=0.1, drag_by_speed=False, near_in_bends=False):
+        self.wheelbase, self.dt, self.drag_by_speed, self.near_in_bends = wheelbase, dt, drag_by_speed, near_in_bends
         self.steer = self.carry = 0.0
 
     # What the pedals really do, measured from recorded drives of this car: the acceleration (m/s2) the car
@@ -223,6 +223,7 @@ class Follower:
     # How fast the car slows by itself with both pedals up, by speed (m/s). Measured the same way: it barely slows
     # at a crawl, so a single figure (0.4) leaves it rolling past where the plan stops.
     DRAG_SPEEDS, DRAG = (1.0, 2.5, 4.0, 6.5, 10.0), (0.15, 0.15, 0.30, 0.44, 0.80)
+    NEAR, TURNED = 2.5, 0.3     # m: the nearest the aim point is brought; rad: a step of the plan this far off straight
     SETTLE = 0.75          # s: the plan's speed between 0.5 s and 1.0 s from now is due at this point
 
     def control(self, path, speed):
@@ -240,6 +241,14 @@ class Follower:
         if along[-1] < 0.5 and speed < 0.5:                 # the plan is to stay put
             throttle, brake, self.carry = 0.0, 1.0, 0.0
         reach = min(float(np.clip(speed, 4.0, 10.0)), along[-1])
+        if self.near_in_bends and reach > self.NEAR:
+            # Aiming a car's length or two ahead cuts a tight corner by a metre: the straight line to the aim point
+            # runs inside the bend. Where the plan turns away, aim no further than the point where it does.
+            steps = np.diff(path, axis=0)
+            away = np.abs(np.arctan2(steps[:, 1], steps[:, 0])) > self.TURNED
+            away &= np.hypot(*steps.T) > 0.05               # a step this short has no direction
+            if away.any():
+                reach = max(min(reach, float(along[int(away.argmax())])), self.NEAR)
         if reach > 1.0:                                     # a shorter plan gives no direction: keep the wheel
             aim = np.array([np.interp(reach, along, path[:, 0]), np.interp(reach, along, path[:, 1])])
             aim[0] += 0.5 * self.wheelbase                  # measured from the rear axle
