@@ -101,7 +101,8 @@ def run(world, args, planner, detector, lamp_reader):
         eyes = runtime.Eyes(detector, lamp_reader, layout)
         made["reader"] = Reader(world, ego, Course.made.route, eyes, record.Tap)
         made["reader"].lights_from_truth = args.lights == "truth"
-        made["witness"] = Witness(sim.Driver(planner, made["reader"]), made["reader"])
+        follower = sim.Follower(drag_by_speed=args.speed_drag)
+        made["witness"] = Witness(sim.Driver(planner, made["reader"], follower), made["reader"])
         made["witness"].seen = []
         return made["witness"]
 
@@ -129,6 +130,9 @@ def main(argv=None):
     parser.add_argument("--quality", default="Low")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--least", type=float, default=0.3, help="confidence a detection needs")
+    parser.add_argument("--speed-drag", action="store_true",
+                        help="follower: reckon with the car slowing less at low speed when both pedals are up "
+                             "(ado.brain.sim.Follower drag_by_speed), as --speed-drag does for ado.brain.city student")
     parser.add_argument("--lights", choices=("eyes", "truth"), default="eyes",
                         help="truth: take every light's state from the simulator, to test the detector alone")
     args = parser.parse_args(argv)
@@ -158,7 +162,7 @@ def main(argv=None):
     result = city.grade(summary, trace, True) if full or summary["outcome"] != "timeout" else None
     summary["ego_front_m"] = round(made["reader"].front, 3)
     summary["models"] = dict(brain=str(args.brain), eyes=str(args.eyes), lamps=str(args.lamps) if args.lamps else None,
-                             lights=args.lights)
+                             lights=args.lights, follower="drag by speed" if args.speed_drag else "default")
     write_json(args.out / "summary.json", summary)
     if result is not None:
         result["perception"] = PERCEPTION if args.lights == "eyes" else (
