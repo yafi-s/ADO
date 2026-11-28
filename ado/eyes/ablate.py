@@ -21,8 +21,8 @@ from . import lights, record
 
 
 class ReadableLights(sim.SceneReader):
-    def __init__(self, world, ego, route, road_map=None):
-        super().__init__(world, ego, route, road_map)
+    def __init__(self, world, ego, route, road_map=None, readable=False):
+        super().__init__(world, ego, route, road_map)       # the cut is made here, in raw(), whatever `readable` says
         self.table, self.cameras = record.light_table(world), record.rig_layout()["cameras"]
 
     def raw(self):
