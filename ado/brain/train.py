@@ -465,7 +465,7 @@ PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back 
 
 
 def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose_to_line=None, line_any=False,
-                   setting_off=0.0):
+                   setting_off=0.0, caution=0.0):
     """Counterfactual training samples: oncoming traffic while the left turn is still ahead of the car.
 
     add_crossers puts a vehicle across the next four seconds of driving, so a planner learns to give way only once
@@ -509,6 +509,8 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     waiting = touched & ~conflict & (kind == 1)                                      # stands 6 to 10 m short of it
     pace = torch.where(waiting, torch.zeros_like(pace), pace)
     back = torch.where(waiting, 6.0 + 4.0 * torch.rand(count, device=device), pace * passes)
+    if caution > 0:                       # or anywhere up to 45 m short of it, as a car held at the far side is
+        back = torch.where(waiting, 6.0 + 39.0 * torch.rand(count, device=device), back)
     # A share `setting_off` of the vehicles to wait for are only just moving off, 15 to 50 m from the corner, and gather
     # speed: at its speed now such a car looks far too slow to matter, and it is the one met at a junction.
     slow = 0.5 + 3.0 * torch.rand(count, device=device)
@@ -547,7 +549,24 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
     after = (seconds[None] - (passes[:, None] + 1.0)).clamp_min(0.0)
     held, _ = _along(logged, _ease_to(travelled, speed, hold[:, None] + 0.5 * PULL_AWAY * after ** 2, ease))
-    return out, torch.where(conflict[:, None, None], held.to(future.dtype), future)
+    target = torch.where(conflict[:, None, None], held.to(future.dtype), future)
+    if caution > 0:
+        # A car standing at the far side may set off as this one arrives, and nothing shows which it will do.
+        # The target for one that stands is to come up to the waiting point at `caution` m/s at most and carry
+        # on: slow enough to stop gently if it does move, without stopping for a car that stays.
+        full = torch.cat([torch.zeros_like(travelled[:, :1]), travelled], dim=1)
+        pace_logged = (full[:, 1:] - full[:, :-1]) / scene.FUTURE_DT
+        gone, steps, parts = torch.zeros_like(speed), [], 5
+        for k in range(travelled.shape[1]):
+            for _ in range(parts):
+                cap = (caution ** 2 + 2.0 * ease * (hold - gone).clamp_min(0.0)
+                       + 2.0 * PULL_AWAY * (gone - hold).clamp_min(0.0)).sqrt()
+                gone = gone + torch.minimum(pace_logged[:, k], cap) * (scene.FUTURE_DT / parts)
+            steps.append(gone)
+        wary, _ = _along(logged, torch.minimum(torch.stack(steps, dim=1), travelled))
+        able = waiting & touched & (speed ** 2 - caution ** 2 <= 2.0 * 3.0 * hold.clamp_min(0.25))
+        target = torch.where(able[:, None, None], wary.to(future.dtype), target)
+    return out, target
 
 
 
@@ -835,6 +854,9 @@ def main(argv=None):
     parser.add_argument("--walkers-linger", type=float, default=0.0,
                         help="share of the made-up crossing pedestrians who stay in the road two to four seconds (they "
                              "may then also reach the path up to four seconds before the car)")
+    parser.add_argument("--left-caution", type=float, default=0.0, metavar="MPS",
+                        help="with --left-ahead: speed at most at which the target comes up to the waiting point when "
+                             "a car stands at the far side of the junction (0 leaves that case alone)")
     parser.add_argument("--left-line-any", action="store_true",
                         help="with --left-ahead: behind a stop point, wait for any oncoming car still on its way")
     parser.add_argument("--setting-off", type=float, default=0.0,
@@ -987,7 +1009,8 @@ def main(argv=None):
             if args.left_ahead > 0:
                 inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
                                                 line=args.left_at_line, nose_to_line=args.nose_to_line,
-                                                line_any=args.left_line_any, setting_off=args.setting_off)
+                                                line_any=args.left_line_any, setting_off=args.setting_off,
+                                                caution=args.left_caution)
             if args.crossers > 0 or args.oncoming > 0:
                 inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
                                               line=args.left_at_line, nose_to_line=args.nose_to_line,

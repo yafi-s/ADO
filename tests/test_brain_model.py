@@ -400,6 +400,21 @@ class Planner(unittest.TestCase):
         slowing = -torch.diff(torch.diff(torch.cat([torch.zeros(int(moving.sum()), 1), gone], dim=1), dim=1), dim=1) / scene.FUTURE_DT ** 2
         self.assertLess(float(slowing.max()), 3.5)                                   # braked into, not a wall
 
+        # With caution, a car standing at the far side is come up to slowly and passed, not stopped for.
+        torch.manual_seed(14)
+        out, target = add_left_waits(inputs, future, 0.5, nose_to_line=2.0, caution=3.5)
+        car = out["agents"][:, -5]
+        stands = out["agent_mask"][:, -5] & (car[:, 4:6].abs().sum(dim=-1) == 0)
+        self.assertGreater(int(stands.sum()), 20)
+        self.assertTrue((car[stands, 0] - 24.0 <= 45.0 + 1e-3).all())
+        gone = target[stands, :, 0]
+        pace = torch.diff(torch.cat([torch.zeros(int(stands.sum()), 1), gone], dim=1), dim=1) / scene.FUTURE_DT
+        slowed = pace.amin(dim=1) < 5.0
+        self.assertGreater(float(slowed.float().mean()), 0.6)                        # most ease off from 6 m/s
+        self.assertTrue((pace.amin(dim=1) >= 3.5 - 0.3).all())                       # none stops for it
+        self.assertTrue((gone[:, -1] > 14.0).all())                                  # and all are well on their way
+        self.assertLess(float((-torch.diff(pace, dim=1) / scene.FUTURE_DT).max()), 3.2)
+
     def test_stops_with_its_nose_short_of_a_made_up_red_light(self):
         from ado.brain.train import EGO_FRONT, NOSE_TO_LINE, add_red_lights
         count = 900
