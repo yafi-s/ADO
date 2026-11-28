@@ -1,0 +1,272 @@
+"""Score the eyes on recorded drives they were not trained on.
+
+    python -m ado.eyes.score --model eyes.onnx --lamps lamps.onnx --drives <folder> ... --out report.json
+
+The whole perception step (ado.eyes.runtime.Eyes: detector, tracker, lamp
+reader) is run over each tape tick by tick, exactly as on the car, and what it
+reports is compared with the simulator's ground truth of the same tick:
+
+  * by kind and by distance (0-20, 20-40, 40-70 m): how many of the road users
+    the lidar touched were found ("recall, seen"), how many of all road users
+    the planner's ground truth lists, hidden ones included ("recall, all"), and
+    how many reported boxes were real ("precision");
+  * for found road users: position, heading and velocity error. Heading is
+    given twice: as reported, and ignoring a half-turn, because lidar cannot
+    tell a parked car's nose from its tail;
+  * how often a road user's track changed identity;
+  * for the traffic light ahead on the route: how often its state was right,
+    wrong, or not reported.
+
+With --brain it also runs the planner on both descriptions of every tenth tick
+and reports how far apart the chosen paths end. That is the question that
+matters for driving: does the planner decide the same from the eyes as from
+the ground truth.
+
+A reported box and a labelled one are "the same" when they are of the same
+kind and their centres are within GATES of each other. Boxes on road users the
+lidar barely touched, and on the map's own parked cars, count neither for nor
+against precision.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from ado.brain import scene, sim
+
+from . import bev, data, frames, label, runtime, tape
+
+GATES = (2.0, 1.0, 1.0, 1.0)             # metres, per kind in frames.KINDS
+REACHES = label.REACHES
+LIGHT_AHEAD = 60.0
+
+
+def pair(truth, reported, gates=GATES):
+    """Nearest pairs first, same kind, within the kind's gate. Returns [(truth index, reported index)]."""
+    if not len(truth) or not len(reported):
+        return []
+    gaps = np.hypot(truth[:, None, 0] - reported[None, :, 0], truth[:, None, 1] - reported[None, :, 1])
+    allowed = (truth[:, None, 7] == reported[None, :, 7]) & (gaps <= np.asarray(gates)[truth[:, 7].astype(int)][:, None])
+    pairs, used_t, used_r = [], set(), set()
+    for flat in np.argsort(gaps, axis=None):
+        t, r = divmod(int(flat), gaps.shape[1])
+        if not allowed[t, r]:
+            if gaps[t, r] > max(gates):
+                break
+            continue
+        if t not in used_t and r not in used_r:
+            pairs.append((t, r))
+            used_t.add(t)
+            used_r.add(r)
+    return pairs
+
+
+def band(distance):
+    for index, (low, high) in enumerate(REACHES):
+        if low <= distance < high:
+            return index
+    return None
+
+
+class Tally:
+    """Adds up one drive after another."""
+
+    def __init__(self):
+        shape = (len(frames.KINDS), len(REACHES))
+        self.seen, self.seen_found = np.zeros(shape, int), np.zeros(shape, int)
+        self.all, self.all_found = np.zeros(shape, int), np.zeros(shape, int)
+        self.reported, self.real = np.zeros(shape, int), np.zeros(shape, int)
+        self.errors = [[[] for _ in REACHES] for _ in frames.KINDS]      # (position, heading, velocity, truth speed)
+        self.switches, self.followed = 0, 0
+        self.light = dict(ticks=0, right=0, wrong=0, missing=0)
+        self.plan = []                                                    # (end gap m, travel difference m)
+        self.plan_seen = []
+        self._last = {}
+
+    def tick(self, truth, care, drop, ids, reported, track_ids=None):
+        """truth: every labelled box of the tick (N, 8). care/drop: data.taught of them. reported: (M, 9)."""
+        judged = ~drop                                         # touched at all
+        pairs = pair(truth, reported)
+        found = {t: r for t, r in pairs}
+        for index, box in enumerate(truth):
+            where = band(float(np.hypot(box[0], box[1])))
+            if where is None or ids[index] < 0:
+                continue
+            kind = int(box[7])
+            self.all[kind, where] += 1
+            self.all_found[kind, where] += index in found
+            if care[index]:
+                self.seen[kind, where] += 1
+                self.seen_found[kind, where] += index in found
+            if index in found:
+                got = reported[found[index]]
+                turn = abs(scene.wrap(got[2] - box[2]))
+                self.errors[kind][where].append((float(np.hypot(got[0] - box[0], got[1] - box[1])), math.degrees(turn),
+                                                 float(np.hypot(got[3] - box[3], got[4] - box[4])),
+                                                 float(np.hypot(box[3], box[4]))))
+                if track_ids is not None and care[index]:
+                    key = int(ids[index])
+                    if key in self._last and self._last[key] != int(track_ids[found[index]]):
+                        self.switches += 1
+                    self.followed += key not in self._last
+                    self._last[key] = int(track_ids[found[index]])
+        claimed = {r: t for t, r in pairs}
+        for index, box in enumerate(reported):
+            where = band(float(np.hypot(box[0], box[1])))
+            if where is None:
+                continue
+            kind = int(box[7])
+            if index in claimed:
+                t = claimed[index]
+                if ids[t] < 0 or not care[t]:
+                    continue                                   # a parked map car or a barely touched road user
+                self.reported[kind, where] += 1
+                self.real[kind, where] += 1
+                continue
+            # Not paired: forgiven only if it sits on something that is really there but was not to be judged.
+            near = np.hypot(truth[:, 0] - box[0], truth[:, 1] - box[1]) if len(truth) else np.zeros(0)
+            if len(near) and near.min() <= 2.0 and (ids[near.argmin()] < 0 or not care[near.argmin()]):
+                continue
+            self.reported[kind, where] += 1
+
+    def new_drive(self):
+        self._last = {}
+
+    def report(self):
+        def share(a, b):
+            return None if not b else round(float(a) / float(b), 4)
+        out = {}
+        for k, kind in enumerate(frames.KINDS):
+            for r, (low, high) in enumerate(REACHES):
+                if not self.all[k, r] and not self.reported[k, r]:
+                    continue
+                errors = np.array(self.errors[k][r]).reshape(-1, 4)
+                moving = errors[errors[:, 3] > 1.0]
+                row = dict(road_users_seen=int(self.seen[k, r]), recall_seen=share(self.seen_found[k, r], self.seen[k, r]),
+                           road_users_all=int(self.all[k, r]), recall_all=share(self.all_found[k, r], self.all[k, r]),
+                           reported=int(self.reported[k, r]), precision=share(self.real[k, r], self.reported[k, r]))
+                if len(errors):
+                    half = np.minimum(errors[:, 1], 180.0 - errors[:, 1])
+                    row.update(position_m=round(float(errors[:, 0].mean()), 3),
+                               heading_deg_median=round(float(np.median(errors[:, 1])), 2),
+                               heading_deg_median_ignoring_half_turn=round(float(np.median(half)), 2),
+                               reversed_share=round(float((errors[:, 1] > 90.0).mean()), 4),
+                               velocity_mps=round(float(errors[:, 2].mean()), 3),
+                               velocity_mps_moving=round(float(moving[:, 2].mean()), 3) if len(moving) else None)
+                out[f"{kind} {low:.0f}-{high:.0f} m"] = row
+        out["identity"] = dict(road_users_followed=self.followed, identity_changes=self.switches)
+        light = self.light
+        out["light ahead"] = dict(light, accuracy=share(light["right"], light["ticks"]))
+        for name, rows in (("planner, eyes against ground truth", self.plan),
+                           ("planner, seen-only ground truth against ground truth", self.plan_seen)):
+            if rows:
+                gaps = np.array(rows)
+                out[name] = dict(ticks=len(gaps), end_gap_m_mean=round(float(gaps[:, 0].mean()), 3),
+                                 end_gap_m_p95=round(float(np.percentile(gaps[:, 0], 95)), 3),
+                                 travel_difference_m_mean=round(float(np.abs(gaps[:, 1]).mean()), 3),
+                                 share_travel_differs_3m=round(float((np.abs(gaps[:, 1]) > 3.0).mean()), 4))
+        return out
+
+
+def light_ahead(lights_raw, frame, route):
+    """The state at the nearest stop point on the route within LIGHT_AHEAD, and that point, or (None, None)."""
+    controls = [(name, float(x), -float(y)) for name, x, y in lights_raw]
+    packed, mask = scene.pack_controls(controls, frame, route)
+    best = None
+    for row in packed[mask]:
+        if row[6] > 0.5 and row[0] > 0.0 and np.hypot(row[0], row[1]) <= LIGHT_AHEAD:
+            if best is None or np.hypot(row[0], row[1]) < np.hypot(best[0], best[1]):
+                best = row
+    if best is None:
+        return None, None
+    return scene.SIGNALS[int(best[2:6].argmax())], best[:2]
+
+
+def plan_gap(planner, first, second):
+    """How far apart the planner's chosen paths end for two descriptions of one tick, and the difference in travel."""
+    paths_a, sure_a = planner.plan(first)
+    paths_b, sure_b = planner.plan(second)
+    a, b = paths_a[int(sure_a.argmax())], paths_b[int(sure_b.argmax())]
+    return float(np.hypot(*(a[-1] - b[-1]))), float(np.hypot(*b[-1]) - np.hypot(*a[-1]))
+
+
+def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0, last=None, plan_every=10, note=print):
+    import cv2
+    drive = data.Drive(folder)
+    recorded = tape.Tape(folder)
+    eyes = eyes_factory(recorded.header)
+    tally.new_drive()
+    offset = drive.scene_header["offset"]
+    path = sim.mirror(drive.scene_header["route"])
+    for tick in range(first, drive.ticks if last is None else min(last, drive.ticks)):
+        raw, pose = drive.rows[tick], drive.truth[tick]["ego"]
+        seen = eyes.see(raw["ego"], pose, drive.sweep(tick), drive.radar(tick), None)
+        found = [(facts, cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)[:, :, ::-1])
+                 for facts, png in recorded.lamps(tick)]
+        seen["lights"] = eyes.watch.absorb(found, pose, sim.SceneReader.REACH)
+        at = label.at(drive.labels, tick)
+        truth = drive.labels["box"][at].astype(np.float64)
+        care, drop = data.taught(drive.labels["near"][at], drive.labels["trail"][at])
+        boxes, _, parked_ids = drive.boxes(tick)
+        parked = boxes[parked_ids < 0]
+        everything = np.vstack([truth, parked]) if len(parked) else truth
+        ids = np.concatenate([drive.labels["id"][at], np.full(len(parked), -1)])
+        care_all = np.concatenate([care, np.zeros(len(parked), bool)])
+        drop_all = np.concatenate([drop, np.zeros(len(parked), bool)])
+        tally.tick(everything, care_all, drop_all, ids, eyes.rows, eyes.ids if eyes.tracker is not None else None)
+        frame = sim.ego_frame(raw["ego"][0], raw["ego"][1], raw["ego"][2], *offset[:2])
+        route = scene.route_from_path(path, frame)
+        if route is not None:
+            wanted, _ = light_ahead(raw["lights"], frame, route)
+            if wanted is not None:
+                got, _ = light_ahead(seen["lights"], frame, route)
+                tally.light["ticks"] += 1
+                tally.light["right" if got == wanted else "missing" if got is None else "wrong"] += 1
+        if planner is not None and tick % plan_every == 0:
+            full = sim.pack(raw, offset, pieces, path)
+            mine = sim.pack(seen, offset, pieces, path)
+            if full is not None and mine is not None:
+                tally.plan.append(plan_gap(planner, full, mine))
+                touched = dict(raw, actors=[actor for actor, hidden in zip(raw["actors"], drop) if not hidden])
+                tally.plan_seen.append(plan_gap(planner, full, sim.pack(touched, offset, pieces, path)))
+        if tick % 500 == 0:
+            note(f"{Path(folder).name}: tick {tick} of {drive.ticks}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--lamps", type=Path)
+    parser.add_argument("--drives", type=Path, nargs="+", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--brain", type=Path, help="planner to compare decisions with (needs the carla module for the map)")
+    parser.add_argument("--no-tracker", action="store_true", help="score the detector's boxes as they come")
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--last", type=int, help="stop each drive at this tick")
+    parser.add_argument("--least", type=float, default=0.3, help="confidence a detection needs")
+    args = parser.parse_args(argv)
+    detector = runtime.Detector(args.model, args.threads, args.least)
+    lamp_reader = runtime.LampReader(args.lamps) if args.lamps else None
+    planner = pieces = None
+    if args.brain:
+        import carla
+        from ado.brain.runtime import Planner
+        planner = Planner(args.brain)
+        xodr = next(Path(__file__).resolve().parents[2].glob(".local/carla-1.0/**/Town03_Opt.xodr"))
+        pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))))
+    tally = Tally()
+    for folder in args.drives:
+        score_drive(folder, lambda header: runtime.Eyes(detector, lamp_reader, header, not args.no_tracker), tally,
+                    planner, pieces, last=args.last)
+    report = dict(model=str(args.model), lamps=str(args.lamps) if args.lamps else None,
+                  drives=[p.name for p in args.drives], tracker=not args.no_tracker, least=args.least,
+                  gates_m=dict(zip(frames.KINDS, GATES)), **tally.report())
+    args.out.write_text(json.dumps(report, indent=1), encoding="utf8")
+    print("ADO_EYES_SCORE " + json.dumps(report), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

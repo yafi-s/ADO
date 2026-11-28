@@ -1,0 +1,148 @@
+"""Follow detections from tick to tick, so each road user keeps one identity, a steady box and a velocity.
+
+The detector answers every tick afresh: boxes flicker, a parked car's heading
+can come out reversed, and a walker hidden for half a second vanishes. The
+planner was trained on Waymo's tracked object lists, which do none of that.
+This tracker is the layer between: it pairs each tick's boxes with the tracks
+it holds (nearest first), filters position and velocity, settles which way a
+box points, and carries a track through a short gap.
+
+It is hand-written bookkeeping with no knowledge of roads or rules. Tracks
+live in a fixed world frame (right-handed, the planner's axes), so the car's
+own motion does not smear them. NumPy only.
+"""
+import math
+
+import numpy as np
+
+from ado.brain import scene
+
+from . import frames
+
+DT = 0.1
+OBJECT = frames.KINDS.index("object")
+PEDESTRIAN = frames.KINDS.index("pedestrian")
+
+
+class Track:
+    def __init__(self, ident, box, score):
+        self.id = ident
+        self.state = np.array([box[0], box[1], box[3], box[4]], dtype=np.float64)        # x y vx vy
+        self.spread = np.diag([0.5, 0.5, 4.0, 4.0])
+        self.heading = float(box[2])
+        self.size = np.array(box[5:7], dtype=np.float64)
+        self.votes = np.zeros(len(frames.KINDS))
+        self.votes[int(box[7])] = score
+        self.score, self.hits, self.missed, self.age = float(score), 1, 0, 0
+
+    @property
+    def kind(self):
+        return int(self.votes.argmax())
+
+    @property
+    def speed(self):
+        return float(np.hypot(self.state[2], self.state[3]))
+
+
+class Tracker:
+    """update() takes one tick's detections in the ego frame and returns the tracked boxes in the ego frame."""
+
+    def __init__(self, born=0.4, kept=0.2, patience=8, shown_after=2, reach=95.0):
+        self.born, self.kept, self.patience, self.shown_after, self.reach = born, kept, patience, shown_after, reach
+        self.tracks, self._next = [], 1
+        move = np.eye(4)
+        move[0, 2] = move[1, 3] = DT
+        self._move = move
+        self._drift = np.diag([0.05, 0.05, 0.6, 0.6]) ** 2          # what a road user may do within a tick
+        self._doubt = np.diag([0.25, 0.25, 1.2, 1.2]) ** 2          # how far off one detection may be
+
+    def update(self, boxes, frame):
+        """boxes: (N, 9) from bev.decode, ego frame. frame: scene.Frame of the ego now. -> (rows (M, 9), ids (M,)).
+
+        The last column of a returned row is the track's confidence. Rows are in the ego frame of `frame`.
+        """
+        seen = self._to_world(np.asarray(boxes, dtype=np.float64).reshape(-1, frames.BOX + 1), frame)
+        for track in self.tracks:
+            track.state = self._move @ track.state
+            track.spread = self._move @ track.spread @ self._move.T + self._drift
+            track.age += 1
+        pairs = self._pair(seen)
+        taken = set()
+        for t, d in pairs:
+            self._absorb(self.tracks[t], seen[d])
+            taken.add(d)
+        paired = {t for t, _ in pairs}
+        for index, track in enumerate(self.tracks):
+            if index not in paired:
+                track.missed += 1
+                track.score *= 0.9
+        for d, box in enumerate(seen):
+            if d not in taken and box[8] >= self.born:
+                self.tracks.append(Track(self._next, box, box[8]))
+                self._next += 1
+        origin = frame.origin
+        self.tracks = [t for t in self.tracks
+                       if t.missed <= (self.patience if t.hits >= self.shown_after else 1)
+                       and np.hypot(*(t.state[:2] - origin)) <= self.reach]
+        return self._report(frame)
+
+    def _to_world(self, boxes, frame):
+        out = boxes.copy()
+        if len(out):
+            out[:, 0:2] = frame.world(boxes[:, 0:2])
+            out[:, 3:5] = frame.world(boxes[:, 3:5]) - frame.origin
+            out[:, 2] = boxes[:, 2] + frame.heading
+        return out
+
+    def _pair(self, seen):
+        """Nearest pairs first. A detection may claim a track only within a gate that grows with the track's size and speed."""
+        if not self.tracks or not len(seen):
+            return []
+        candidates = []
+        for t, track in enumerate(self.tracks):
+            gate = max(1.2, 0.5 * float(track.size.max())) + 0.15 * track.speed + 0.3 * min(track.missed, 5)
+            gaps = np.hypot(*(seen[:, :2] - track.state[:2]).T)
+            for d in np.flatnonzero(gaps <= gate):
+                other = 0.0 if int(seen[d, 7]) == track.kind else 0.75
+                candidates.append((gaps[d] + other, t, int(d)))
+        pairs, used_t, used_d = [], set(), set()
+        for _, t, d in sorted(candidates):
+            if t not in used_t and d not in used_d:
+                pairs.append((t, d))
+                used_t.add(t)
+                used_d.add(d)
+        return pairs
+
+    def _absorb(self, track, box):
+        measured = np.array([box[0], box[1], box[3], box[4]])
+        gain = track.spread @ np.linalg.inv(track.spread + self._doubt)
+        track.state = track.state + gain @ (measured - track.state)
+        track.spread = (np.eye(4) - gain) @ track.spread
+        track.votes *= 0.95
+        track.votes[int(box[7])] += box[8]
+        track.size += 0.2 * (box[5:7] - track.size)
+        track.score = max(float(box[8]), 0.7 * track.score + 0.3 * float(box[8]))
+        track.hits += 1
+        track.missed = 0
+        # Which way the box points. Lidar alone cannot tell a parked car's nose from its tail, so a box may arrive
+        # turned half a circle. A moving vehicle points the way it goes; a standing one keeps the way it pointed.
+        heading = float(box[2])
+        towards = math.atan2(track.state[3], track.state[2]) if track.speed > 1.5 and track.kind != PEDESTRIAN else track.heading
+        if abs(scene.wrap(heading - towards)) > math.pi / 2:
+            heading += math.pi
+        track.heading = scene.wrap(track.heading + 0.5 * scene.wrap(heading - track.heading))
+
+    def _report(self, frame):
+        shown = [t for t in self.tracks if t.hits >= self.shown_after and t.score >= self.kept]
+        rows = np.zeros((len(shown), frames.BOX + 1))
+        for index, track in enumerate(shown):
+            velocity = track.state[2:4].copy()
+            if track.kind == OBJECT or track.speed < 0.25:
+                velocity[:] = 0.0                                   # a cone does not creep
+            rows[index, 0:2] = frame.points(track.state[:2])
+            rows[index, 2] = scene.wrap(track.heading - frame.heading)
+            rows[index, 3:5] = frame.vectors(velocity)
+            rows[index, 5:7] = track.size
+            rows[index, 7] = track.kind
+            rows[index, 8] = track.score
+        return rows, np.array([t.id for t in shown], dtype=np.int64)
