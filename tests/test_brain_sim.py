@@ -207,6 +207,17 @@ class TightBends(unittest.TestCase):
         self.assertEqual(sim.Follower().control(gentle, 6.0), sim.Follower(near_in_bends=True).control(gentle, 6.0))
 
 
+class SensorReach(unittest.TestCase):
+    def test_only_road_users_inside_the_detectors_box_are_listed(self):
+        ego = [100.0, 50.0, 90.0, 0.0, 5.0]                           # facing +y in the simulator's frame
+        rows = [["vehicle", 100.0, 120.0], ["vehicle", 100.0, 135.0],                 # 70 m and 85 m ahead
+                ["vehicle", 103.5, 5.0], ["vehicle", 103.5, -20.0],                   # 45 m and 70 m behind, next lane
+                ["pedestrian", 150.0, 50.0], ["pedestrian", 155.0, 50.0]]             # 50 m and 55 m to the side
+        kept = sim.within_reach(rows, ego)
+        self.assertEqual(kept, [rows[0], rows[2], rows[4]])
+        self.assertEqual(sim.within_reach(rows, ego, (100.0, 100.0, 100.0)), rows)
+
+
 class LightMemory(unittest.TestCase):
     def test_a_light_last_read_red_stays_listed_for_the_hold_and_no_longer(self):
         reader = sim.SceneReader.__new__(sim.SceneReader)            # the memory needs no simulator

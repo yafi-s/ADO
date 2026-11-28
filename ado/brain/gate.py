@@ -26,7 +26,7 @@ def clean(summary):
             and not summary["red_light_violations"] and not summary["yield_violations"])
 
 
-def drive(world, planner, kind, seed, record=None, readable=False, hold=0.0, speed_drag=False, near_in_bends=False):
+def drive(world, planner, kind, seed, record=None, readable=False, hold=0.0, speed_drag=False, near_in_bends=False, eyes_reach=False):
     from crosswalk.drive import episode
     from crosswalk.world import Scenario
     made = {}
@@ -36,7 +36,7 @@ def drive(world, planner, kind, seed, record=None, readable=False, hold=0.0, spe
         return made["scene"]
 
     def make_driver():
-        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable, hold=hold)
+        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable, hold=hold, eyes_reach=eyes_reach)
         made["recorder"] = sim.Recorder(sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=speed_drag, near_in_bends=near_in_bends)), made["reader"])
         return made["recorder"] if record is not None else sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=speed_drag, near_in_bends=near_in_bends))
 
@@ -60,6 +60,9 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=2468)
     parser.add_argument("--readable-lights", action="store_true",
                         help="list only the traffic lights a camera on the car could read")
+    parser.add_argument("--eyes-reach", action="store_true",
+                        help="list only road users inside the box the detector covers (48 m behind, 80 m ahead, "
+                             "52 m to either side)")
     parser.add_argument("--near-in-bends", action="store_true",
                         help="steer for a nearer point where the plan turns, so tight corners are not cut")
     parser.add_argument("--speed-drag", action="store_true",
@@ -87,7 +90,7 @@ def main(argv=None):
                 try:
                     summary, rows = drive(world, planner, kind, seed,
                                           folder / "scenes.jsonl.gz" if args.record else None, args.readable_lights,
-                                          args.light_hold, args.speed_drag, args.near_in_bends)
+                                          args.light_hold, args.speed_drag, args.near_in_bends, args.eyes_reach)
                 except Exception as problem:            # a scene this map cannot build is reported, not hidden
                     print(f"{kind:12} seed {seed}: could not run ({type(problem).__name__}: {problem})"[:200], flush=True)
                     continue

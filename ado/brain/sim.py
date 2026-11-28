@@ -132,12 +132,32 @@ def readable_lights(lights, ego, table, cameras):
     return [row for row in lights if np.hypot(*(points - np.array(row[1:3], dtype=np.float64)).T).min() < 0.5]
 
 
+EYES_REACH = (48.0, 80.0, 52.0)       # m behind, ahead and to either side that the sensor stack's detector covers
+
+
+def within_reach(actors, ego, reach=EYES_REACH):
+    """Of the road-user rows [kind, x, y, ...] a tick lists, those inside the box the detector covers round the car.
+
+    The simulator lists every road user within 100 m. The detector's grid ends 48 m behind the car, so a car
+    coming up fast in the next lane is not there until late. A planner tested on the full list is flattered.
+    """
+    behind, ahead, aside = reach
+    cos, sin = math.cos(math.radians(ego[2])), math.sin(math.radians(ego[2]))
+    kept = []
+    for row in actors:
+        dx, dy = row[1] - ego[0], row[2] - ego[1]
+        along, across = dx * cos + dy * sin, -dx * sin + dy * cos
+        if -behind <= along <= ahead and abs(across) <= aside:
+            kept.append(row)
+    return kept
+
+
 class SceneReader:
     """Reads the live world. This is the only part that touches simulator objects."""
     REACH = 100.0
 
-    def __init__(self, world, ego, route, road_map=None, readable=False, hold=0.0):
-        self.world, self.ego = world, ego
+    def __init__(self, world, ego, route, road_map=None, readable=False, hold=0.0, eyes_reach=False):
+        self.world, self.ego, self.eyes_reach = world, ego, eyes_reach
         self.table = self.cameras = None
         # With readable lights: seconds a light stays listed, in the colour last read, after it was last readable.
         # The sensor stack does the same (ado.eyes.runtime.LightWatch holds a read for 2 s), so a head that is
@@ -184,6 +204,8 @@ class SceneReader:
             if name:
                 lights.extend([name, x, y] for x, y in stops if math.hypot(x - here.x, y - here.y) <= self.REACH)
         ego = [round(v, 3) for v in (here.x, here.y, pose.rotation.yaw, velocity.x, velocity.y)]
+        if self.eyes_reach:
+            actors = within_reach(actors, ego)
         if self.table is not None:
             lights = readable_lights(lights, ego, self.table, self.cameras)
             if self.hold > 0:
