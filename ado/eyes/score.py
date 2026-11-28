@@ -200,17 +200,40 @@ def plan_gap(planner, first, second):
     return float(np.hypot(*(a[-1] - b[-1]))), float(np.hypot(*b[-1]) - np.hypot(*a[-1]))
 
 
-def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0, last=None, plan_every=10, note=print):
+class Replay:
+    """Stands in for the detector network with the boxes it gave on an earlier pass over the same drive.
+
+    The network takes most of the time of a pass. With its boxes kept, the tracker and the light memory can be
+    changed and scored again in a fraction of it.
+    """
+
+    def __init__(self, detector, kept):
+        self.lidar, self.radar, self.meta, self.least = detector.lidar, detector.radar, detector.meta, detector.least
+        with np.load(kept) as data:
+            self.boxes, self.end = data["boxes"], np.cumsum(data["count"])
+        self.tick = 0
+
+    def detect(self, now, past, radar=None):
+        start = int(self.end[self.tick - 1]) if self.tick else 0
+        boxes = self.boxes[start:int(self.end[self.tick])].astype(np.float64)
+        self.tick += 1
+        return boxes[boxes[:, 8] >= self.least]          # kept at the first pass's --least: it can only be raised
+
+
+def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0, last=None, plan_every=10, note=print,
+                keep=None):
     import cv2
     drive = data.Drive(folder)
     recorded = tape.Tape(folder)
-    eyes = eyes_factory(recorded.header)
+    eyes = eyes_factory(recorded.header, folder)
+    kept = []
     tally.new_drive()
     offset = drive.scene_header["offset"]
     path = sim.mirror(drive.scene_header["route"])
     for tick in range(first, drive.ticks if last is None else min(last, drive.ticks)):
         raw, pose = drive.rows[tick], drive.truth[tick]["ego"]
         seen = eyes.see(raw["ego"], pose, drive.sweep(tick), drive.radar(tick), None)
+        kept.append(eyes.detections)
         found = [(facts, cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)[:, :, ::-1])
                  for facts, png in recorded.lamps(tick)]
         seen["lights"] = eyes.watch.absorb(found, pose, sim.SceneReader.REACH)
@@ -243,6 +266,10 @@ def score_drive(folder, eyes_factory, tally, planner=None, pieces=None, first=0,
                 tally.plan_seen.append(plan_gap(planner, full, sim.pack(touched, offset, pieces, path)))
         if tick % 500 == 0:
             note(f"{Path(folder).name}: tick {tick} of {drive.ticks}")
+    if keep is not None:
+        with Path(keep).open("wb") as stream:
+            np.savez_compressed(stream, boxes=np.concatenate(kept).astype(np.float32),
+                                count=np.array([len(k) for k in kept], np.int32))
 
 
 def main(argv=None):
@@ -256,6 +283,8 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--last", type=int, help="stop each drive at this tick")
     parser.add_argument("--least", type=float, default=0.3, help="confidence a detection needs")
+    parser.add_argument("--keep", action="store_true",
+                        help="save the network's boxes beside --out, and use saved ones when they are there")
     args = parser.parse_args(argv)
     detector = runtime.Detector(args.model, args.threads, args.least)
     lamp_reader = runtime.LampReader(args.lamps) if args.lamps else None
@@ -267,9 +296,18 @@ def main(argv=None):
         xodr = next(Path(__file__).resolve().parents[2].glob(".local/carla-1.0/**/Town03_Opt.xodr"))
         pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))))
     tally = Tally()
+    def kept_file(folder):
+        return args.model.parent / f"boxes-{Path(folder).name}.npz"
+
+    def make(header, folder):
+        source = detector
+        if args.keep and kept_file(folder).is_file():
+            source = Replay(detector, kept_file(folder))
+        return runtime.Eyes(source, lamp_reader, header, not args.no_tracker)
+
     for folder in args.drives:
-        score_drive(folder, lambda header: runtime.Eyes(detector, lamp_reader, header, not args.no_tracker), tally,
-                    planner, pieces, last=args.last)
+        fresh = args.keep and not kept_file(folder).is_file() and args.last is None
+        score_drive(folder, make, tally, planner, pieces, last=args.last, keep=kept_file(folder) if fresh else None)
     report = dict(model=str(args.model), lamps=str(args.lamps) if args.lamps else None,
                   drives=[p.name for p in args.drives], tracker=not args.no_tracker, least=args.least,
                   gates_m=dict(zip(frames.KINDS, GATES)), **tally.report())
