@@ -281,7 +281,11 @@ class CityScene {
     issue('model-issue', 'Loading vehicle design…');
     try {
       if (!this.models.has(name)) {
-        const pending = new T.GLTFLoader().loadAsync('./vehicle-assets/' + name + '.glb').then(({scene}) => {
+        // The second address is where the model sits when the repository folder itself is served.
+        const source = {meridian: '../assets/robotaxi/vehicle/meridian.glb', 'waymo-ipace': '../assets/waymo-ipace/waymo-ipace.glb'}[name];
+        const loader = new T.GLTFLoader();
+        const pending = loader.loadAsync('./vehicle-assets/' + name + '.glb')
+          .catch(error => { if (!source) throw error; return loader.loadAsync(source); }).then(({scene}) => {
           const bounds = new T.Box3().setFromObject(scene);
           if (bounds.isEmpty()) throw new Error('Empty model');
           scene.position.y -= bounds.min.y;
@@ -523,11 +527,12 @@ async function startRecording() {
   issue('data-issue', 'Loading recorded drive…');
   try {
     if (!catalog.length) {
-      const [base, viewer] = await Promise.allSettled([
-        read('./media/catalog.json', signal), read('./media/viewer-catalog.json', signal)
-      ]);
-      if (signal.aborted) return;
       const entries = result => Array.isArray(result.value) ? result.value : result.value?.records || [];
+      const [viewer] = await Promise.allSettled([read('./media/viewer-catalog.json', signal)]);
+      if (signal.aborted) return;
+      // This release lists every recording in the viewer catalogue; the older catalogue is read only where there is none.
+      const [base] = entries(viewer).length ? [{}] : await Promise.allSettled([read('./media/catalog.json', signal)]);
+      if (signal.aborted) return;
       const legacy = entries(base);
       const paths = new Set(legacy.map(entry => entry?.path));
       const viewerEntries = entries(viewer);

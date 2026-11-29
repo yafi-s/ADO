@@ -31,7 +31,6 @@ PUBLIC_FILES = (
     "encounter-chapters.mjs", "maneuver-status.mjs", "replay-pack.mjs", "barrier-review.mjs", "cone-observations.mjs", "lamp-observations.mjs", "signal-heads.js", "sensor-returns.mjs",
     "rider-association.mjs", "exposure-clock.mjs", "follow-heading.mjs",
     "builds.html", "builds.css", "builds.js", "build-data.js",
-    "benchmarks.html", "benchmarks.css", "benchmarks.js", "benchmarks-v2.mjs", "city-traffic.mjs",
     "city.html", "city.css", "city-view.js",
     "drive.html", "console.css", "console.js", "sensor.js",
     "vehicle.html", "vehicle.css", "media/town.json", "media/map-features/Town01_Opt.json",

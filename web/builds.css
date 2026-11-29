@@ -43,3 +43,7 @@
   .build-content, .checkpoints, .evidence-list, .trial-filters { padding-left: 14px; padding-right: 14px; }
   .trial-scroll th, .trial-scroll td { padding-left: 14px; padding-right: 14px; }
 }
+
+.learned-drive .build-name .trial-outcome { margin-left: 10px; font-size: 13px; vertical-align: middle; }
+.learned-drive .build-note { max-width: 78ch; }
+.learned-licence a { text-decoration: underline; }

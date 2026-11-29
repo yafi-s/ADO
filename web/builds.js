@@ -126,8 +126,76 @@ function renderTrial(run) {
   return row;
 }
 
+// A drive by the learned two-network driver: its course grade, which models drove, and the notice it is released under.
+function renderLearnedDrive(drive) {
+  const block = document.createElement('article');
+  block.className = 'build-content learned-drive';
+  const name = document.createElement('p');
+  name.className = 'build-name';
+  name.textContent = drive.label || drive.trial_id;
+  const grade = document.createElement('span');
+  grade.className = 'trial-outcome';
+  grade.dataset.outcome = drive.passed ? 'complete' : 'failed';
+  grade.textContent = drive.passed ? 'Course passed' : 'Course not passed';
+  name.append(' ', grade);
+  const facts = document.createElement('dl');
+  facts.className = 'build-meta';
+  const fact = (label, value) => {
+    if (value == null || value === '') return;
+    const row = document.createElement('div');
+    row.append(Object.assign(document.createElement('dt'), {textContent: label}),
+      Object.assign(document.createElement('dd'), {textContent: value}));
+    facts.append(row);
+  };
+  const count = value => Number.isFinite(value) ? String(value) : null;
+  const models = drive.models ?? {};
+  fact('Map', drive.map);
+  fact('Seed', count(drive.seed));
+  fact('Traffic', drive.schedule ? words(drive.schedule) : null);
+  fact('Distance', Number.isFinite(drive.progress_m) && Number.isFinite(drive.route_length_m)
+    ? `${decimal.format(drive.progress_m)} of ${decimal.format(drive.route_length_m)} m` : null);
+  fact('Duration', Number.isFinite(drive.duration_s) ? `${decimal.format(drive.duration_s)} s` : null);
+  fact('Encounters handled', Number.isFinite(drive.encounters_handled) && Number.isFinite(drive.encounters)
+    ? `${drive.encounters_handled} of ${drive.encounters}` : null);
+  fact('Collisions', count(drive.collision_events));
+  fact('Red-light violations', count(drive.red_light_violations));
+  fact('Yield violations', count(drive.yield_violations));
+  fact('Planner (brain)', models.brain);
+  fact('Detector (eyes)', models.eyes);
+  fact('Lamp reader', models.lamps);
+  block.append(name, facts);
+  if (drive.selection_note) block.append(Object.assign(document.createElement('p'), {className: 'build-note', textContent: drive.selection_note}));
+  const notice = artifactUrl(drive.notice_url);
+  if (notice) {
+    const line = Object.assign(document.createElement('p'), {className: 'build-note learned-licence',
+      textContent: 'The planner was trained on the Waymo Open Dataset. This recording is released under the Waymo Dataset License Agreement for Non-Commercial Use. '});
+    line.append(link('Notice and licence', notice));
+    block.append(line);
+  }
+  const links = document.createElement('div');
+  links.className = 'archive-links';
+  if (validRecordingPath(drive.recording_path) && drive.trial_id) {
+    const url = new URL('./', document.baseURI);
+    url.searchParams.set('run', drive.trial_id);
+    links.append(Object.assign(link('Watch the drive', url.href), {className: 'archive-download'}));
+  }
+  const manifest = artifactUrl(drive.manifest_url);
+  if (manifest) links.append(link('Grade and sources', manifest));
+  if (links.childElementCount) block.append(links);
+  return block;
+}
+
+function renderLearned(build) {
+  const drives = Array.isArray(build.learned_drives) ? build.learned_drives.filter(drive => drive?.trial_id) : [];
+  byId('learned-drives').replaceChildren(...drives.map(renderLearnedDrive));
+  byId('learned-panel').hidden = !drives.length;
+  return drives.length;
+}
+
 function renderRuns(build) {
   const runs = Array.isArray(build.runs) ? build.runs.filter(run => run?.trial_id) : [];
+  // A release that carries only the learned driver's drive has no table of scored runs to wait for.
+  byId('runs-panel').hidden = !runs.length && renderLearned(build) > 0;
   setArtifactLink(byId('runs-csv'), build.runs_csv);
   byId('trials').hidden = !runs.length;
   byId('trials-empty').hidden = Boolean(runs.length);

@@ -223,8 +223,8 @@ test('a new unknown range surface fades promptly when fresh point support stops'
 
 test('the clear-pass rear-camera class handoff keeps one physical lead with both inspectable source IDs', () => {
   const read=path=>JSON.parse(readFileSync(new URL(path,import.meta.url),'utf8'));
-  const frames=read('../web/media/overtake-clear/replay.json');
-  const lanes=read('../web/media/overtake-clear/town.json').roads;
+  const frames=read('./fixtures/overtake-clear/replay.json');
+  const lanes=read('./fixtures/overtake-clear/town.json').roads;
   const features=read('../web/media/map-features/Town03_Opt.json');
   const ends=(a,b)=>[a,b].map(p=>p.slice(0,2).map(n=>n.toFixed(2)).join(',')).join('|');
   const directions=new Map(features.lanes.map(l=>[ends(l.a,l.b),l.forward]));

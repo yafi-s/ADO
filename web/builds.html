@@ -31,7 +31,7 @@
           <div>
             <div class="eyebrow">CARLA simulation archive</div>
             <h1 id="builds-title">Builds &amp; logs</h1>
-            <p>Source revisions, policy checkpoints, and the logs behind the drives.</p>
+            <p>The release, the recorded drive and the files behind it.</p>
           </div>
         </section>
         <p class="archive-state state-card" id="archive-state" role="status">Loading the build archive…</p>
@@ -67,7 +67,11 @@
             <header class="panel-head archive-head"><h2 id="checkpoint-title">Policy checkpoints</h2></header>
             <dl class="checkpoints" id="checkpoints"></dl>
           </section>
-          <section class="panel" aria-labelledby="runs-title">
+          <section class="panel" id="learned-panel" aria-labelledby="learned-title" hidden>
+            <header class="panel-head archive-head"><h2 id="learned-title">Recorded drive by the learned driver</h2></header>
+            <div id="learned-drives"></div>
+          </section>
+          <section class="panel" id="runs-panel" aria-labelledby="runs-title">
             <header class="panel-head archive-head trials-head">
               <h2 id="runs-title">Simulation runs</h2>
               <a id="runs-csv" hidden>Download runs CSV</a>
@@ -106,7 +110,6 @@
         <a data-app="console" href="./drive.html">Console</a>
         <a data-app="map" href="./city.html">Map</a>
         <a data-app="vehicle" href="./vehicle.html?model=ipace">Vehicle</a>
-        <a data-app="results" href="./benchmarks.html">Results</a>
         <a data-app="builds" href="./builds.html" aria-current="page">Builds</a>
       </nav>
     </footer>

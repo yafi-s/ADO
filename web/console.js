@@ -669,8 +669,15 @@ function showPreview(build) {
 
 async function loadCatalog(signal) {
   if (catalog) return catalog;
-  let entries;
+  let entries, viewer = null;
   try {
+    const view = await readJson('./media/viewer-catalog.json', signal, 4000);
+    viewer = Array.isArray(view) ? view : view?.records ?? [];
+  } catch {
+    if (signal.aborted) return [];
+  }
+  if (viewer?.length) entries = [];             // This release lists every recording in the viewer catalogue.
+  else try {
     const data = await readJson('./media/catalog.json', signal, 4000);
     entries = Array.isArray(data) ? data : data.records;
   } catch {
@@ -701,15 +708,11 @@ async function loadCatalog(signal) {
     entries = available.filter(Boolean);
   }
   if (signal.aborted || !Array.isArray(entries)) return [];
-  try {
-    const view = await readJson('./media/viewer-catalog.json', signal, 4000);
-    const extra = Array.isArray(view) ? view : view?.records ?? [];
+  if (viewer) {
     const baseByPath = new Map(entries.map(item => [item.path, item]));
-    const viewerPaths = new Set(extra.map(item => item.path));
-    entries = extra.map(item => ({...baseByPath.get(item.path), ...item}))
+    const viewerPaths = new Set(viewer.map(item => item.path));
+    entries = viewer.map(item => ({...baseByPath.get(item.path), ...item}))
       .concat(entries.filter(item => !viewerPaths.has(item.path)));
-  } catch {
-    if (signal.aborted) return [];
   }
   const paths = new Set();
   catalog = entries.flatMap(entry => {

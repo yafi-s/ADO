@@ -14,6 +14,8 @@ import {bicycleAssociations,RIDER_HISTORY_FRAMES} from './rider-association.mjs'
 import {bearingObservations, cameraBoxes, cameraLamp, frontBearingCue, inspectionCamera, measuredHeads, LAMP_COLOURS, MAX_CAMERA_HOLD_S} from './lamp-observations.mjs';
 
 const CAR_URL = './vehicle-assets/waymo-ipace.glb';
+// Where the same model sits when the repository folder itself is served and nothing was copied beside the pages.
+const CAR_SOURCE_URL = '../assets/waymo-ipace/waymo-ipace.glb';
 const TOWN_URL = './media/town.json';
 const CAMERA_LABELS = {front: 'Front', chase: 'Chase', left: 'Left', right: 'Right', rear_left: 'Rear left', rear_right: 'Rear right', infrared: 'Thermal'};
 const CAMERA_ORDER = Object.keys(CAMERA_LABELS);
@@ -275,7 +277,7 @@ async function bootScene() {
   note('note-scene', 'Loading the vehicle…');
   const scene = stage.scene;
   const car = Promise.resolve()
-    .then(() => scene.loadCar(CAR_URL))
+    .then(() => scene.loadCar(CAR_URL).catch(() => scene.loadCar(CAR_SOURCE_URL)))
     .then(() => true, error => { console.error(error); return false; });
   const [carReady] = await Promise.all([car, loadSceneMap(stage.mapUrl, stage.mapName)]);
   if (!stage.faulted) note('note-scene', carReady ? '' : 'The vehicle model could not be loaded.');
