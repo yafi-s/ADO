@@ -481,8 +481,10 @@ class Score:
                     self.red_lights.append(dict(t=round(now, 1), station_m=round(signal["station"], 1), mps=round(speed, 2)))
             signal["last"] = front
         wp = self.map.get_waypoint(pose.location, project_to_road=False, lane_type=carla.LaneType.Any)
-        if wp is None or wp.lane_type in (carla.LaneType.Sidewalk,):
-            self.offroad_ticks += 1
+        x, y, _ = self.route.at(station)
+        astray = math.hypot(pose.location.x - x, pose.location.y - y) > 2.5
+        if (wp is None or wp.lane_type in (carla.LaneType.Sidewalk,)) and astray:
+            self.offroad_ticks += 1                         # the map has stretches with no lane under the route itself
         elif wp.lane_type == carla.LaneType.Driving and not wp.is_junction:
             if abs((wp.transform.rotation.yaw - pose.rotation.yaw + 180) % 360 - 180) > 120:
                 self.oncoming_ticks += 1
