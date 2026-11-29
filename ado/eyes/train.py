@@ -79,6 +79,10 @@ def main(argv=None):
     parser.add_argument("--stride", type=int, default=2, help="train on every n-th tick (with a random offset)")
     parser.add_argument("--val-stride", type=int, default=10)
     parser.add_argument("--no-radar", action="store_true")
+    parser.add_argument("--teach-parked", action="store_true",
+                        help="teach the map's own parked vehicles the lidar touches as standing road users, as the "
+                             "planner's free-roam reader lists them (the city course's ground truth leaves them out)")
+    parser.add_argument("--log-every", type=int, default=200, help="steps between progress lines")
     parser.add_argument("--init", type=Path, metavar="CHECKPOINT",
                         help="start from the weights of another run's best.pt (a fresh schedule: use a lower --lr), "
                              "to teach a trained detector more drives")
@@ -107,11 +111,13 @@ def main(argv=None):
     val_folders = [p for p in folders if seed_of(p) in args.val]
     note(f"train drives {[p.name for p in train_folders]} val drives {[p.name for p in val_folders]}")
     note(f"grid {bev.X_RANGE} x {bev.Y_RANGE} m, {bev.ROWS} x {bev.COLUMNS} cells")
-    train_set = Ticks([data.Drive(p, lean=True) for p in train_folders], args.stride, augment=True,
-                      use_radar=not args.no_radar)
-    val_set = Ticks([data.Drive(p, lean=True) for p in val_folders], args.val_stride, use_radar=not args.no_radar)
+    train_set = Ticks([data.Drive(p, lean=True, parked=args.teach_parked) for p in train_folders], args.stride,
+                      augment=True, use_radar=not args.no_radar)
+    val_set = Ticks([data.Drive(p, lean=True, parked=args.teach_parked) for p in val_folders], args.val_stride,
+                    use_radar=not args.no_radar)
     note(f"{len(train_set)} training ticks an epoch, {len(val_set)} held-out ticks")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cudnn.benchmark = True                   # every batch has the same shape
     loader = dict(batch_size=args.batch, num_workers=args.workers, persistent_workers=args.workers > 0,
                   pin_memory=device.type == "cuda", worker_init_fn=partial(_grid, bev.X_RANGE, bev.Y_RANGE))
     train_loader = DataLoader(train_set, shuffle=True, drop_last=True, **loader)
@@ -159,7 +165,7 @@ def main(argv=None):
         for step, batch in enumerate(train_loader):
             value, parts = run(batch, True)
             seen, total, heat_sum, box_sum = seen + 1, total + value, heat_sum + parts["heat"], box_sum + parts["boxes"]
-            if step % 200 == 0:
+            if step % args.log_every == 0:
                 note(f"epoch {epoch} step {step}/{len(train_loader)} loss {total / seen:.4f} "
                      f"(heat {heat_sum / seen:.4f} boxes {box_sum / seen:.4f}) {(time.time() - started) / 60:.1f} min")
             if args.minutes and time.time() - started > 60 * args.minutes:

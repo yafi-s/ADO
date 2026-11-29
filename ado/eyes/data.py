@@ -17,6 +17,9 @@ from ado.brain import sim
 from . import bev, frames, label, tape
 
 TAUGHT_NOW, TAUGHT_TRAIL = 4, 5         # returns that make a box worth teaching: see taught()
+# The map's own parked vehicles, by the simulator's label, as the kind the planner's free-roam reader lists them
+# under (ado.brain.roam.CityReader): a detector for a city is taught them, since the planner is shown them.
+PARKED = dict(Car=0, Truck=0, Bus=0, Motorcycle=0, Bicycle=2)
 
 
 def taught(near, trail):
@@ -90,7 +93,8 @@ class Drive:
     example is built from. A lean drive is cheap to hand to a loader process.
     """
 
-    def __init__(self, folder, lidar=bev.LIDAR, lean=False):
+    def __init__(self, folder, lidar=bev.LIDAR, lean=False, parked=False):
+        self.teach_parked = parked
         self.folder = Path(folder)
         recorded = tape.Tape(folder)
         self.header = recorded.header
@@ -144,6 +148,13 @@ class Drive:
     def _static(self):
         """The map's own parked vehicles as right-handed world rows (x, y, heading, length, width)."""
         rows = [(x, -y, -math.radians(yaw), 2 * ex, 2 * ey) for _, _, x, y, _, ex, ey, _, yaw in self.header["static"]]
+        # The same ones as the planner's free-roam reader lists them: no slivers, and one of two that the map
+        # holds in the same place. Rows: x, y, heading, length, width, kind, centre height, half height.
+        listed = []
+        for name, _, x, y, z, ex, ey, ez, yaw in self.header["static"]:
+            if name in PARKED and ex > 0.3 and ey > 0.15 and not any(math.hypot(x - r[0], -y - r[1]) < 1.2 for r in listed):
+                listed.append((x, -y, -math.radians(yaw), 2 * ex, 2 * ey, PARKED[name], z, ez))
+        self.parked = np.array(listed, np.float64).reshape(-1, 8)
         return np.array(rows, np.float64).reshape(-1, 5)
 
     def sweep(self, tick):
@@ -168,9 +179,11 @@ class Drive:
         return grid_points(sweeps, poses, self.mount, self.header["ego"],
                            self.radar(tick) if use_radar else None, ego_velocity(self.rows[tick]["ego"]), self.mounts)
 
-    def boxes(self, tick):
+    def boxes(self, tick, now=None):
         """(boxes (N, 8), care (N,), ids (N,)) for this tick: labelled road users the lidar touched, then the
-        map's parked vehicles nearby, which are never judged (the planner's ground truth does not list them)."""
+        map's parked vehicles nearby. Those are never judged (the city course's ground truth does not list
+        them), unless the drive was opened with parked=True and this tick's points `now` are given: then
+        the ones the lidar touches are taught as standing road users."""
         at = label.at(self.labels, tick)
         boxes, near, trail = self.labels["box"][at].astype(np.float64), self.labels["near"][at], self.labels["trail"][at]
         care, drop = taught(near, trail)
@@ -188,6 +201,20 @@ class Drive:
                 boxes = np.vstack([boxes, parked])
                 care = np.concatenate([care, np.zeros(len(parked), bool)])
                 ids = np.concatenate([ids, np.full(len(parked), -1, ids.dtype)])
+            if self.teach_parked and now is not None and len(self.parked):
+                xy = frame.points(self.parked[:, :2])
+                close = (xy[:, 0] > bev.X_RANGE[0]) & (xy[:, 0] < bev.X_RANGE[1]) & (xy[:, 1] > bev.Y_RANGE[0]) & (xy[:, 1] < bev.Y_RANGE[1])
+                if close.any():
+                    standing = np.zeros((int(close.sum()), frames.BOX))
+                    standing[:, 0:2] = xy[close]
+                    standing[:, 2] = self.parked[close, 2] - frame.heading
+                    standing[:, 5:8] = self.parked[close, 3:6]
+                    middle = self.parked[close, 6] - self.truth[tick]["ego"][2]
+                    floor = np.column_stack([middle - self.parked[close, 7], middle + self.parked[close, 7]])
+                    touched = label.inside(now, standing, floor) >= TAUGHT_NOW
+                    boxes = np.vstack([boxes, standing])
+                    care = np.concatenate([care, touched])
+                    ids = np.concatenate([ids, np.full(len(standing), -1, ids.dtype)])
         return boxes, care, ids
 
 
@@ -220,7 +247,7 @@ def turned(now, past, radar, boxes, angle, flip, shift):
 def example(drive, tick, random=None, use_radar=True):
     """(grid, heat, answers, centres, judged) for one tick. With `random`, the scene is turned, mirrored and shifted."""
     now, past, radar = drive.points(tick, use_radar)
-    boxes, care, _ = drive.boxes(tick)
+    boxes, care, _ = drive.boxes(tick, now)
     if random is not None:
         now, past, radar, boxes = turned(now, past, radar, boxes, random.uniform(-math.pi / 4, math.pi / 4),
                                           random.random() < 0.5, random.uniform(-1.0, 1.0, 2))
