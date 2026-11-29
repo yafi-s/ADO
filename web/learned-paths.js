@@ -61,7 +61,7 @@ export class CandidatePaths {
       }
       position.needsUpdate = true;
       // A candidate the planner gives more weight is drawn more firmly.
-      mesh.material.opacity = Math.min(.9, .25 + 1.6 * row.confidence);
+      mesh.material.opacity = Math.min(.5, .08 + .9 * row.confidence);
     });
   }
   dispose() {

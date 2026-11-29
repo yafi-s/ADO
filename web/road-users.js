@@ -93,23 +93,34 @@ function builder(look, label) {
   const materials = [];
   const keep = material => { materials.push(material); return material; };
   const tint = look[TRACK_TONE[label]] ?? look.unknown;
-  const solid = (color, properties = {}) => keep(new T.MeshStandardMaterial({
-    color, roughness: .5, metalness: .08, transparent: true, depthWrite: false, ...properties
-  }));
+  // A look may ask for see-through road users: `ghost` is how much of a surface facing the viewer
+  // shows, with its turned-away edges staying firm. People, riders, cones and barriers stay solid.
+  const through = look.ghost && ['vehicle', 'unknown'].includes(TRACK_TONE[label]) ? look.ghost : 1;
+  function edgeLit(material, rim) {
+    const uRim = {value: rim}, uThrough = {value: through};
+    material.onBeforeCompile = shader => {
+      shader.uniforms.uRim = uRim;
+      shader.uniforms.uThrough = uThrough;
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform float uRim, uThrough;')
+        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+          float adoEdge = pow(1. - abs(dot(normalize(normal), normalize(vViewPosition))), 2.2);
+          totalEmissiveRadiance += diffuseColor.rgb * uRim * adoEdge;
+          diffuseColor.a *= mix(uThrough, 1., adoEdge);`);
+    };
+    material.customProgramCacheKey = () => 'ado-edge';
+    return material;
+  }
+  const solid = (color, properties = {}) => {
+    const material = keep(new T.MeshStandardMaterial({
+      color, roughness: .5, metalness: .08, transparent: true, depthWrite: false, ...properties
+    }));
+    return through < 1 ? edgeLit(material, 0) : material;
+  };
   const flat = color => keep(new T.MeshBasicMaterial({color, toneMapped: false, transparent: true, depthWrite: false}));
   const body = solid(tint, {roughness: .42, emissive: tint, emissiveIntensity: look.glow});
-  if (look.rim) {
-    // A soft edge light, strongest where the surface turns away from the viewer.
-    const rim = {value: look.rim};
-    body.onBeforeCompile = shader => {
-      shader.uniforms.uRim = rim;
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform float uRim;')
-        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-          totalEmissiveRadiance += diffuseColor.rgb * uRim * pow(1. - abs(dot(normalize(normal), normalize(vViewPosition))), 2.2);`);
-    };
-    body.customProgramCacheKey = () => 'ado-rim';
-  }
+  // A soft edge light, strongest where the surface turns away from the viewer.
+  if (look.rim) edgeLit(body, look.rim);
   const paints = {
     body,
     glass: solid(look.glass, {metalness: .3, roughness: .22}),

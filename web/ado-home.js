@@ -81,7 +81,7 @@ const state = {
   preferredCamera: 'front',   // registered to the forward bearing observations
   cameras: [],
   view: 'follow',
-  layers: {path: true, tracks: true, returns: true},
+  layers: {path: true, tracks: true, returns: false},
   feed: 'inset',
   feedChosen: false,
   hideFootage: false,

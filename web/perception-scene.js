@@ -14,6 +14,7 @@ const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 const rad = Math.PI / 180;
 const shortest = (start, end) => Math.atan2(Math.sin(end-start), Math.cos(end-start));
 const C = value => new T.Color(value);
+const WHITE = new T.Color(1,1,1);
 const paint = (color, properties = {}) => new T.MeshStandardMaterial({color, roughness:.62, metalness:.1, ...properties});
 const ink = color => new T.MeshBasicMaterial({color, toneMapped:false});
 function add(parent, geometry, material, x = 0, y = 0, z = 0) {
@@ -38,19 +39,20 @@ function release(root) {
 // strings are sRGB. Only colour changes between them, never what is drawn.
 const PALETTES = {
   night: {
-    sky:'#223340', floorFar:[.019,.034,.044], floorNear:[.032,.050,.061], grid:[.004,.008,.008],
-    roadEdge:[.066,.088,.105], roadMid:[.071,.095,.112], marking:[.44,.54,.58], centre:[.65,.47,.16], kerb:[.20,.29,.32], curb:'#455661',
-    pathFar:[.024,.35,.38], pathNear:[.16,.81,.68],
-    wallDark:[.026,.041,.058], wallLit:[.074,.102,.126], wallEdge:[.030,.052,.066],
-    shadow:'#061012', shadowOpacity:.57, lidar:'#8cced2', radar:'#e6b979',
-    vehicle:'#7792b8', rider:'#f2b45e', person:'#f4aa51', barrier:'#ff7854', cone:'#fe7127', unknown:'#8597a4',
-    glass:'#233d52', lamp:'#e6ecff', tail:'#e9877c', tyre:'#232f39', hub:'#637885', glow:.025, rim:.14, exposure:1.04,
-    signalBody:'#2a3644', signalOff:'#141c26', red:'#ff453a', amber:'#ffb01f', green:'#2fe37a'
+    sky:'#080d17', floorFar:'#111a2a', floorNear:'#151f31', grid:[0,0,0],
+    roadEdge:'#060a12', roadMid:'#070b14', marking:'#c3ccdb', centre:'#d9a62e', kerb:'#4168bd', curb:'#1b2639',
+    pathFar:'#2fb887', pathNear:'#3fd79b', driven:'#2b6cf6',
+    wallDark:'#131a28', wallLit:'#252e42', wallEdge:[.006,.009,.014], wallNear:.42, wallAlpha:.8,
+    shadow:'#02040a', shadowOpacity:.5, lidar:'#7fa6d8', radar:'#e6b979',
+    vehicle:'#5593ee', rider:'#f3d07a', person:'#f5d584', barrier:'#ff7854', cone:'#ff7a2e', unknown:'#7d93b8',
+    glass:'#4d7cc0', lamp:'#d5e4fa', tail:'#b4caee', tyre:'#2f4a78', hub:'#5d84ba', glow:.34, rim:.7, exposure:1.0,
+    ghost:.55, disc:true, outline:.16, trail:.25,
+    signalBody:'#2a3446', signalOff:'#141b28', red:'#ff453a', amber:'#ffb01f', green:'#2fe37a'
   },
   day: {
     sky:'#edf1f3', floorFar:'#dde5e7', floorNear:'#e3e9e9', grid:[-.014,-.014,-.014],
     roadEdge:'#eff2f4', roadMid:'#f2f4f6', marking:'#8493a0', centre:'#bd8f41', kerb:'#acb8bf', curb:'#c6d2d4',
-    pathFar:'#7fa8f5', pathNear:'#1f5fe8',
+    pathFar:'#7fa8f5', pathNear:'#1f5fe8', driven:'#93a3b8',
     wallDark:'#cdd2da', wallLit:'#e9ecf0', wallEdge:[-.035,-.033,-.03],
     shadow:'#1d2633', shadowOpacity:.34, lidar:'#5578b4', radar:'#d9641a',
     vehicle:'#8e9da9', rider:'#bf762e', person:'#c96022', barrier:'#d44826', cone:'#e8621b', unknown:'#9daab2',
@@ -58,7 +60,7 @@ const PALETTES = {
     signalBody:'#5d6674', signalOff:'#39414d', red:'#e5352b', amber:'#e39a0c', green:'#17a85a'
   }
 };
-const TONES = ['sky','floorFar','floorNear','grid','roadEdge','roadMid','marking','centre','kerb','curb','pathFar','pathNear',
+const TONES = ['sky','floorFar','floorNear','grid','roadEdge','roadMid','marking','centre','kerb','curb','pathFar','pathNear','driven',
   'wallDark','wallLit','wallEdge','shadow','lidar','radar'];
 const displayMode = () => document.documentElement.dataset.display === 'day' ? 'day' : 'night';
 const tone = (target, value) => Array.isArray(value) ? target.setRGB(...value) : target.set(value);
@@ -193,6 +195,10 @@ function streetMaterial(tones) {
       void main(){
         float a=abs(vLane.x), aa=min(.12,fwidth(a)*.7+.001);
         float lane=smoothstep(.96-aa,.96+aa,a);
+        // A broken line between two lanes belongs to both. Their dashes do not start together, so one
+        // lane paints the whole line and the other leaves it.
+        float pairs=step(.58,vInner)*mix(1.,step(.5,vBroken),step(-.5,vPaint));
+        lane=mix(lane,vLane.x<0.?smoothstep(.92-aa,.92+aa,a):0.,pairs);
         float d=mod(vLane.y,7.);
         float dash=smoothstep(.05,.25,d)*(1.-smoothstep(2.65,2.85,d));
         // Paint the edge as the map records it. Without a record, dash the line between two lanes.
@@ -252,34 +258,76 @@ function pathMaterial(tones) {
       ${haze}
       void main() {
         float along=vLane.y-uStation, a=abs(vLane.x);
-        float width=mix(.97,.58,smoothstep(2.,72.,along));
+        float width=.97;
         if(uPreviewSpan>0.)width*=.37;
         float aa=clamp(fwidth(a),.005,.13);
         float mask=1.-smoothstep(width-.115-aa,width+aa,a);
-        float edge=smoothstep(width-.18-aa,width-.035+aa,a);
-        float arm=abs(mod(vLane.y+.68*a+4.75,9.5)-4.75);
-        float chevron=(1.-smoothstep(.07,.12+fwidth(vLane.y)*.6,arm))*(1.-smoothstep(.34,.45,a));
         float nearEgo=exp(-max(0.,along)/33.);
         float ahead=smoothstep(-4.,-.4,along)*(1.-smoothstep(65.,108.,along));
         float energy=mix(ahead*(.18+.82*nearEgo),.32+.68*exp(-abs(along)/42.),uOverview);
-        float opacity=energy*mask*(.52+.29*edge+.17*chevron);
+        float opacity=energy*mask*.9;
         // The surrounding destination route resumes beyond the selected maneuver.
         if(uPreviewSpan>0.)opacity*=.58*max(1.-smoothstep(-6.,-2.,along),smoothstep(uPreviewSpan-1.,uPreviewSpan+3.,along));
-        vec3 color=mix(uFar,uNear,.17*nearEgo+max(edge,chevron)*.81);
+        vec3 color=mix(uFar,uNear,nearEgo);
         gl_FragColor=vec4(aerial(color,vWorld),opacity);${endColor}
       }`
   });
 }
+// A flat band of one colour lying on the road: the planned path ahead of the car and the ground it has
+// covered behind it. `uv.y` is metres from the car; the band thins out over its last stretch.
+function bandMaterial(tones, color, fadeFrom) {
+  return new T.ShaderMaterial({
+    uniforms:{uSky:{value:tones.sky},uColor:{value:color},uSpan:{value:1},uFade:{value:fadeFrom}},
+    transparent:true,side:T.DoubleSide,depthWrite:false,
+    vertexShader:`varying vec2 vLane; varying vec3 vWorld;
+      void main(){vLane=uv;vec4 p=modelMatrix*vec4(position,1.);vWorld=p.xyz;gl_Position=projectionMatrix*viewMatrix*p;}`,
+    fragmentShader:`uniform vec3 uSky,uColor; uniform float uSpan,uFade; varying vec2 vLane; varying vec3 vWorld;
+      ${haze}
+      void main(){
+        float a=abs(vLane.x), aa=clamp(fwidth(a),.004,.2);
+        float mask=1.-smoothstep(1.-aa*1.5,1.,a);
+        float fade=1.-smoothstep(uFade,1.,vLane.y/max(uSpan,.001));
+        gl_FragColor=vec4(aerial(uColor,vWorld),mask*fade*.95);${endColor}
+      }`
+  });
+}
+const BAND_HALF=1.0;        // half the band's width, metres: about the car's own width
+const DRIVEN=70;            // metres of covered ground kept behind the car
+function band(tones, color, fadeFrom, points) {
+  const mesh=new T.Mesh(surfaceGeometry([Array.from({length:points},(_,i)=>[i,0,0])],BAND_HALF),bandMaterial(tones,color,fadeFrom));
+  mesh.frustumCulled=false;mesh.renderOrder=1;mesh.visible=false;
+  mesh.geometry.attributes.position.setUsage(T.DynamicDrawUsage);
+  mesh.geometry.attributes.uv.setUsage(T.DynamicDrawUsage);
+  return mesh;
+}
+// Lay a band along `waypoints` (Vector3, starting at the car). Returns its length in metres, 0 if there is none.
+function layBand(mesh, waypoints, lift) {
+  if(waypoints.length<2)return 0;
+  const {position,uv}=mesh.geometry.attributes;
+  const samples=new T.CatmullRomCurve3(waypoints).getPoints(position.count/2-1);
+  let span=0;
+  for(let i=0;i<samples.length;i++){
+    const p=samples[i],a=samples[Math.max(0,i-1)],b=samples[Math.min(samples.length-1,i+1)];
+    const dx=b.x-a.x,dz=b.z-a.z,length=Math.hypot(dx,dz)||1;
+    span+=Math.hypot(p.x-a.x,p.z-a.z);
+    for(const [side,sign] of [[0,-1],[1,1]]){
+      position.setXYZ(i*2+side,p.x-sign*BAND_HALF*dz/length,p.y+lift,p.z+sign*BAND_HALF*dx/length);
+      uv.setXY(i*2+side,sign,span);
+    }
+  }
+  position.needsUpdate=true;uv.needsUpdate=true;
+  return span;
+}
 function architecture(boxes, tones, egoPosition) {
   const material=new T.ShaderMaterial({
-    uniforms:{uSky:{value:tones.sky},uEgo:{value:egoPosition},uOverview:{value:0},
+    uniforms:{uSky:{value:tones.sky},uEgo:{value:egoPosition},uOverview:{value:0},uNear:{value:0},uAlpha:{value:1},
       uDark:{value:tones.wallDark},uLit:{value:tones.wallLit},uRim:{value:tones.wallEdge}},
     transparent:true,
     vertexShader:`varying vec3 vWorld,vLocal,vNormal;
       void main(){ vLocal=position;vec4 p=instanceMatrix*vec4(position,1.);
         vNormal=normalize(mat3(instanceMatrix)*normal);
         vWorld=p.xyz; gl_Position=projectionMatrix*viewMatrix*p; }`,
-    fragmentShader:`uniform vec3 uSky,uEgo,uDark,uLit,uRim; uniform float uOverview; varying vec3 vWorld,vLocal,vNormal;
+    fragmentShader:`uniform vec3 uSky,uEgo,uDark,uLit,uRim; uniform float uOverview,uNear,uAlpha; varying vec3 vWorld,vLocal,vNormal;
       ${haze}
       void main(){
         vec3 ax=abs(vLocal);
@@ -289,12 +337,13 @@ function architecture(boxes, tones, egoPosition) {
         float edge=1.-smoothstep(.001, .007+fwidth(e),e);
         float light=clamp(.4+dot(vNormal,normalize(vec3(-.4,1.,-.25)))*.5,0.,1.);
         vec3 c=mix(uDark,uLit,light)+edge*uRim;
-        float fade=mix(smoothstep(8.,20.,distance(vWorld.xz,uEgo.xz)),1.,uOverview);
+        float fade=uAlpha*mix(max(uNear,smoothstep(8.,20.,distance(vWorld.xz,uEgo.xz))),1.,uOverview);
         if(fade<.015) discard;
         gl_FragColor=vec4(aerial(c,vWorld),fade);${endColor}
       }`
   });
   const result=new T.InstancedMesh(new T.BoxGeometry(),material,boxes.length);
+  result.renderOrder=6;   // after road users, so one standing behind a slab still shows through it
   const obj=new T.Object3D();
   boxes.forEach((box,i)=>{
     const [x,y,z]=box.center, [sx,sy,sz]=box.extent;
@@ -304,19 +353,22 @@ function architecture(boxes, tones, egoPosition) {
   return result;
 }
 
-function projectedPatch(color, solid = false) {
+function projectedPatch(color, solid = false, disc = false) {
   return new T.ShaderMaterial({
-    uniforms:{uColor:{value:color?.isColor?color:C(color)},uFresh:{value:1},uAlpha:{value:1},uStrength:{value:.57},uSelected:{value:0},uLastSeen:{value:0}},
+    uniforms:{uColor:{value:color?.isColor?color:C(color)},uFresh:{value:1},uAlpha:{value:1},uStrength:{value:.57},uSelected:{value:0},uLastSeen:{value:0},uBase:{value:1}},
     transparent:true, depthWrite:false,side:T.DoubleSide,
     vertexShader:`varying vec2 vUv;void main(){vUv=uv*2.-1.;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-    fragmentShader:`uniform vec3 uColor;uniform float uFresh,uAlpha,uStrength,uSelected,uLastSeen;varying vec2 vUv;
+    fragmentShader:`uniform vec3 uColor;uniform float uFresh,uAlpha,uStrength,uSelected,uLastSeen,uBase;varying vec2 vUv;
       void main() {
         float d=length(vUv);
-        ${solid ? 'float opacity=(1.-smoothstep(.38,1.,d))*uStrength;' : `
+        ${solid ? 'float opacity=(1.-smoothstep(.38,1.,d))*uStrength;' : disc ? `
+          float w=fwidth(d);
+          float opacity=(1.-smoothstep(.94-w,.94,d))*(.62+.3*smoothstep(.7,.9,d))*(.35+.65*uFresh)*uAlpha;
+          opacity=mix(opacity,1.,uSelected*step(.8,d)*step(d,.96));` : `
           float border=abs(length(max(abs(vUv)-vec2(.50,.34),0.))-.22);
           float footprint=(1.-smoothstep(.013,.036+.035*uSelected+fwidth(border),border));
           float dash=step(.27,fract((atan(vUv.y,vUv.x)+3.142)*3.18));
-          float opacity=footprint*mix(mix(.54*(.35+.65*uFresh),.9*dash,uLastSeen)*uAlpha,1.,uSelected);`}
+          float opacity=footprint*mix(mix(.54*(.35+.65*uFresh),.9*dash,uLastSeen)*uAlpha*uBase,1.,uSelected);`}
         gl_FragColor=vec4(mix(uColor,vec3(.1,.92,.75),uSelected),opacity);${endColor}
       }`
   });
@@ -512,15 +564,13 @@ export class PerceptionScene {
     this.measuredSignals=new SignalHeads(this.scene);
     // The planner supplies a new short preview each tick. Refill one ribbon so
     // video playback never has to compile a new material or allocate a GPU buffer.
-    const strip=Array.from({length:43},(_,i)=>[i,0,0]);
-    this.preview=new T.Mesh(surfaceGeometry([strip],1.22),pathMaterial(this.tones));
-    this.preview.frustumCulled=false;this.preview.renderOrder=1;this.preview.visible=false;
-    this.preview.material.uniforms.uOverview.value=.72;
-    this.preview.geometry.attributes.position.setUsage(T.DynamicDrawUsage);
-    this.preview.geometry.attributes.uv.setUsage(T.DynamicDrawUsage);
+    this.preview=band(this.tones,this.tones.pathNear,.72,43);
     this.previewSpan=0;this.scene.add(this.preview);
+    // The ground the car has covered, from its recorded positions. It is not something the driver produced.
+    this.driven=band(this.tones,this.tones.driven,.7,72);
+    this.drivenSpan=0;this.drivenLive=[];this.scene.add(this.driven);
     // A learned-driver frame also lists the paths its planner weighed and did not follow.
-    this.candidates=new CandidatePaths(this.scene);
+    this.candidates=new CandidatePaths(this.scene);this.candidateTone=new T.Color();
     this.layers={returns:true,tracks:true,path:true};
     this.tracks=new Map();
     // Which objects to draw, and where, is decided by the object memory from the recorded tracks.
@@ -593,10 +643,16 @@ export class PerceptionScene {
     this.curbs?.color.copy(this.tones.curb);
     this.renderer.toneMappingExposure=look.exposure;
     this.shadow.material.uniforms.uStrength.value=look.shadowOpacity;
+    this.paintBuildings();
     // Signals and track shapes carry their own materials, so build them again in the new colours.
     // What is remembered does not depend on the colours, so the memory is left alone.
     this.buildSignals();
     this.redraw();
+  }
+  paintBuildings(){
+    if(!this.buildings)return;
+    const uniforms=this.buildings.material.uniforms;
+    uniforms.uNear.value=this.look.wallNear??0;uniforms.uAlpha.value=this.look.wallAlpha??1;
   }
   // Draw the current frame again from scratch, after something it is drawn with has changed.
   redraw(){
@@ -676,6 +732,7 @@ export class PerceptionScene {
       if(boxes.length){
         this.buildings=architecture(boxes,this.tones,this.at);
         this.buildings.material.uniforms.uOverview.value=Number(this.view==='overview');
+        this.paintBuildings();
         this.map.add(this.buildings);
       }
       const crossings=Array.isArray(features?.crosswalks)?features.crosswalks:[];
@@ -785,26 +842,42 @@ export class PerceptionScene {
         const p=V(x,this.height(x,y),y);
         if(!waypoints.length||p.distanceToSquared(waypoints.at(-1))>.0001)waypoints.push(p);
       }
-      if(waypoints.length>1){
-        const {position,uv}=this.preview.geometry.attributes;
-        const samples=new T.CatmullRomCurve3(waypoints).getPoints(position.count/2-1);
-        for(let i=0;i<samples.length;i++){
-          const p=samples[i],a=samples[Math.max(0,i-1)],b=samples[Math.min(samples.length-1,i+1)];
-          const dx=b.x-a.x,dz=b.z-a.z,length=Math.hypot(dx,dz)||1;
-          this.previewSpan+=Math.hypot(p.x-a.x,p.z-a.z);
-          for(const [side,sign] of [[0,-1],[1,1]]){
-            position.setXYZ(i*2+side,p.x-sign*1.22*dz/length,p.y+.075,p.z+sign*1.22*dx/length);
-            uv.setXY(i*2+side,sign,this.previewSpan);
-          }
-        }
-        position.needsUpdate=true;uv.needsUpdate=true;
-      }
+      this.previewSpan=layBand(this.preview,waypoints,.075);
+      this.preview.material.uniforms.uSpan.value=this.previewSpan;
     }
+    this.showPaths();
+  }
+
+  // The band behind the car: its own recorded positions, newest first, back over the last stretch driven.
+  setDriven(x,z,reset) {
+    const points=[[x,z]];
+    let length=0;
+    const take=(px,pz)=>{
+      const [lx,lz]=points.at(-1), d=Math.hypot(px-lx,pz-lz);
+      if(d>25)return false;                       // the recording starts again somewhere else
+      if(d>=1){points.push([px,pz]);length+=d;}
+      return length<DRIVEN;
+    };
+    if(this.replayFrames){
+      for(let i=this.replayIndex-1,n=0;i>=0&&n<6000;i--,n++){
+        const ego=this.replayFrames[i].observer_map?.ego;
+        if(!coord(ego)||!take(ego[0],ego[1]))break;
+      }
+    }else{
+      if(reset)this.drivenLive.length=0;
+      const last=this.drivenLive.at(-1);
+      if(!last||Math.hypot(last[0]-x,last[1]-z)>=1)this.drivenLive.push([x,z]);
+      if(this.drivenLive.length>90)this.drivenLive.shift();
+      for(let i=this.drivenLive.length-1;i>=0;i--)if(!take(...this.drivenLive[i]))break;
+    }
+    this.drivenSpan=layBand(this.driven,points.map(([px,pz])=>V(px,this.height(px,pz),pz)),.06);
+    this.driven.material.uniforms.uSpan.value=Math.max(this.drivenSpan,DRIVEN*.6);
     this.showPaths();
   }
 
   showPaths() {
     this.preview.visible=this.layers.path&&this.previewSpan>0;
+    this.driven.visible=this.layers.path&&this.drivenSpan>0;
     this.candidates.group.visible=this.layers.path;
     if(this.path){
       this.path.visible=this.layers.path&&(this.view==='overview'||!this.previewSpan);
@@ -869,12 +942,15 @@ export class PerceptionScene {
     const group=new T.Group(), shape=buildRoadUser(label,this.look);
     group.add(shape.group);
     const color=this.look[TRACK_TONE[label]];
-    const foot=patch(group,1.30,1.55,projectedPatch(color),.034);
+    // On the night display a person or rider stands on a round disc, and a vehicle's outline is kept faint.
+    const disc=Boolean(this.look.disc)&&(label==='person'||TRACK_TONE[label]==='rider');
+    const foot=patch(group,1.30,1.55,projectedPatch(color,false,disc),.034);
+    foot.material.uniforms.uBase.value=this.look.outline??1;
     foot.renderOrder=1;
     const trail=makeTrail(color);
     trail.renderOrder=1;
     this.trackGroup.add(group,trail);
-    const track={id,label,group,foot,trail,materials:shape.materials,bodyPaint:shape.bodyPaint,history:[],from:V(),to:V(),fromAngle:0,toAngle:0,
+    const track={id,label,group,foot,trail,disc,materials:shape.materials,bodyPaint:shape.bodyPaint,history:[],from:V(),to:V(),fromAngle:0,toAngle:0,
       size:V(),fromSize:V(),toSize:V(),opacity:-1,fromOpacity:0,toOpacity:0};
     this.tracks.set(id,track);return track;
   }
@@ -908,7 +984,7 @@ export class PerceptionScene {
       this.frame=null;this.ego.visible=false;this.returnGroup.visible=false;this.localized=false;
       this.measuredSignals.update(null);
       if(this.map)this.map.visible=false;
-      this.setPath(null);this.setPreview(null);this.candidates.update([],()=>0);this.clearTracks();this.duration=0;this.memory.ctx=null;
+      this.setPath(null);this.setPreview(null);this.drivenSpan=0;this.drivenLive.length=0;this.candidates.update([],()=>0);this.clearTracks();this.duration=0;this.memory.ctx=null;
       this.dirty=true;return;
     }
     const previous=this.frame;
@@ -936,7 +1012,8 @@ export class PerceptionScene {
     }
     this.setPath(located?m.path:null);
     this.setPreview(located?frame.plan_xy:null);
-    this.candidates.setColor(this.tones.pathNear);
+    if(located)this.setDriven(x,z,reset);else{this.drivenSpan=0;this.showPaths();}
+    this.candidates.setColor(this.candidateTone.copy(this.tones.pathNear).lerp(WHITE,.35));
     this.candidates.update(located?candidatePaths(frame):[],(px,pz)=>this.height(px,pz));
     this.stationFrom=reset?this.station(x,z):(this.path?.material.uniforms.uStation.value||0);
     this.stationTo=this.station(x,z);
@@ -989,7 +1066,8 @@ export class PerceptionScene {
       track.fromSize.copy(track.group.scale);
       track.size.set(object.length,object.height,object.width);
       plausibleSize(label,track.size,track.toSize);
-      track.foot.scale.set(track.size.x/track.toSize.x,track.size.z/track.toSize.z,1);
+      if(track.disc)track.foot.scale.set(1.25/(1.30*track.toSize.x),1.25/(1.55*track.toSize.z),1);
+      else track.foot.scale.set(track.size.x/track.toSize.x,track.size.z/track.toSize.z,1);
       track.fromOpacity=track.opacity;track.toOpacity=object.opacity;
       if(fresh||object.turned)track.fromAngle=track.toAngle;
       if(fresh){
@@ -1047,19 +1125,19 @@ export class PerceptionScene {
         tr.previousLastSeen=tr.lastSeen;
         for(const material of tr.materials)material.opacity=opacity*(1-.86*tr.lastSeen);
         tr.foot.material.uniforms.uAlpha.value=opacity;
-        tr.trail.material.uniforms.uAlpha.value=opacity;
+        tr.trail.material.uniforms.uAlpha.value=opacity*(this.look.trail??1);
       }
     }
   }
   placeCamera(){
     const overview=this.view==='overview';
-    // Follow looks straight down the road from behind and above the vehicle, which sits low in the
-    // picture so most of it shows what lies ahead.
-    const vertical=overview?1.13:clamp(.36+this.pitch,.19,1.24);
+    // Follow looks down the road from well behind and above the vehicle, which sits small near the
+    // middle of the picture: the road ahead fills the upper half and the ground just covered the lower.
+    const vertical=overview?1.13:clamp(.52+this.pitch,.19,1.24);
     const bearing=(overview?Math.PI*.5:Math.PI)+this.orbit;
     const portrait=this.camera.aspect<.9;
-    const distance=(overview?74:portrait?27:22)*this.zoom;
-    const pivot=overview?0:portrait?7.2:7.0;
+    const distance=(overview?74:portrait?34:28)*this.zoom;
+    const pivot=overview?0:portrait?3:2;
     this.target.set(pivot,.6,0);
     this.offset.set(Math.cos(bearing)*Math.cos(vertical)*distance,Math.sin(vertical)*distance,
       Math.sin(bearing)*Math.cos(vertical)*distance);

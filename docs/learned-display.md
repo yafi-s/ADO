@@ -32,9 +32,10 @@ drives the course again with the traffic schedule and crossing delay the paired 
 |---|---|
 | Cars, trucks, pedestrians, cyclists and plain boxes | The list the eyes hand the planner on that tick, drawn as listed: place, heading, length and width. The detector network finds road users in the lidar and radar returns, and the eyes' tracker (hand-written, not a network) numbers and steadies them. The display adds nothing, holds nothing and turns nothing to fit a lane. A road user the eyes miss is missing, and one listed back to front is drawn back to front. |
 | Lit traffic-light heads | The lamp reader network's colour for that light, read from camera cut-outs of its mapped heads. The eyes keep a colour for 2 s after the last reading, and one colour lights every head of that light. A light with no colour stays unlit. The card counts lights, not heads. |
-| The wide path ribbon ahead of the car | The brain network's path that was followed on that tick (4 s ahead). |
-| Thin lines inside it, each ending in a dot | The other paths the brain weighed. They mostly run along the same line and differ in how far they get, so the dot marks where each would have the car after 4 s. A firmer line had more of the planner's confidence. |
-| Camera views, lidar and radar returns | What the car's sensors delivered on that tick (captured drives only). The lamp reader's cut-outs are outlined in the camera view. The screen keeps up to 800 lidar returns of each sweep (road surface and anything above 5 m left out), so the count in the sidebar is what is drawn, not what the scanner returned. |
+| The green band ahead of the car | The brain network's path that was followed on that tick (4 s ahead). |
+| The blue band behind the car | Given, not planned: the last 70 m the car actually covered, from its recorded positions. |
+| Pale thin lines inside the green band, each ending in a dot | The other paths the brain weighed. They mostly run along the same line and differ in how far they get, so the dot marks where each would have the car after 4 s. A firmer line had more of the planner's confidence. |
+| Camera views, lidar and radar returns | What the car's sensors delivered on that tick (captured drives only). The lidar and radar dots are switched off when the page opens; the Returns button (or R) shows them. The lamp reader's cut-outs are outlined in the camera view. The screen keeps up to 800 lidar returns of each sweep (road surface and anything above 5 m left out), so the count in the sidebar is what is drawn, not what the scanner returned. |
 | The car itself, the road, lanes, the route line, unlit signal heads and their poles | Given, not perceived: the car's position and heading are taken from the simulator, and the road, the route and where the signal heads hang come from the map. |
 | Speed, pedals, steering | Measured from the car. The pedals and steering come from a fixed path follower, not from a network. |
 | "Scenario" line and the encounter list | The course's own bookkeeping of which staged encounter is under way. The driver does not see it. |
@@ -42,6 +43,8 @@ drives the course again with the traffic schedule and crossing delay the paired 
 The "Learned driver" card at the top of the sidebar repeats this split on the page, shows what the two networks produced on the current frame, the course grade of the drive, and which models drove.
 
 Simulator ground truth of other road users is not drawn anywhere on the Drive page for these recordings.
+
+The night display is styled after the screen riders see in a Waymo car: a dark navy street seen from above and behind, other vehicles as pale-blue see-through shapes, people as cream figures on a round disc, cones in orange, buildings as dark see-through blocks. The style changes colours and the camera angle only. What is drawn, and where, is as the table says. Marked crossings are drawn the way this town paints them (two lines), not as zebra bars.
 
 Two things on the screen are stand-ins. The eyes name four kinds (vehicle, pedestrian, cyclist, object), so a vehicle gets the car, truck or bus symbol its listed length suggests. The eyes list no heights, so symbols have a usual height for their kind.
 
