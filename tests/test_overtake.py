@@ -134,8 +134,8 @@ class TacticalPassTests(unittest.TestCase):
         cases = [(archives / 'occupied.jsonl.gz', .3, 8.0),
                  (archives / 'clear.jsonl.gz', None, .5),
                  (archives / 'no-lead.jsonl.gz', None, None),
-                 (root / 'web/media/overtake-yield/telemetry.json', .3, 8.1),
-                 (root / 'web/media/overtake-clear/telemetry.json', None, .5)]
+                 (root / 'tests/fixtures/overtake-yield/telemetry.json', .3, 8.1),
+                 (root / 'tests/fixtures/overtake-clear/telemetry.json', None, .5)]
         for path, first_hold, first_commit in cases:
             with self.subTest(path=path.name, parent=path.parent.name):
                 if path.suffix == '.gz':

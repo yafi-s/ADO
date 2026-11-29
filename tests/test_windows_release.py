@@ -171,6 +171,38 @@ def benchmark_members(omit_trace=False):
     }.items()}
 
 
+def learned_recording():
+    """A two-frame learned drive with every file the release expects, and the catalogue rows that list it."""
+    media = release.LEARNED_MEDIA
+    directory = Path(media).name
+    agreement = b"Waymo Dataset License Agreement for Non-Commercial Use"
+    terms = ("Made using a model trained on the Waymo Open Dataset. Released under the Waymo Dataset License "
+             "Agreement for Non-Commercial Use, including Section 4. See WAYMO_DATASET_AGREEMENT.txt").encode()
+    models = dict(brain="planner", eyes="detector", lamps="reader")
+    events = [dict(kind="pedestrian", handled=True, violation=False), dict(kind="signal", handled=True, violation=False)]
+    grade = dict(passed=True, failure_reasons=[], outcome="complete", collisions=0, red_light_violations=0,
+                 yield_violations=0, encounters_handled=2, encounters=2, unhandled=[])
+    capture = dict(trial_id=directory, first_frame=7, last_frame=8, ticks=2, captured=True, map="Town03_Opt",
+                   perception_version=release.LEARNED_VERSION, cameras=list(release.LEARNED_CAMERAS), models=models,
+                   grade=grade, events=events, outcome="complete", duration_s=0.2, progress_m=2.0, route_length_m=2.0)
+    replay = [dict(frame=7 + index, video_index=index, run_id=directory, perception_version=release.LEARNED_VERSION,
+                   collision_count=0, red_light_violations=0, yield_violations=0) for index in range(2)]
+    entry = dict(label="Learned driver", path=directory, trial_id=directory, cohort="learned", map="Town03_Opt",
+                 cameras=list(release.LEARNED_CAMERAS), manifest=f"./media/{directory}/manifest.json",
+                 map_url=f"./media/{directory}/town.json", replay_url=f"./media/{directory}/replay.json.gz")
+    files = {"NOTICE.md": terms, "README.md": terms, "WAYMO_DATASET_AGREEMENT.txt": agreement,
+             "entry.json": json_bytes(entry), "manifest.json": json_bytes(capture), "town.json": b"{}",
+             "replay.json.gz": gzip.compress(json_bytes(replay)),
+             **{f"{camera}.mp4": camera.encode() for camera in release.LEARNED_CAMERAS}}
+    files["SHA256SUMS.txt"] = "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(files.items())).encode()
+    members = {f"{media}/{name}": data for name, data in files.items()}
+    members["waymo_training/WAYMO_DATASET_AGREEMENT.txt"] = agreement
+    listed = dict(trial_id=directory, recording_path=directory, models=models, models_included=False,
+                  notice_url=f"./media/{directory}/NOTICE.md", outcome="complete", duration_s=0.2, progress_m=2.0,
+                  route_length_m=2.0)
+    return members, dict(learned_drives=[listed]), [entry, dict(trial_id="city-maneuvers")]
+
+
 class WindowsReleaseTests(unittest.TestCase):
     def test_original_release_paths_unchanged(self):
         self.assertIs(release.release_paths("v0.1.0"), release.PACKAGE_PATHS)
@@ -193,6 +225,140 @@ class WindowsReleaseTests(unittest.TestCase):
         self.assertIn(f"{release.PACE_MEDIA}/{release.CONE_REVIEW}", release.required_files("v0.5.0"))
         with self.assertRaisesRegex(ValueError, "native 1080p --film-master"):
             release.build_release("unused", "v0.5.0", Path("unused"))
+
+    def test_learned_release_packages_the_source_and_one_recording(self):
+        self.assertFalse(release.learned_release("v0.7.0"))
+        self.assertTrue(release.learned_release("v0.8.0"))
+        self.assertIs(release.release_paths("v0.8.0"), release.LEARNED_PACKAGE_PATHS)
+        self.assertIs(release.required_files("v0.8.0"), release.LEARNED_REQUIRED)
+        self.assertNotIn("results", release.LEARNED_PACKAGE_PATHS)
+        self.assertIn(f"{release.LEARNED_MEDIA}/WAYMO_DATASET_AGREEMENT.txt", release.LEARNED_REQUIRED)
+        self.assertFalse(any(name.endswith(release.LEARNED_WEIGHTS) for name in release.LEARNED_REQUIRED))
+        with self.assertRaisesRegex(ValueError, "no chase master"):
+            release.build_release("unused", "v0.8.0", Path("unused"), Path("chase.mp4"))
+
+    def learned_package(self, tag="v0.8.0", **changes):
+        members, build, records = learned_recording()
+        url = f"{release.PUBLIC_REPO}/releases/download/{tag}"
+        build.update(status="evaluated", simulator=release.CITY_PRODUCER, checkpoints={}, runs=[], showcases=[],
+                     evidence=[dict(url=f"./media/{Path(release.LEARNED_MEDIA).name}/NOTICE.md")],
+                     release=dict(label=tag, url=f"{release.PUBLIC_REPO}/releases/tag/{tag}",
+                                  zip_url=f"{url}/ADO-{tag}-Windows.zip", sha256_url=f"{url}/SHA256SUMS.txt"))
+        build.update(changes.pop("build", {}))
+        members.update({name: b"source" for name in release.LEARNED_REQUIRED if name not in members})
+        members.update({"web/media/build.json": json_bytes(build),
+                        "web/media/viewer-catalog.json": json_bytes(changes.pop("records", records[:1]))})
+        members.update(changes.pop("extra", {}))
+        return members
+
+    def check_package(self, members, tag="v0.8.0"):
+        commit = "c" * 40
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / f"ADO-{tag}-Windows.zip"
+            write_fixture_zip(path, members, commit)
+            with patch.object(release, "verify_video"):
+                release.validate_learned_zip(path, set(members), commit, tag, Path(folder))
+
+    def test_learned_package_holds_no_other_recording_or_distributed_model(self):
+        self.check_package(self.learned_package())
+        for label, changes, message in (
+                ("old film", dict(extra={"web/media/city-maneuvers/chase.mp4": b"old"}), "other than the learned drive"),
+                ("results", dict(extra={"results/episodes.json": b"[]"}), "other than the learned drive"),
+                ("second row", dict(records=[learned_recording()[2][0], dict(trial_id="city-maneuvers")]),
+                 "viewer lists a recording other"),
+                ("old run", dict(build=dict(showcases=[dict(trial_id="city-maneuvers")])), "lists no earlier drive"),
+                ("checkpoint", dict(build=dict(checkpoints=dict(fusion=dict(sha256="0" * 64)))), "distributes no model"),
+                ("missing evidence", dict(build=dict(evidence=[dict(url="./media/removed/telemetry.json")])),
+                 "Missing published evidence"),
+                ("wrong tag", dict(build=dict(release=dict(label="v0.7.0"))), "do not match the ZIP or tag")):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
+                self.check_package(self.learned_package(**changes))
+
+    def test_learned_build_publishes_the_zip_with_its_checksum_and_commit(self):
+        commit, tag = "d" * 40, "v0.8.0"
+        members = self.learned_package()
+
+        def archive_release(path, revision, version, excluded=()):
+            write_fixture_zip(path, members, revision)
+
+        with TemporaryDirectory() as folder, \
+                patch.multiple(release, archive_release=archive_release), \
+                patch.object(release, "verify_video"), \
+                patch.object(release, "resolve_commit", return_value=commit), \
+                patch.object(release, "package_inventory", return_value=set(members)):
+            final, built, digest = release.build_release(commit, tag, Path(folder) / "published")
+            self.assertEqual((final.name, built), ("ADO-v0.8.0-Windows.zip", commit))
+            self.assertEqual(sorted(item.name for item in final.parent.iterdir()),
+                             ["ADO-v0.8.0-Windows.zip", "SHA256SUMS.txt", "release-metadata.json"])
+            self.assertEqual((final.parent / "SHA256SUMS.txt").read_text(),
+                             f"{sha256(final.read_bytes())}  {final.name}\n")
+            metadata = json.loads((final.parent / "release-metadata.json").read_bytes())
+            self.assertEqual((metadata["commit"], metadata["sha256"], metadata["models_included"]),
+                             (commit, digest, False))
+
+    def check_learned(self, members, build, records, verify_video=None):
+        with TemporaryDirectory() as folder, fixture_zip(members) as archive:
+            with patch.object(release, "verify_video") as probe:
+                release.verify_learned_recording(archive, set(members), build, records, Path(folder))
+            return probe
+
+    def test_learned_recording_is_the_default_drive_with_five_verified_films(self):
+        members, build, records = learned_recording()
+        probe = self.check_learned(members, build, records)
+        self.assertEqual([call.args[1:3] for call in probe.call_args_list],
+                         [(f"{release.LEARNED_MEDIA}/{camera}.mp4", 2) for camera in release.LEARNED_CAMERAS])
+        with self.assertRaisesRegex(ValueError, "not the default recording"):
+            self.check_learned(members, build, records[::-1])
+        with self.assertRaisesRegex(ValueError, "Builds & logs lists a different learned drive"):
+            self.check_learned(members, dict(learned_drives=[dict(build["learned_drives"][0], models_included=True)]),
+                               records)
+
+    def test_learned_recording_travels_with_the_waymo_terms_and_without_trained_models(self):
+        members, build, records = learned_recording()
+        media = release.LEARNED_MEDIA
+        with self.assertRaisesRegex(ValueError, "different copy of the Waymo agreement"):
+            self.check_learned({**members, "waymo_training/WAYMO_DATASET_AGREEMENT.txt": b"another text"}, build, records)
+        with self.assertRaisesRegex(ValueError, "checksum coverage is incomplete"):
+            self.check_learned({**members, f"{media}/extra.mp4": b"unlisted"}, build, records)
+        with self.assertRaisesRegex(ValueError, "Wrong SHA-256"):
+            self.check_learned({**members, f"{media}/NOTICE.md": b"no terms here"}, build, records)
+        for weights in ("ado/brain/brain.onnx", "ado/eyes/eyes.pt", f"{media}/brain.onnx"):
+            with self.subTest(weights=weights), self.assertRaisesRegex(ValueError, "stay outside the package"):
+                extra = {**members, weights: b"trained"}
+                if weights.startswith(media):
+                    lines = members[f"{media}/SHA256SUMS.txt"] + f"{sha256(b'trained')}  brain.onnx\n".encode()
+                    extra[f"{media}/SHA256SUMS.txt"] = lines
+                self.check_learned(extra, build, records)
+
+    def test_learned_recording_must_have_passed_and_match_its_frames(self):
+        media = release.LEARNED_MEDIA
+
+        def changed(update_capture=None, update_replay=None):
+            members, build, records = learned_recording()
+            capture = json.loads(members[f"{media}/manifest.json"])
+            replay = json.loads(gzip.decompress(members[f"{media}/replay.json.gz"]))
+            if update_capture:
+                update_capture(capture)
+            if update_replay:
+                update_replay(replay)
+            members[f"{media}/manifest.json"] = json_bytes(capture)
+            members[f"{media}/replay.json.gz"] = gzip.compress(json_bytes(replay))
+            names = sorted(name for name in members if name.startswith(f"{media}/") and not name.endswith("SUMS.txt"))
+            members[f"{media}/SHA256SUMS.txt"] = "".join(
+                f"{sha256(members[name])}  {Path(name).name}\n" for name in names).encode()
+            return members, build, records
+
+        for label, edit in (("collision", lambda capture: capture["grade"].update(collisions=1)),
+                            ("unhandled", lambda capture: capture["events"][1].update(handled=False)),
+                            ("not captured", lambda capture: capture.update(captured=False)),
+                            ("failed", lambda capture: capture["grade"].update(passed=False))):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "passed the course"):
+                self.check_learned(*changed(update_capture=edit))
+        for label, edit in (("missing frame", lambda replay: replay.pop()),
+                            ("collision frame", lambda replay: replay[1].update(collision_count=1)),
+                            ("other drive", lambda replay: replay[0].update(run_id="city-maneuvers"))):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "frames differ from its grade"):
+                self.check_learned(*changed(update_replay=edit))
 
     @patch.object(release, "verify_video")
     def test_city_film_accepts_truthful_outcomes(self, verify_video):

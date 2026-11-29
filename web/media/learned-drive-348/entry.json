@@ -1,0 +1,17 @@
+{
+ "label": "Learned driver \u00b7 seed 348",
+ "path": "learned-drive-348",
+ "cameras": [
+  "front",
+  "left",
+  "right",
+  "rear_left",
+  "rear_right"
+ ],
+ "trial_id": "learned-drive-348",
+ "manifest": "./media/learned-drive-348/manifest.json",
+ "cohort": "learned",
+ "map_url": "./media/learned-drive-348/town.json",
+ "map": "Town03_Opt",
+ "replay_url": "./media/learned-drive-348/replay.json.gz"
+}

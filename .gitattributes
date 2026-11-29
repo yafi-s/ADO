@@ -8,3 +8,6 @@ web/media/** -text
 # Keep generated frame data collapsed in drive reviews.
 web/media/**/telemetry.json linguist-generated=true
 web/media/**/replay.json linguist-generated=true
+
+# Recorded streams the unit tests replay, kept byte for byte.
+tests/fixtures/** -text

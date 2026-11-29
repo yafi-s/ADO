@@ -211,6 +211,21 @@ class PagesFilmTests(unittest.TestCase):
             self.assertEqual((folder / "chase.mp4").read_bytes(), self.master)
             self.assertTrue((folder / "replay-pack.json.gz").is_file())
 
+    def test_learned_release_has_no_city_film_to_stage_and_must_fit_as_committed(self):
+        recording = self.web / "media/learned-drive-348/front.mp4"
+        recording.parent.mkdir(parents=True)
+        recording.write_bytes(b"the learned driver's own camera" * 500)
+        build = self.web / "media/build.json"
+        pages.write_json(build, {"release": {"label": "v0.8.0"}, "showcases": []})
+        before = {path: path.read_bytes() for path in (recording, build)}
+        with patch.object(pages, "urlopen") as request:
+            pages.prepare(self.web, archive_revision="f" * 40)
+        request.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        with patch.object(pages, "SITE_LIMIT", pages.site_size(self.web) - 1), \
+                self.assertRaisesRegex(ValueError, "already exceeds"):
+            pages.prepare(self.web)
+
     def test_city_maneuvers_preserves_comparison_and_native_dimensions_under_budget_pressure(self):
         records = []
         for tag in ("v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0"):
