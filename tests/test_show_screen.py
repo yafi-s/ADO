@@ -290,6 +290,25 @@ class Server(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_a_recording_that_is_also_published_is_listed_once(self):
+        published = json.loads((ROOT / "web" / serve.CATALOGUE).read_text(encoding="utf8"))
+        row = next((row for row in published if row.get("cohort") == "learned"), None)
+        if row is None:
+            self.skipTest("no learned drive is published in web/media")
+        with tempfile.TemporaryDirectory() as folder:
+            recording = Path(folder) / row["path"]
+            recording.mkdir()
+            (recording / "replay.json.gz").write_bytes(gzip.compress(b"[]"))
+            (recording / "entry.json").write_text(json.dumps(row))
+            found = serve.recordings([folder])
+            listed = [entry["path"] for entry in serve.catalogue(found)]
+            self.assertEqual(listed.count(row["path"]), 1)
+            self.assertEqual(serve.resolve(f"/media/{row['path']}/replay.json.gz", found), recording / "replay.json.gz")
+            # Its notice exists only beside the published copy and is still answered.
+            self.assertEqual(serve.resolve(f"/media/{row['path']}/NOTICE.md", found),
+                             ROOT / "web/media" / row["path"] / "NOTICE.md")
+            self.assertIsNone(serve.resolve(f"/media/{row['path']}/../../index.html", found))
+
     def test_recordings_are_not_written_into_the_repository(self):
         with self.assertRaises(ValueError):
             build.build(ROOT / "nowhere", ROOT / "web/media/learned")

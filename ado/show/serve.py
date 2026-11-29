@@ -61,6 +61,8 @@ def resolve(path, found):
     else:
         base, rest = WEB, parts or ["index.html"]
     target = base.joinpath(*rest)
+    if not target.is_file() and base is not WEB:    # a published recording keeps its notice and licence in web/media
+        target = WEB.joinpath(*parts)
     return target if target.is_file() else None
 
 

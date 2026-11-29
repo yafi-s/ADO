@@ -31,7 +31,8 @@ const cameraLabels = {
   chase: 'Chase camera', front: 'Front camera', infrared: 'Thermal proxy',
   left: 'Left camera', right: 'Right camera', rear_left: 'Rear left camera', rear_right: 'Rear right camera'
 };
-const policyLabels = {fusion: 'Learned multisensor', camera: 'Learned vision'};
+const policyLabels = {fusion: 'Learned multisensor', camera: 'Learned vision',
+  'ado-brain-eyes': 'Learned driver: eyes and brain networks'};
 const delayScenarios = new Set(['trip', 'pedestrian', 'occluded']);
 const terminalStates = new Set(['complete', 'error']);
 const recordings = new Map();
@@ -139,7 +140,10 @@ function renderDetections() {
   overlay.hidden = !show;
   ui['front-note'].hidden = !show;
   if (!show) return;
-  setText('front-note', `Object detections from the ${selectedCamera.replaceAll('_',' ')} RGB camera.`);
+  // A learned drive has no camera detector: its boxes are the cut-outs of mapped signal heads the lamp reader was shown.
+  setText('front-note', renderedFrame?.perception_version === 'learned-v1'
+    ? `Traffic-light cut-outs the lamp reader network was shown on the ${selectedCamera.replaceAll('_',' ')} camera, with the colour it read.`
+    : `Object detections from the ${selectedCamera.replaceAll('_',' ')} RGB camera.`);
   const viewWidth = ui.viewport.clientWidth;
   const viewHeight = ui.viewport.clientHeight;
   const scale = Math.min(viewWidth / width, viewHeight / height);

@@ -330,6 +330,8 @@
 .learned-now dd { margin: 0; font-size: 13.5px; color: var(--ink); font-variant-numeric: tabular-nums; }
 .learned-notes { margin-top: 10px !important; padding-top: 8px !important; border-top: 1px solid var(--line); color: var(--ink-3) !important; }
 #learned-models { margin-top: 8px; font-size: 12px; }
+.learned-notice { margin: 10px 0 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; line-height: 1.4; color: var(--ink-2); }
+.learned-notice a { color: var(--ink); text-decoration: underline; }
 
 .tracks { list-style: none; margin: 0; padding: 0; }
 .tracks-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }

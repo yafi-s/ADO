@@ -577,11 +577,12 @@ function fillList(id, items) {
 function renderLearned(frame) {
   const summary = state.source === 'recorded' ? learnedSummary(frame) : null;
   show('learned', Boolean(summary));
-  // The status bar's build label names the published v0.7 release, which did not make this drive.
-  document.querySelector('.build-group').hidden = Boolean(summary);
   text('sensing-title', summary ? 'Road users listed by the eyes' : 'Sensor tracks');
   if (!summary) return;
   const manifest = state.learned ?? {};
+  // The licence sentence and its link show only where the recording carries its notice file (the published ones do).
+  show('learned-licence', Boolean(state.learnedNotice));
+  if (state.learnedNotice) $('learned-notice-link').setAttribute('href', state.learnedNotice);
   const lights = Object.entries(summary.colours).map(([colour, count]) => `${count} ${colour}`).join(', ');
   text('learned-eyes', `${summary.roadUsers} road ${summary.roadUsers === 1 ? 'user' : 'users'} · ` +
     (summary.lights ? `lights read: ${lights}` : 'no light read'));
@@ -609,6 +610,11 @@ async function loadLearnedManifest(entry, signal) {
     const manifest = await getJson(entry.manifest, {signal});
     if (signal.aborted || manifest.trial_id !== entry.trial_id) return;
     state.learned = manifest;
+    renderLearned(state.frame);
+    const notice = entry.manifest.replace(/manifest\.json$/i, 'NOTICE.md');
+    const found = await fetch(notice, {method: 'HEAD', signal}).then(answer => answer.ok, () => false);
+    if (signal.aborted || !found) return;
+    state.learnedNotice = notice;
     renderLearned(state.frame);
   } catch (error) {
     if (!signal.aborted) console.error(error);
@@ -1506,6 +1512,7 @@ function beginSource(source) {
   state.replay = null;
   state.training = null;
   state.learned = null;
+  state.learnedNotice = null;
   state.dir = '';
   state.cameras = [];
   state.camera = null;

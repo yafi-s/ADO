@@ -4,13 +4,15 @@ The Drive page can play a City Maneuvers drive made by the learned two-network d
 
 ## Run it
 
-Recordings of the learned driver stay outside the repository, under `A:\ADO-Private-Research\show`. Three commands, all from the repository root with `.venv-city`:
+One recording is published with the site: `web/media/learned-drive-348` (planner v10m-third, detector e8-long-grid, lamp reader l7, seed 348). It is the first row of `web/media/viewer-catalog.json`, so the public Drive page opens on it, and it needs no server beyond plain static files. The planner was trained on the Waymo Open Dataset, so the recording carries `NOTICE.md` and a copy of the Waymo Dataset License Agreement for Non-Commercial Use in its folder, and the "Learned driver" card shows that sentence with a link to the notice. The Console, Map and frame inspector pages play it too; the Console outlines the traffic-light cut-outs the lamp reader was shown, since this driver has no camera object detector.
+
+Every other recording of the learned driver, the drives they are built from and the trained model files stay outside the repository, under `A:\ADO-Private-Research\show`. The commands below build and play those. A recording is copied into `web/media` by hand, with its notice and licence files, only when it is to be published. Three commands, all from the repository root with `.venv-city`:
 
 ```
 .venv-city\Scripts\python.exe -m ado.show serve
 ```
 
-opens the Drive page in the browser on the newest built recording (http://127.0.0.1:8760, this computer only). Other recordings are in the Run list at the top, ahead of the v0.7 drives. Ctrl+C stops it. A recording built while it runs appears in the Run list after reloading the page. If the port is already taken by a server started earlier, it says so instead of starting a second one.
+opens the Drive page in the browser on the newest built recording (http://127.0.0.1:8760, this computer only). Other recordings are in the Run list at the top, ahead of the v0.7 drives. A recording that is both in the private folder and published in `web/media` is listed once, from the private folder. Ctrl+C stops it. A recording built while it runs appears in the Run list after reloading the page. If the port is already taken by a server started earlier, it says so instead of starting a second one.
 
 ```
 .venv-city\Scripts\python.exe -m ado.show build A:\ADO-Private-Research\eyes\drives\<drive folder>
