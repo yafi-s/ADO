@@ -133,6 +133,12 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
             if source.is_file():
                 encode(source, out / f"{camera}.mp4", len(rows))
                 cameras.append(camera)
+    chase_film = None
+    if captured and (capture / "chase.mjpeg").is_file():
+        # The chase camera is for a film only: it is not one of the car's views, so the page does not list it.
+        from . import chase
+        from .roam import CHASE
+        chase_film = chase.film(capture / "chase.mjpeg", out / "chase.mp4", ticks, trace, header["offset"], CHASE)
     models = summary.get("models", {})
     label = f"Learned driver · seed {header.get('seed', summary.get('seed'))}"
     if roam:
@@ -149,6 +155,7 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
                     progress_m=summary.get("progress_m"), route_length_m=summary.get("route_length_m"),
                     events=screen.hazard_events(summary.get("hazards", [])) if roam else summary.get("events", []),
                     roam=roam, score=summary.get("score"), hazards=summary.get("hazards"),
+                    staged=summary.get("staged"), traffic=summary.get("traffic"), chase_film=chase_film,
                     seed=header.get("seed"), schedule=header.get("schedule"),
                     map=header["map"], cameras=cameras, ticks=len(rows), captured=captured, plan_check=check)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf8")
