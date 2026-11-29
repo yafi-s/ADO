@@ -59,8 +59,10 @@ def _count(points, edges, out):
     level = np.searchsorted(np.asarray(edges, np.float32), points[:, 2], side="right") - 1
     keep = (row >= 0) & (row < ROWS) & (column >= 0) & (column < COLUMNS) & (level >= 0) & (level < slices)
     flat = (level[keep] * ROWS + row[keep]) * COLUMNS + column[keep]
-    counts = np.bincount(flat, minlength=slices * ROWS * COLUMNS).reshape(slices, ROWS, COLUMNS)
-    out += np.minimum(counts, FULL).astype(np.float32) / FULL
+    # Only the cells that got a point are touched: a sweep fills a few per cent of the grid, and counting into
+    # every cell of it cost more than everything else done to build one example.
+    cells, counts = np.unique(flat, return_counts=True)
+    out.reshape(-1)[cells] += np.minimum(counts, FULL).astype(np.float32) / np.float32(FULL)
 
 
 def off_ego(points, half_length, half_width, margin=0.35):
