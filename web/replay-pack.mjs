@@ -35,11 +35,18 @@ async function fetchCompressedReplay(url, signal) {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener('abort', cancel, {once: true});
-  const timer = setTimeout(cancel, 30000);
+  // Give up after 30 s without any data, not 30 s in all: a large replay on a slow line keeps arriving for longer.
+  let timer = setTimeout(cancel, 30000);
+  const alive = new TransformStream({transform(chunk, out) {
+    clearTimeout(timer);
+    timer = setTimeout(cancel, 30000);
+    out.enqueue(chunk);
+  }});
   try {
     const response = await fetch(parsed, {cache: 'no-cache', signal: controller.signal, redirect: 'error'});
     if (!response.ok || !response.body) return null;
-    const stream = response.body.pipeThrough(new DecompressionStream('gzip'), {signal: controller.signal});
+    const stream = response.body.pipeThrough(alive, {signal: controller.signal})
+      .pipeThrough(new DecompressionStream('gzip'), {signal: controller.signal});
     return await new Response(stream).json();
   } finally {
     clearTimeout(timer);

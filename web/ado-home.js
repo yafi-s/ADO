@@ -612,7 +612,7 @@ async function loadLearnedManifest(entry, signal) {
     state.learned = manifest;
     renderLearned(state.frame);
     const notice = entry.manifest.replace(/manifest\.json$/i, 'NOTICE.md');
-    const found = await fetch(notice, {method: 'HEAD', signal}).then(answer => answer.ok, () => false);
+    const found = await fetch(notice, {signal}).then(answer => answer.ok, () => false);
     if (signal.aborted || !found) return;
     state.learnedNotice = notice;
     renderLearned(state.frame);

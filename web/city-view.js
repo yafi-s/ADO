@@ -278,7 +278,7 @@ class CityScene {
     if (this.car) this.ego.remove(this.car);
     this.car = null;
     this.marker.visible = true;
-    issue('model-issue', 'Loading vehicle designâ€¦');
+    issue('model-issue', 'Loading vehicle design…');
     try {
       if (!this.models.has(name)) {
         const pending = new T.GLTFLoader().loadAsync('./vehicle-assets/' + name + '.glb').then(({scene}) => {
@@ -462,17 +462,17 @@ function controls() {
   el('play').setAttribute('aria-label', playing ? 'Pause recording' : 'Play recording');
   el('seek').max = ready ? recording.end : 1;
   el('seek').value = ready ? position : 0;
-  el('end').textContent = ready ? fmtTime(recording.end) : 'â€“:â€“â€“';
+  el('end').textContent = ready ? fmtTime(recording.end) : '–:––';
   if (ready) el('clock').textContent = fmtTime(position);
 }
 function display(frame) {
   scene?.show(frame);
   el('map').textContent = frame?.map?.split('/').pop() || 'CARLA';
-  el('frame').textContent = finite(frame?.frame) ? frame.frame : 'â€”';
-  el('speed').textContent = finite(frame?.speed_mps) ? (frame.speed_mps * 3.6).toFixed(1) : 'â€”';
-  el('progress').textContent = finite(frame?.progress_m) ? frame.progress_m.toFixed(1) : 'â€”';
+  el('frame').textContent = finite(frame?.frame) ? frame.frame : '—';
+  el('speed').textContent = finite(frame?.speed_mps) ? (frame.speed_mps * 3.6).toFixed(1) : '—';
+  el('progress').textContent = finite(frame?.progress_m) ? frame.progress_m.toFixed(1) : '—';
   el('length').textContent = finite(frame?.route_length_m) ? '/ ' + Math.round(frame.route_length_m) + ' m' : 'm';
-  el('steer').textContent = finite(frame?.steer) ? Math.round(frame.steer * 100) : 'â€”';
+  el('steer').textContent = finite(frame?.steer) ? Math.round(frame.steer * 100) : '—';
   issue('data-issue', frame && !point(frame.observer_map?.ego, 3) ? 'This frame has no recorded vehicle pose.' : '');
 }
 function resetDrive() {
@@ -520,7 +520,7 @@ async function startRecording() {
   const {signal} = replayRequest;
   setMode('recorded', 'Recorded');
   resetDrive();
-  issue('data-issue', 'Loading recorded driveâ€¦');
+  issue('data-issue', 'Loading recorded drive…');
   try {
     if (!catalog.length) {
       const [base, viewer] = await Promise.allSettled([
@@ -581,10 +581,10 @@ async function monitor(serial, signal) {
         activeLiveId = frame.run_id;
       }
       display(frame);
-      el('clock').textContent = finite(frame.sim_time) ? fmtTime(frame.sim_time) : 'â€“:â€“â€“';
+      el('clock').textContent = finite(frame.sim_time) ? fmtTime(frame.sim_time) : '–:––';
       fallbackStarted = false;
     } else if (mode === 'live' && ++misses < 3 && (!status || status.state === 'running')) {
-      issue('data-issue', 'Waiting for live telemetryâ€¦');
+      issue('data-issue', 'Waiting for live telemetry…');
     } else if (!fallbackStarted) {
       fallbackStarted = true;
       void startRecording();
