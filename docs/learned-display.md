@@ -1,0 +1,55 @@
+# The learned driver on the in-car display
+
+The Drive page can play a City Maneuvers drive made by the learned two-network driver: the "eyes" (lidar and radar detector, tracker and traffic-light lamp reader, `ado/eyes`) feeding the "brain" (planner, `ado/brain`). The page is the same one that plays v0.7 recordings. What it draws for such a drive comes from the networks, and it says so.
+
+## Run it
+
+Recordings of the learned driver stay outside the repository, under `A:\ADO-Private-Research\show`. Three commands, all from the repository root with `.venv-city`:
+
+```
+.venv-city\Scripts\python.exe -m ado.show serve
+```
+
+opens the Drive page in the browser on the newest built recording (http://127.0.0.1:8760, this computer only). Other recordings are in the Run list at the top, ahead of the v0.7 drives. Ctrl+C stops it.
+
+```
+.venv-city\Scripts\python.exe -m ado.show build A:\ADO-Private-Research\eyes\drives\<drive folder>
+```
+
+makes a finished paired drive playable. It needs no simulator and takes about half a minute. A drive made by `ado.eyes.drive` has no camera footage and no lidar returns, and the screen says so.
+
+```
+.venv-city\Scripts\python.exe -m ado.show capture --brain <brain.onnx> --eyes <eyes.onnx> --lamps <lamps.onnx> --seed 343 --speed-drag --near-in-bends --stop-where-planned
+```
+
+drives the course again and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about half an hour, and should only run while the PC is free.
+
+## What is on the screen
+
+| On the screen | Where it comes from |
+|---|---|
+| Cars, trucks, pedestrians, cyclists and plain boxes | The eyes network's own list of that tick, drawn as listed: place, heading, length and width. Nothing is added, held or turned to fit a lane. A road user the eyes miss is missing, and one listed back to front is drawn back to front. |
+| Lit traffic-light heads | The lamp reader's colour for that light, read from camera cut-outs of the mapped heads. A head it has not read stays unlit. |
+| The wide path ribbon ahead of the car | The brain network's path that was followed on that tick (4 s ahead). |
+| Thin lines beside it | The other paths the brain weighed. A firmer line had more of its confidence. |
+| Camera views, lidar and radar returns | What the car's sensors delivered on that tick (captured drives only). The lamp reader's cut-outs are outlined in the camera view. |
+| The car itself, the road, lanes, the route line, unlit signal heads and their poles | Given, not perceived: the car's position and heading are taken from the simulator, and the road, the route and where the signal heads hang come from the map. |
+| Speed, pedals, steering | Measured from the car. The pedals and steering come from a fixed path follower, not from a network. |
+| "Scenario" line and the encounter list | The course's own bookkeeping of which staged encounter is under way. The driver does not see it. |
+
+The "Learned driver" card at the top of the sidebar repeats this split on the page, shows what the two networks produced on the current frame, the course grade of the drive, and which models drove.
+
+Simulator ground truth of other road users is not drawn anywhere on the Drive page for these recordings.
+
+Two things on the screen are stand-ins. The eyes name four kinds (vehicle, pedestrian, cyclist, object), so a vehicle gets the car, truck or bus symbol its listed length suggests. The eyes list no heights, so symbols have a usual height for their kind.
+
+For a drive that was not captured, three things are filled in afterwards and the card lists them: the planned paths are worked out again by running the planner on the saved list (the build refuses the drive unless they match what the drive noted on every tick), road-user numbers are given by following each one from tick to tick, and the signal heads are placed from the light table of another drive on the same map.
+
+## How it is put together
+
+- `ado/show/screen.py` writes one display frame per tick, marked `perception_version: "learned-v1"`.
+- `ado/show/build.py` joins a drive's files into `replay.json.gz`, `manifest.json`, `entry.json`, `town.json` and the camera films.
+- `ado/show/capture.py` runs the paired drive with the pictures, returns, tracker numbers, lamp cut-outs and all candidate paths kept. It swaps three classes of `ado.eyes` and `ado.brain` at run time for subclasses that remember what passes through them; their code is not edited.
+- `ado/show/serve.py` serves `web/` as it is and answers `/media/<recording>/…` from the private folder.
+- `web/learned-drive.mjs` hands the eyes' list to the scene as listed, bypassing the memory in `web/object-memory.mjs` that steadies v0.7's tracker. `web/learned-paths.js` draws the candidate paths. The card is in `web/index.html` and `web/ado-home.js`.
+- Tests: `tests/test_show_screen.py` and `tests/test_learned_drive.mjs`.

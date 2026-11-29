@@ -14,6 +14,7 @@
 // Every position comes from a recorded measurement. Nothing here reads the simulator's actors.
 // It is plain data in, plain data out, so it runs in the page and under Node.
 
+import {isLearned, learnedObjects} from './learned-drive.mjs';
 const finite = Number.isFinite;
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const rad = Math.PI / 180;
@@ -797,6 +798,8 @@ function distinctVehicles(drawn,state,ctx){
 // `deps.laneDistance(x, z)` gives the metres from a world point to the nearest lane centre.
 export function advance(state, ctx, deps = {}) {
   const {frame, t, x: ex, z: ez, degrees, located} = ctx;
+  // The learned driver's eyes hand over a finished list. It is drawn as listed, with no memory of this page's own.
+  if (isLearned(frame)) return learnedObjects(ctx, deps);
   if (ctx.reset) {
     state.objects.clear(); state.ids.clear(); state.images.clear(); state.uncertainCars.clear(); state.warm = 0;
   }

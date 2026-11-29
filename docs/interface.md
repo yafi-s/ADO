@@ -38,6 +38,10 @@ The surround rider display checks vehicle motion against recorded radar rays aft
 
 The public site reads recorded evidence. A local session reads the live simulator. The camera inset, graph and controls share the original recorded frame numbers and simulation times. The Builds & Logs page identifies the source revision and checkpoint and exposes the control trace behind each published drive. The driving benchmark, development recordings and higher-quality showcase runs have separate labels.
 
+## Drives by the learned driver
+
+The same Drive page plays a drive made by the learned two-network driver. Its road users are the eyes network's own list drawn as listed, its lit signal heads are the lamp reader's readings, and its path ribbon is the planner's chosen path with the other candidates beside it. The car's own position and the road map are given to that driver, not perceived, and the page says so. `python -m ado.show serve` opens it. [How to run it and what each thing on the screen comes from](learned-display.md)
+
 ## Inspect one exposure
 
 A link with a native frame number opens the rider display paused on its synchronized camera exposure. A source ID selects the corresponding measured object. For example, in the earlier Urban Pace film, the front camera and roof lidar support a lead car at 49.83 m. Open the link to see it highlighted, then use the frame inspector to step forward. The speed instruments show measured speed, the driving policy's request and the current posted limit when those values were recorded. [Selected lead car](https://yafi-s.github.io/ADO/?run=urban-pace&frame=3452&track=106&camera=front)

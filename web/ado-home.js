@@ -9,6 +9,7 @@ import {loadReplay} from './replay-pack.mjs';
 import {barrierName,barrierReviewer} from './barrier-review.mjs';
 import {coneReviewer} from './cone-observations.mjs';
 import {cornerReturns, lidarCount} from './sensor-returns.mjs';
+import {learnedSummary} from './learned-drive.mjs';
 import {bicycleAssociations,RIDER_HISTORY_FRAMES} from './rider-association.mjs';
 import {bearingObservations, cameraBoxes, cameraLamp, frontBearingCue, inspectionCamera, measuredHeads, LAMP_COLOURS, MAX_CAMERA_HOLD_S} from './lamp-observations.mjs';
 
@@ -22,10 +23,11 @@ const POLICY_LABELS = {
   'ado-city-maneuvers-v1': 'ADO city maneuvers',
   'ado-city-progress-v1': 'ADO city progress', 'ado-city-clearance-v1': 'ADO city clearance', 'ado-city-pace-v1': 'ADO urban pace',
   'ado-city-cruise-v1': 'ADO urban cruise', 'ado-city-policy-v1': 'ADO city driver', 'ado-behavior-v2': 'ADO behavior v2',
+  'ado-brain-eyes': 'Learned driver: eyes and brain networks',
   demonstrator: 'Training instructor', teacher: 'Training instructor'
 };
 const OUTCOME_LABELS = {complete: 'Route complete', red_light: 'Red-light violation'};
-const SOURCE_LABELS = {rgb: 'Camera', lidar: 'LiDAR', radar: 'Radar'};
+const SOURCE_LABELS = {rgb: 'Camera', lidar: 'LiDAR', radar: 'Radar', eyes: 'Listed by the eyes network'};
 const VEHICLE_LABELS = new Set(['car', 'truck', 'bus']);
 const ROAD_USER_LABELS = new Set(['person', 'pedestrian', 'bicycle', 'motorcycle']);
 const LAYER_TITLES = {path: 'Planned path (P)', tracks: 'Tracked objects (T)', returns: 'LiDAR and radar returns (R)'};
@@ -63,6 +65,7 @@ const state = {
   lastEntry: null,
   run: null,
   training: null,        // {subject, policy, logUrl}
+  learned: null,         // manifest of a learned-driver recording: what is perceived, what is given
   replay: null,          // {kind, frames, times, end, uniform}
   dir: '',
   liveRun: undefined,
@@ -560,7 +563,60 @@ function trackRow(row, existing) {
   return item;
 }
 
+// A drive by the learned driver: the eyes network's list and the brain network's plan on this frame,
+// and a standing statement of what the networks produced and what they were handed.
+function fillList(id, items) {
+  const list = $(id), rows = Array.isArray(items) ? items.filter(item => typeof item === 'string' && item) : [];
+  if (list.dataset.items !== JSON.stringify(rows)) {
+    list.dataset.items = JSON.stringify(rows);
+    list.replaceChildren(...rows.map(item => Object.assign(document.createElement('li'), {textContent: item})));
+  }
+  list.hidden = !rows.length;
+}
+
+function renderLearned(frame) {
+  const summary = state.source === 'recorded' ? learnedSummary(frame) : null;
+  show('learned', Boolean(summary));
+  // The status bar's build label names the published v0.7 release, which did not make this drive.
+  document.querySelector('.build-group').hidden = Boolean(summary);
+  text('sensing-title', summary ? 'Road users listed by the eyes' : 'Sensor tracks');
+  if (!summary) return;
+  const manifest = state.learned ?? {};
+  const lights = Object.entries(summary.colours).map(([colour, count]) => `${count} ${colour}`).join(', ');
+  text('learned-eyes', `${summary.roadUsers} road ${summary.roadUsers === 1 ? 'user' : 'users'} · ` +
+    (summary.lightHeads ? `light heads read: ${lights}` : 'no light read'));
+  const others = summary.candidates.length;
+  text('learned-brain', summary.confidence == null ? 'No plan recorded on this frame' :
+    `Follows a path it gives ${percent.format(summary.confidence)}` +
+    (summary.reach != null ? `, ${tenth.format(summary.reach)} m in 4 s` : '') +
+    (others ? ` · ${others} other ${others === 1 ? 'candidate' : 'candidates'} drawn thin` : ''));
+  const grade = manifest.grade;
+  text('learned-grade', grade ? (grade.passed ? 'course passed' : 'course not passed') : '', '');
+  fillList('learned-perceived', manifest.perceived ?? ['Road users, traffic-light colours and the planned path']);
+  fillList('learned-given', manifest.given ?? ["The car's own position and the road map"]);
+  fillList('learned-notes', manifest.notes);
+  const models = manifest.models ?? {};
+  const named = [['Brain', models.brain], ['eyes', models.eyes], ['lamp reader', models.lamps]]
+    .filter(([, name]) => typeof name === 'string' && name).map(([role, name]) => `${role} ${name}`).join(' · ');
+  text('learned-models', named, '');
+  show('learned-models', Boolean(named));
+}
+
+async function loadLearnedManifest(entry, signal) {
+  if (entry.cohort !== 'learned' || typeof entry.manifest !== 'string' ||
+      !/^\.\/media\/(?:[\w-]+\/)*manifest\.json$/i.test(entry.manifest)) return;
+  try {
+    const manifest = await getJson(entry.manifest, {signal});
+    if (signal.aborted || manifest.trial_id !== entry.trial_id) return;
+    state.learned = manifest;
+    renderLearned(state.frame);
+  } catch (error) {
+    if (!signal.aborted) console.error(error);
+  }
+}
+
 function renderSensing(frame) {
+  renderLearned(frame);
   if (state.selectedTrack != null && !frameTracks(frame).some(track=>track.id===state.selectedTrack))setSelectedTrack(null);
   const visible = Boolean(frame) && state.source !== 'training';
   show('sensing', visible);
@@ -1449,6 +1505,7 @@ function beginSource(source) {
   state.run = null;
   state.replay = null;
   state.training = null;
+  state.learned = null;
   state.dir = '';
   state.cameras = [];
   state.camera = null;
@@ -1533,6 +1590,7 @@ async function openRecorded(entry, startSeconds = 0, requestedCamera = null, fra
   if (!state.feedChosen && !stage.failed) setFeed('inset');
   setMode('loading', 'Loading');
   feedNote('Loading footage…');
+  void loadLearnedManifest(entry, signal);
   syncRunPicker();
   renderSource();
   renderRun();
@@ -1570,7 +1628,7 @@ async function openRecorded(entry, startSeconds = 0, requestedCamera = null, fra
   } else {
     clock.t = start;
     if (replay) presentAt(start);
-    feedNote('No camera footage is listed for this run.');
+    feedNote(entry.cohort === 'learned' ? 'No camera footage was kept from this drive.' : 'No camera footage is listed for this run.');
     clock.playing = Boolean(replay) && autoplay;
     if (!replay) setMode('unavailable', 'Unavailable');
   }

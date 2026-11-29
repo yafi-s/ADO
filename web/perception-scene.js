@@ -4,6 +4,8 @@ import {ObjectMemory, ReplayMemory, laneAxes} from './object-memory.mjs';
 import {SignalHeads, townFeatures} from './signal-heads.js';
 import {cornerReturns} from './sensor-returns.mjs';
 import {FollowHeading} from './follow-heading.mjs';
+import {candidatePaths} from './learned-drive.mjs';
+import {CandidatePaths} from './learned-paths.js';
 
 const V = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
 const finite = Number.isFinite;
@@ -517,6 +519,8 @@ export class PerceptionScene {
     this.preview.geometry.attributes.position.setUsage(T.DynamicDrawUsage);
     this.preview.geometry.attributes.uv.setUsage(T.DynamicDrawUsage);
     this.previewSpan=0;this.scene.add(this.preview);
+    // A learned-driver frame also lists the paths its planner weighed and did not follow.
+    this.candidates=new CandidatePaths(this.scene);
     this.layers={returns:true,tracks:true,path:true};
     this.tracks=new Map();
     // Which objects to draw, and where, is decided by the object memory from the recorded tracks.
@@ -801,6 +805,7 @@ export class PerceptionScene {
 
   showPaths() {
     this.preview.visible=this.layers.path&&this.previewSpan>0;
+    this.candidates.group.visible=this.layers.path;
     if(this.path){
       this.path.visible=this.layers.path&&(this.view==='overview'||!this.previewSpan);
       this.path.material.uniforms.uPreviewSpan.value=this.previewSpan;
@@ -903,7 +908,7 @@ export class PerceptionScene {
       this.frame=null;this.ego.visible=false;this.returnGroup.visible=false;this.localized=false;
       this.measuredSignals.update(null);
       if(this.map)this.map.visible=false;
-      this.setPath(null);this.setPreview(null);this.clearTracks();this.duration=0;this.memory.ctx=null;
+      this.setPath(null);this.setPreview(null);this.candidates.update([],()=>0);this.clearTracks();this.duration=0;this.memory.ctx=null;
       this.dirty=true;return;
     }
     const previous=this.frame;
@@ -931,6 +936,8 @@ export class PerceptionScene {
     }
     this.setPath(located?m.path:null);
     this.setPreview(located?frame.plan_xy:null);
+    this.candidates.setColor(this.tones.pathNear);
+    this.candidates.update(located?candidatePaths(frame):[],(px,pz)=>this.height(px,pz));
     this.stationFrom=reset?this.station(x,z):(this.path?.material.uniforms.uStation.value||0);
     this.stationTo=this.station(x,z);
     if(replay){this.stationFrom=this.stationTo;this.stationTo=this.station(this.to.x,this.to.z);}

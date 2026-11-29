@@ -151,9 +151,23 @@
         </section>
 
         <div class="brief" id="brief" tabindex="-1">
+          <!-- Shown for a drive by the learned two-network driver: what the networks produced and what they were given. -->
+          <section class="block card learned" id="learned" aria-labelledby="learned-h" hidden>
+            <h2 class="label" id="learned-h">Learned driver <span id="learned-grade"></span></h2>
+            <dl class="learned-now">
+              <div><dt>Eyes</dt><dd id="learned-eyes">—</dd></div>
+              <div><dt>Brain</dt><dd id="learned-brain">—</dd></div>
+            </dl>
+            <h3>From the networks</h3>
+            <ul id="learned-perceived"></ul>
+            <h3>Given, not perceived</h3>
+            <ul id="learned-given"></ul>
+            <ul class="learned-notes" id="learned-notes" hidden></ul>
+            <p class="quiet" id="learned-models" hidden></p>
+          </section>
           <section class="block card" id="sensing" aria-labelledby="sensing-h" hidden>
               <div class="tracks-heading">
-                <h2 class="label" id="sensing-h">Sensor tracks <span id="track-count"></span></h2>
+                <h2 class="label" id="sensing-h"><span id="sensing-title" style="font:inherit;color:inherit">Sensor tracks</span> <span id="track-count"></span></h2>
                 <button id="all-tracks" type="button" aria-expanded="false" aria-controls="tracks" hidden>Show all</button>
               </div>
             <ul class="tracks" id="tracks"></ul>
