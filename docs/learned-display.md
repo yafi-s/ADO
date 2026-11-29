@@ -19,10 +19,10 @@ opens the Drive page in the browser on the newest built recording (http://127.0.
 makes a finished paired drive playable. It needs no simulator and takes about half a minute. A drive made by `ado.eyes.drive` has no camera footage and no lidar returns, and the screen says so.
 
 ```
-.venv-city\Scripts\python.exe -m ado.show capture --brain <brain.onnx> --eyes <eyes.onnx> --lamps <lamps.onnx> --seed 343 --speed-drag --near-in-bends --stop-where-planned
+.venv-city\Scripts\python.exe -m ado.show capture --brain <brain.onnx> --eyes <eyes.onnx> --lamps <lamps.onnx> --seed 344 --speed-drag --near-in-bends --stop-where-planned
 ```
 
-drives the course again with the traffic schedule and crossing delay the paired drives of that seed use, and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about half an hour, and should only run while the PC is free.
+drives the course again with the traffic schedule and crossing delay the paired drives of that seed use, and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about 25 minutes, and should only run while the PC is free. It does not watch for a game starting: stop it by hand if the PC is needed. The recording `learned-drive-344` was made with exactly this command (planner v10h-ahead, detector e8-long-grid, lamp reader l7) and passed the course: 13 of 13 encounters, no collision or violation.
 
 ## What is on the screen
 
@@ -32,7 +32,7 @@ drives the course again with the traffic schedule and crossing delay the paired 
 | Lit traffic-light heads | The lamp reader network's colour for that light, read from camera cut-outs of its mapped heads. The eyes keep a colour for 2 s after the last reading, and one colour lights every head of that light. A light with no colour stays unlit. The card counts lights, not heads. |
 | The wide path ribbon ahead of the car | The brain network's path that was followed on that tick (4 s ahead). |
 | Thin lines inside it, each ending in a dot | The other paths the brain weighed. They mostly run along the same line and differ in how far they get, so the dot marks where each would have the car after 4 s. A firmer line had more of the planner's confidence. |
-| Camera views, lidar and radar returns | What the car's sensors delivered on that tick (captured drives only). The lamp reader's cut-outs are outlined in the camera view. |
+| Camera views, lidar and radar returns | What the car's sensors delivered on that tick (captured drives only). The lamp reader's cut-outs are outlined in the camera view. The screen keeps up to 800 lidar returns of each sweep (road surface and anything above 5 m left out), so the count in the sidebar is what is drawn, not what the scanner returned. |
 | The car itself, the road, lanes, the route line, unlit signal heads and their poles | Given, not perceived: the car's position and heading are taken from the simulator, and the road, the route and where the signal heads hang come from the map. |
 | Speed, pedals, steering | Measured from the car. The pedals and steering come from a fixed path follower, not from a network. |
 | "Scenario" line and the encounter list | The course's own bookkeeping of which staged encounter is under way. The driver does not see it. |

@@ -34,7 +34,8 @@ PERCEIVED = ("Road users: found by the eyes network in lidar and radar, then num
 GIVEN = ("The car's own position, heading and speed (taken from the simulator)",
          "Road map, lanes and route",
          "Where traffic-light heads and stop lines are (the map)",
-         "Pedals and steering: a fixed path follower, not a network")
+         "Pedals and steering: a fixed path follower, not a network",
+         "The \"Scenario\" line and the encounter list: the course's own bookkeeping, which the driver never sees")
 
 # The eyes name four kinds. The display has a symbol per label, so a "vehicle" gets the symbol its listed length
 # suggests. Heights are not listed by the eyes at all: these are stand-ins for drawing only.
