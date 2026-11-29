@@ -415,6 +415,62 @@ def _pass_lanes(inputs, future):
     return _BesideLane(offset, same_way, clear)
 
 
+def make_passable(inputs, future, share):
+    """Make room for a made-up pass where the recording has none. Returns the changed inputs and the rows changed.
+
+    Hardly one recorded moment in a hundred has a straight clear stretch with an empty lane the same way beside
+    it, so a pass could be practised on very few. For a share of the rows whose route is straight for PASS_STRETCH,
+    whose recorded path follows it and that have no red light or stop sign there, the road users on the route up
+    to 50 m ahead are taken out of the list, and where the map shows no lane beside the route one is drawn 3.5 m
+    to one side (the left two times in three), 12 m behind to 60 m ahead, unless a road user is already there.
+    Every changed row must then be given a designed target by add_passes: the recorded one may slow for a road
+    user that is no longer in the list.
+    """
+    count, device = len(future), future.device
+    route = inputs["route"].float()
+    path = torch.cat([torch.zeros_like(route[:, :1]), route], dim=1)
+    steps = path[:, 1:] - path[:, :-1]
+    length = steps.norm(dim=-1)
+    near = int(round(PASS_STRETCH / scene.ROUTE_SPACING))
+    axis = torch.nn.functional.normalize(route[:, near - 1], dim=-1)
+    turn = torch.atan2(axis[:, None, 0] * steps[..., 1] - axis[:, None, 1] * steps[..., 0],
+                       (axis[:, None] * steps).sum(dim=-1))
+    turn = torch.where(length > 1e-4, turn, 0.0)[:, :near]
+    controls = inputs["controls"]
+    control_at, _ = _route_coordinates(controls[..., :2], path)
+    stopping = ((controls[..., 2] + controls[..., 3] + controls[..., 5] > 0) & (controls[..., 6] > 0)
+                & inputs["control_mask"] & (control_at >= 0.0) & (control_at <= PASS_STRETCH + 5.0))
+    chosen = ((torch.rand(count, device=device) < share) & (length.sum(dim=1) >= 59.0)
+              & (turn.amax(dim=1) - turn.amin(dim=1) < math.radians(12.0))
+              & (_on_route(future, route).amax(dim=1) <= 1.0) & ~stopping.any(dim=1))
+    at, lateral = _route_coordinates(inputs["agents"][..., :2], path)
+    lead = inputs["agent_mask"] & (at >= 0.0) & (at <= PASS_STRETCH + 10.0) & (lateral.abs() <= 2.0)
+    mask = inputs["agent_mask"] & ~(lead & chosen[:, None])
+    out = dict(inputs, agent_mask=mask)
+    side = torch.where(torch.rand(count, device=device) < 2 / 3, 1.0, -1.0) * 3.5
+    taken = (mask & ((lateral - side[:, None]).abs() <= 1.8) & (at >= -30.0) & (at <= 60.0)).any(dim=1)
+    draw = chosen & (_pass_lanes(out, future).offset == 0) & ~taken
+    lanes, lane_mask = inputs["lanes"].clone(), inputs["lane_mask"].clone()
+    for piece in range(4):                                  # the last places hold the lane pieces farthest away
+        for point in range(scene.LANE_POINTS):
+            station = torch.full((count, 1), -12.0 + piece * (scene.LANE_POINTS - 1) * scene.LANE_SPACING
+                                 + point * scene.LANE_SPACING, device=device)
+            at_point, direction = _pass_point(path, station)
+            normal = torch.stack([-direction[..., 1], direction[..., 0]], dim=-1)
+            lanes[draw, -1 - piece, point] = (at_point + side[:, None, None] * normal)[draw, 0].to(lanes.dtype)
+        lane_mask[draw, -1 - piece] = True
+    out.update(lanes=lanes, lane_mask=lane_mask)
+    # Keep the change only where a pass can now be made up (a lane the same way beside the route); elsewhere the
+    # row goes back to exactly what was recorded.
+    beside = _pass_lanes(out, future)
+    made = chosen & (beside.offset != 0) & beside.same_way
+    keep = made[:, None]
+    out.update(agent_mask=torch.where(keep, mask, inputs["agent_mask"]),
+               lanes=torch.where(made[:, None, None, None], lanes, inputs["lanes"]),
+               lane_mask=torch.where(keep, lane_mask, inputs["lane_mask"]))
+    return out, made
+
+
 def _pass_point(path, station):
     """Like _along, extending the route at either end for signed travel or a closing car behind us."""
     length = (path[:, 1:] - path[:, :-1]).norm(dim=-1).sum(dim=1, keepdim=True)
@@ -1239,6 +1295,10 @@ def main(argv=None):
     parser.add_argument("--limit-dropout", type=float, default=0.15,
                         help="share of each training batch with its posted limit hidden")
     parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--pass-rooms", type=float, default=0.0,
+                        help="share of straight, clear-to-go samples that are given room for a made-up pass: the "
+                             "route ahead cleared and a lane drawn beside it where the map has none. Use with "
+                             "--passes 1 so every such row gets the designed target")
     parser.add_argument("--company", type=float, default=0.0,
                         help="share of samples given standing or rolling traffic behind the car, beside it and parked "
                              "along the kerb, with the target unchanged: none of it is a reason to stand")
@@ -1359,8 +1419,23 @@ def main(argv=None):
             available, passable = None, None
             if args.passes > 0:
                 available = torch.ones(len(future), device=device, dtype=torch.bool)
+                recorded, made = inputs, None
+                if args.pass_rooms > 0:
+                    inputs, made = make_passable(inputs, future, args.pass_rooms)
                 beside_lane = _pass_lanes(inputs, future)
                 passable = beside_lane.passable
+                # Passes take their rows first: a row given room for one has lost road users its recorded target
+                # may have slowed for, so it must get the designed target and no other.
+                inputs, future = add_passes(inputs, future, args.passes, args.passes_occupied, args.passes_crawling,
+                                            beside_lane=beside_lane, stand_off=args.stand_off, ease=args.ease,
+                                            available=available)
+                if made is not None:                        # a row given room that got no pass goes back as recorded
+                    back = made & available
+                    inputs = dict(inputs, agent_mask=torch.where(back[:, None], recorded["agent_mask"], inputs["agent_mask"]),
+                                  lanes=torch.where(back[:, None, None, None], recorded["lanes"], inputs["lanes"]),
+                                  lane_mask=torch.where(back[:, None], recorded["lane_mask"], inputs["lane_mask"]))
+                if start == 0:
+                    first_passes = f"  pass rows {int((~available).sum())}/{len(future)} in first batch"
             if args.bends > 0:
                 inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0,
                                            sideways=args.bend_sideways, available=available)
@@ -1385,13 +1460,6 @@ def main(argv=None):
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
                                                args.stand_off, args.walker_stand_off, ease=args.ease,
                                                slow=args.slow_leads, passable=passable, available=available)
-            if args.passes > 0:
-                before = available.clone() if start == 0 else None
-                inputs, future = add_passes(inputs, future, args.passes, args.passes_occupied, args.passes_crawling,
-                                            beside_lane=beside_lane, stand_off=args.stand_off, ease=args.ease,
-                                            available=available)
-                if before is not None:
-                    first_passes = f"  pass rows {int((before & ~available).sum())}/{len(future)} in first batch"
             if args.company > 0:
                 inputs, future = add_company(inputs, future, args.company)
             if args.limit_view > 0:

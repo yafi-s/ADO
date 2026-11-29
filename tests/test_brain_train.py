@@ -30,6 +30,31 @@ def passing_road(count, speed=10.0):
 
 @unittest.skipIf(torch is None, "PyTorch is only installed where training runs")
 class Training(unittest.TestCase):
+    def test_room_for_a_pass_is_made_only_where_a_pass_then_gets_its_designed_target(self):
+        from ado.brain import scene, train
+
+        torch.manual_seed(5)
+        inputs, future = passing_road(60)
+        inputs["lane_mask"][:30, 1::2] = False                      # the first half have no lane beside the route
+        inputs["agents"][:, 0, :2] = torch.tensor([25.0, 0.0])      # a recorded car ahead on the route
+        inputs["agents"][:, 0, 8] = 1.0
+        inputs["agent_mask"][:, 0] = True
+        inputs["controls"][50:, 0, [0, 2, 6]] = torch.tensor([30.0, 1.0, 1.0])     # a red light: no pass here
+        inputs["control_mask"][50:, 0] = True
+        self.assertFalse(train._pass_lanes(inputs, future).passable.any())
+        out, made = train.make_passable(inputs, future, 1.0)
+        self.assertTrue(made[:50].all() and not made[50:].any())
+        self.assertFalse(out["agent_mask"][:50, 0].any(), "the car ahead is taken out of the list")
+        self.assertTrue(out["lane_mask"][:30, -4:].all(), "a lane is drawn where there was none")
+        drawn = out["lanes"][:30, -4:]
+        self.assertTrue(((drawn[..., 1].abs() - 3.5).abs() < 1e-3).all() and float(drawn[..., 0].max()) >= 58.0)
+        for name in inputs:
+            torch.testing.assert_close(out[name][50:], inputs[name][50:], atol=0, rtol=0)
+        lanes = train._pass_lanes(out, future)
+        available = torch.ones(60, dtype=torch.bool)
+        train.add_passes(out, future, 1.0, 0.3, 0.3, beside_lane=lanes, stand_off=4.5, ease=2.0, available=available)
+        self.assertFalse(available[made].any(), "every row given room gets the designed target")
+
     def test_company_adds_only_traffic_that_cannot_matter_and_leaves_the_target(self):
         from ado.brain import scene, train
 
