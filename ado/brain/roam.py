@@ -35,6 +35,7 @@ PORTS = (2568, 2608, 2648, 2728, 2768)     # 40 apart: each simulator also takes
 STEP = 2.0                       # m between route points
 HAZARDS = ("stalled", "double-parked", "cones", "slow-lead", "jaywalker", "bystander")
 PASSING = ("stalled", "double-parked", "cones", "slow-lead")        # hazards the car should get past, not wait behind
+RED_PAST = 3.0                   # m the nose must be past a red light's stop point to count as running it
 PENALTY = dict(pedestrian=0.5, vehicle=0.6, cyclist=0.6, object=0.65, red_light=0.7)      # as CARLA's leaderboard
 
 
@@ -445,9 +446,12 @@ class Score:
         pose = self.ego.get_transform()
         front = station + self.ego.bounding_box.extent.x
         for signal in self.signals:
-            if signal["last"] is not None and signal["last"] < signal["station"] <= front and abs(front - signal["station"]) < 6.0:
+            # The nose must be 3 m past the stop point to count. This town gives some approaches two lights whose
+            # stop points lie 2 to 3 m apart; the car is told of the one it can read and stops for that one.
+            line = signal["station"] + RED_PAST
+            if signal["last"] is not None and signal["last"] < line <= front and abs(front - line) < 6.0:
                 if signal["light"].get_state() == carla.TrafficLightState.Red:
-                    self.red_lights.append(dict(t=round(now, 1), station_m=round(signal["station"], 1)))
+                    self.red_lights.append(dict(t=round(now, 1), station_m=round(signal["station"], 1), mps=round(speed, 2)))
             signal["last"] = front
         wp = self.map.get_waypoint(pose.location, project_to_road=False, lane_type=carla.LaneType.Any)
         if wp is None or wp.lane_type in (carla.LaneType.Sidewalk,):

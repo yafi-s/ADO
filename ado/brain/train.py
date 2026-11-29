@@ -616,7 +616,7 @@ CLEAR_OF_WALKER = 4.0      # the same for a pedestrian crossing ahead
 NOSE_TO_LINE = 1.0         # m to leave between the car's nose and the stop point of a red light
 
 
-def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, available=None):
+def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, available=None, yellow=0.0):
     """Counterfactual training samples: a red light on the route where the recording has none.
 
     Recorded stops at a light mostly end behind other cars, and maps differ in where they put the stop point, so
@@ -626,6 +626,10 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, av
     short of it, never ahead of the recorded path. A car that is slow or far off keeps the recorded pace up to the
     point and brakes at 1 m/s2 into it, so pulling away towards a red light ends at the line and not before it. For a further `harmless` times as many the point is green, or
     red but well off the route, and the target is left alone. The targets here are designed, not recorded.
+
+    yellow: share of the made-up red lights shown yellow instead, where the stop takes 2.5 m/s2 or less: a yellow
+    the car can stop for comfortably means stop. (In town it ran a light that turned red in front of it from a
+    yellow 40 m ahead.)
     """
     count, device = future.shape[0], future.device
     route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
@@ -649,7 +653,9 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, av
     side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0) * (8.0 + 12.0 * torch.rand(count, device=device))
     row = torch.zeros(count, scene.CONTROL_FEATURES, device=device)
     row[:, 0:2] = point + torch.where(aside, side, torch.zeros_like(side))[:, None] * normal
-    row[:, 2] = (red | aside).float()
+    amber = red & (torch.rand(count, device=device) < yellow) & (speed ** 2 / (2.0 * limit.clamp_min(0.25)) <= 2.5)
+    row[:, 2] = ((red & ~amber) | aside).float()
+    row[:, 3] = amber.float()
     row[:, 4] = green.float()
     row[:, 6] = (~aside).float()
     controls[touched, -1] = row[touched].to(controls.dtype)
@@ -927,6 +933,35 @@ def add_stalls(inputs, future, share, allowed, bystanders=0.0, *, available=None
         mask[beside, -6] = True
         out.update(agents=agents, agent_mask=mask)
     return out, torch.where(chosen[:, None, None], held.to(future.dtype), future)
+
+
+def add_limits(inputs, future, share, *, available=None):
+    """Counterfactual training samples: a posted limit below what the recorded driver is doing.
+
+    Recorded drivers sit at or above the limit, and limits under 40 km/h are rare in the recordings, so in a
+    30 km/h town the planner drove at 40 to 45. For a share of the samples that follow the route with the car
+    moving, the limit shown is set between 20 and 50 km/h and the target keeps the recorded path but never goes
+    faster than that limit, easing down to it at 1.2 m/s2 when the car is above it. A target already slower (for
+    a light, a car ahead) is left as it is. This part of the target is designed, not recorded.
+    """
+    count, device = len(future), future.device
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
+    speed = inputs["ego"][:, 0].float()
+    chosen = ((torch.rand(count, device=device) < share) & (speed >= 2.0) & (travelled[:, -1] >= 6.0)
+              & (_on_route(future, inputs["route"]).amax(dim=1) <= 1.0))
+    chosen = _claim_rows(chosen, available)
+    cap = (20.0 + 30.0 * torch.rand(count, device=device)) / 3.6
+    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
+    # distance covered when slowing from the current speed to the limit at 1.2 m/s2 and then holding it
+    slowing = ((speed - cap).clamp_min(0.0) / 1.2)[:, None]
+    during = torch.minimum(seconds[None], slowing)
+    allowed = speed[:, None] * during - 0.6 * during ** 2 + cap[:, None] * (seconds[None] - during)
+    allowed = torch.where((speed <= cap)[:, None], cap[:, None] * seconds[None], allowed)
+    held, _ = _along(logged, torch.minimum(travelled, allowed))
+    ego = inputs["ego"].clone()
+    ego[chosen, 1], ego[chosen, 2] = cap[chosen].to(ego.dtype), 1.0
+    return dict(inputs, ego=ego), torch.where(chosen[:, None, None], held.to(future.dtype), future)
 
 
 def add_company(inputs, future, share):
@@ -1299,6 +1334,10 @@ def main(argv=None):
                         help="share of straight, clear-to-go samples that are given room for a made-up pass: the "
                              "route ahead cleared and a lane drawn beside it where the map has none. Use with "
                              "--passes 1 so every such row gets the designed target")
+    parser.add_argument("--yellow", type=float, default=0.0,
+                        help="share of the made-up red lights shown yellow, where the car can stop at 2.5 m/s2 or less")
+    parser.add_argument("--limits", type=float, default=0.0,
+                        help="share of samples shown a posted limit of 20 to 50 km/h with a target that does not exceed it")
     parser.add_argument("--company", type=float, default=0.0,
                         help="share of samples given standing or rolling traffic behind the car, beside it and parked "
                              "along the kerb, with the target unchanged: none of it is a reason to stand")
@@ -1444,7 +1483,7 @@ def main(argv=None):
                                             available=available)
             if args.red_lights > 0:
                 inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line,
-                                                available=available)
+                                                available=available, yellow=args.yellow)
             if args.left_ahead > 0:
                 inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
                                                 line=args.left_at_line, nose_to_line=args.nose_to_line,
@@ -1460,6 +1499,8 @@ def main(argv=None):
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
                                                args.stand_off, args.walker_stand_off, ease=args.ease,
                                                slow=args.slow_leads, passable=passable, available=available)
+            if args.limits > 0:
+                inputs, future = add_limits(inputs, future, args.limits, available=available)
             if args.company > 0:
                 inputs, future = add_company(inputs, future, args.company)
             if args.limit_view > 0:

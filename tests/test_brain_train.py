@@ -55,6 +55,41 @@ class Training(unittest.TestCase):
         train.add_passes(out, future, 1.0, 0.3, 0.3, beside_lane=lanes, stand_off=4.5, ease=2.0, available=available)
         self.assertFalse(available[made].any(), "every row given room gets the designed target")
 
+    def test_a_posted_limit_below_the_recorded_pace_caps_the_target(self):
+        from ado.brain import scene, train
+
+        torch.manual_seed(2)
+        inputs, future = passing_road(300, speed=12.0)
+        out, target = train.add_limits(inputs, future, 1.0)
+        cap = out["ego"][:, 1]
+        self.assertTrue((out["ego"][:, 2] == 1).all() and (cap >= 20 / 3.6 - 1e-4).all() and (cap <= 50 / 3.6 + 1e-4).all())
+        steps = torch.cat([target[:, :1], target[:, 1:] - target[:, :-1]], dim=1).norm(dim=-1) / scene.FUTURE_DT
+        over = cap < 12.0
+        easing = torch.maximum(cap[over], torch.full_like(cap[over], 12.0 - 1.2 * 3.75))
+        self.assertTrue((steps[over, -1] <= easing + 0.31).all(), "it is down at the limit within the horizon or easing to it")
+        self.assertTrue((steps[over, 0] <= 12.0 + 1e-3).all() and (steps[over, 0] >= 12.0 - 0.6 - 1e-3).all(), "at 1.2 m/s2, not a jab")
+        self.assertTrue((steps[:, 1:] <= steps[:, :-1] + 1e-3).all(), "it never speeds up past the recorded pace")
+        torch.testing.assert_close(target[~over], future[~over], atol=1e-4, rtol=0)
+        torch.testing.assert_close(target[..., 1], future[..., 1], atol=1e-4, rtol=0)
+        slow, slow_future = passing_road(50, speed=3.0)
+        _, kept = train.add_limits(slow, slow_future, 1.0)
+        torch.testing.assert_close(kept, slow_future, atol=1e-4, rtol=0)
+
+    def test_a_yellow_light_the_car_can_stop_for_means_stop(self):
+        from ado.brain import train
+
+        torch.manual_seed(4)
+        inputs, future = passing_road(400, speed=6.0)
+        out, target = train.add_red_lights(inputs, future, 1.0, harmless=0.0, nose_to_line=2.0, yellow=1.0)
+        shown = out["control_mask"][:, -1]
+        amber = shown & (out["controls"][:, -1, 3] == 1)
+        red = shown & (out["controls"][:, -1, 2] == 1)
+        self.assertTrue(amber.any() and not (amber & red).any())
+        stopped = (target[:, -1] - target[:, -2]).norm(dim=-1) < 0.05
+        ahead = out["controls"][amber, -1, 0]
+        self.assertTrue(stopped[amber][ahead < 15.0].all(), "a yellow close ahead ends with the car at rest")
+        self.assertTrue((target[amber][:, -1, 0] <= ahead - 2.0 + 0.3).all(), "and never past the stop point")
+
     def test_company_adds_only_traffic_that_cannot_matter_and_leaves_the_target(self):
         from ado.brain import scene, train
 
