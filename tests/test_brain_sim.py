@@ -213,9 +213,10 @@ class SensorReach(unittest.TestCase):
         rows = [["vehicle", 100.0, 120.0], ["vehicle", 100.0, 135.0],                 # 70 m and 85 m ahead
                 ["vehicle", 103.5, 5.0], ["vehicle", 103.5, -20.0],                   # 45 m and 70 m behind, next lane
                 ["pedestrian", 150.0, 50.0], ["pedestrian", 155.0, 50.0]]             # 50 m and 55 m to the side
-        kept = sim.within_reach(rows, ego)
+        kept = sim.within_reach(rows, ego, sim.EYES_REACH_E7)
         self.assertEqual(kept, [rows[0], rows[2], rows[4]])
         self.assertEqual(sim.within_reach(rows, ego, (100.0, 100.0, 100.0)), rows)
+        self.assertEqual(sim.within_reach(rows, ego), rows[:5])           # the long grid: all but the one 55 m aside
 
 
 class StoppingWherePlanned(unittest.TestCase):

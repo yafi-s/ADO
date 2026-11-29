@@ -132,14 +132,16 @@ def readable_lights(lights, ego, table, cameras):
     return [row for row in lights if np.hypot(*(points - np.array(row[1:3], dtype=np.float64)).T).min() < 0.5]
 
 
-EYES_REACH = (48.0, 80.0, 52.0)       # m behind, ahead and to either side that the sensor stack's detector covers
+EYES_REACH = (100.0, 100.0, 52.0)     # m behind, ahead and to either side that the sensor stack's detector covers
+EYES_REACH_E7 = (48.0, 80.0, 52.0)    # the same for the detectors up to e7, whose grid was shorter
 
 
 def within_reach(actors, ego, reach=EYES_REACH):
     """Of the road-user rows [kind, x, y, ...] a tick lists, those inside the box the detector covers round the car.
 
-    The simulator lists every road user within 100 m. The detector's grid ends 48 m behind the car, so a car
-    coming up fast in the next lane is not there until late. A planner tested on the full list is flattered.
+    The simulator lists every road user within 100 m all round. The detector's grid is 52 m to either side (and up
+    to e7 ended 48 m behind the car, so a car coming up fast in the next lane was not there until late). A planner
+    tested on the full list is flattered.
     """
     behind, ahead, aside = reach
     cos, sin = math.cos(math.radians(ego[2])), math.sin(math.radians(ego[2]))
