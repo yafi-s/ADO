@@ -6,7 +6,7 @@ Starts a camera-free simulator (no rendering), runs each case for each seed
 through the same harness and scoring the rule driver uses
 (crosswalk.drive.episode), and writes one summary and trace per drive. A drive
 is clean when it finishes the route with no collision and no red-light or yield
-violation. Seeds 101-110 are the project's held-out test and are refused here.
+violation. Seeds 101-110 are the project's held-out test and are refused here unless --final-test is given.
 """
 import argparse
 import gzip
@@ -73,11 +73,15 @@ def main(argv=None):
     parser.add_argument("--light-hold", type=float, default=0.0, metavar="SECONDS",
                         help="with --readable-lights: keep a light listed in its last read colour this long after it "
                              "was last readable, as the sensor stack does (2)")
+    parser.add_argument("--final-test", action="store_true",
+                        help="allow the held-out seeds 101-110: for the single run on a planner that is frozen")
     parser.add_argument("--record", action="store_true", help="also save what the planner saw on every tick")
     parser.add_argument("--map", default=None, help="CARLA map to drive in (default: the simulator's own, Town01)")
     args = parser.parse_args(argv)
     if any(seed in HELD_OUT for seed in args.seeds):
-        parser.error("seeds 101-110 are the held-out test; pick development seeds")
+        if not args.final_test:
+            parser.error("seeds 101-110 are the held-out test; pick development seeds, or pass --final-test "
+                         "for the one run on a frozen planner")
     from crosswalk import runtime
     planner = Planner(args.model)
     args.out.mkdir(parents=True, exist_ok=True)
