@@ -7,20 +7,20 @@
     "map": "Town03_Opt"
   },
   "release": {
-    "label": "v0.8.0",
-    "url": "https://github.com/yafi-s/ADO/releases/tag/v0.8.0",
-    "zip_url": "https://github.com/yafi-s/ADO/releases/download/v0.8.0/ADO-v0.8.0-Windows.zip",
-    "sha256_url": "https://github.com/yafi-s/ADO/releases/download/v0.8.0/SHA256SUMS.txt"
+    "label": "v0.8.1",
+    "url": "https://github.com/yafi-s/ADO/releases/tag/v0.8.1",
+    "zip_url": "https://github.com/yafi-s/ADO/releases/download/v0.8.1/ADO-v0.8.1-Windows.zip",
+    "sha256_url": "https://github.com/yafi-s/ADO/releases/download/v0.8.1/SHA256SUMS.txt"
   },
   "checkpoints": {},
   "evidence": [
     {
       "label": "How the learned driver is built, trained and tested",
-      "url": "https://github.com/yafi-s/ADO/blob/v0.8.0/docs/learned-driver.md"
+      "url": "https://github.com/yafi-s/ADO/blob/v0.8.1/docs/learned-driver.md"
     },
     {
       "label": "What the in-car display draws and where it comes from",
-      "url": "https://github.com/yafi-s/ADO/blob/v0.8.0/docs/learned-display.md"
+      "url": "https://github.com/yafi-s/ADO/blob/v0.8.1/docs/learned-display.md"
     },
     {
       "label": "Seed 348 drive · grade and sources",

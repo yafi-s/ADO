@@ -1,9 +1,9 @@
 # ADO for Windows
 
-Download `ADO-v0.8.0-Windows.zip` and `SHA256SUMS.txt` from the same release. With both files in the same folder, run the following command in PowerShell and compare the full hash with the value in `SHA256SUMS.txt`.
+Download `ADO-v0.8.1-Windows.zip` and `SHA256SUMS.txt` from the same release. With both files in the same folder, run the following command in PowerShell and compare the full hash with the value in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash .\ADO-v0.8.0-Windows.zip -Algorithm SHA256
+Get-FileHash .\ADO-v0.8.1-Windows.zip -Algorithm SHA256
 ```
 
 ## Watch the learned driver's recording
@@ -16,7 +16,7 @@ py -3.12 -m ado.show serve web\media
 
 Python's own `http.server` can serve the folder too (open `/web/`), but it cannot seek inside the films, so links to a frame show the right scene with the film out of step.
 
-The v0.8 package is the source of both drivers and one recording: the learned two-network driver's passing drive on City Maneuvers seed 348, in `ADO\web\media\learned-drive-348`. [How that driver is built, trained and tested](learned-driver.md) · [What the display draws](learned-display.md) · [v0.8 release](https://github.com/yafi-s/ADO/releases/tag/v0.8.0) · [The recording on the site](https://yafi-s.github.io/ADO/)
+v0.8.1 is v0.8.0 with the display's night look restyled; the drive, its grade and its files are the same. The v0.8 package is the source of both drivers and one recording: the learned two-network driver's passing drive on City Maneuvers seed 348, in `ADO\web\media\learned-drive-348`. [How that driver is built, trained and tested](learned-driver.md) · [What the display draws](learned-display.md) · [v0.8.1 release](https://github.com/yafi-s/ADO/releases/tag/v0.8.1) · [The recording on the site](https://yafi-s.github.io/ADO/)
 
 The planner in that drive was trained on the Waymo Open Dataset, so the recording is released under the Waymo Dataset License Agreement for Non-Commercial Use; the notice, the attribution and a copy of the agreement are in the recording's folder. The trained models of the learned driver are not in the package, so it replays this drive but cannot drive it again. Training them yourself is described in [the learned-driver page](learned-driver.md#running-it). [Attribution and terms](../web/media/learned-drive-348/NOTICE.md) · [Waymo research terms](../waymo_training/NOTICE.md)
 
@@ -55,7 +55,8 @@ The [v0.3 release](https://github.com/yafi-s/ADO/releases/tag/v0.3.0) includes t
 Install Git and Python 3.12 or later. Put `ffprobe` from FFmpeg on PATH for the video checks. Commit the evaluated manifest, summaries, compressed traces, recordings, and Builds & logs index with the code and models. Build from the exact release commit or from the tag after it has been created. Use a separate output folder for each version so its checksum file stays with the matching archive.
 
 ```powershell
-py -3.12 tools/build_windows_release.py --ref v0.8.0 --tag v0.8.0 --output "$env:LOCALAPPDATA\ADO\learnedelease0.8.0"
+py -3.12 tools/build_windows_release.py --ref v0.8.1 --tag v0.8.1 --output "$env:LOCALAPPDATA\ADO\learned\release\v0.8.1"
+py -3.12 tools/build_windows_release.py --ref v0.8.0 --tag v0.8.0 --output "$env:LOCALAPPDATA\ADO\learned\release\v0.8.0"
 py -3.12 tools/build_windows_release.py --ref v0.7.0 --tag v0.7.0 --output "$env:LOCALAPPDATA\ADO\city-maneuvers\release\v0.7.0" --film-master "C:\Path\To\Capture\master\chase.mp4"
 py -3.12 tools/build_windows_release.py --ref v0.6.0 --tag v0.6.0 --output .local/release/v0.6.0 --film-master "C:\Path\To\Capture\master\chase.mp4"
 py -3.12 tools/build_windows_release.py --ref v0.5.0 --tag v0.5.0 --output .local/release/v0.5.0 --film-master "C:\Path\To\Capture\master\chase.mp4"
