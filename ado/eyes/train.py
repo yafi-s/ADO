@@ -1,4 +1,4 @@
-"""Train the detector on recorded drives: python -m ado.eyes.train --data <folder of drives> --out <run folder>
+"""Train the detector on recorded drives: python -m ado.eyes.train --data <folder of drives> ... --out <run folder>
 
 Drives whose seed is listed under --val are never trained on; they give the
 loss that picks the best weights. The run folder gets train.log, last.pt (to
@@ -66,9 +66,10 @@ def grid_meta(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--data", type=Path, nargs="+", required=True, help="folders holding drive folders")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--val", type=int, nargs="*", default=list(range(340, 350)), help="seeds held out for scoring")
+    parser.add_argument("--seeds", type=int, nargs="+", help="use only the drives with these seeds (training and held out)")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--minutes", type=float, help="stop after this long, whatever the epoch")
     parser.add_argument("--batch", type=int, default=8)
@@ -97,13 +98,18 @@ def main(argv=None):
         log.write(line + chr(10))
         log.flush()
 
-    folders = sorted(p for p in args.data.iterdir() if (p / "labels.npz").is_file() and (p / "eyes.json").is_file())
+    folders = sorted((p for root in args.data for p in root.iterdir()
+                      if (p / "labels.npz").is_file() and (p / "eyes.json").is_file() and p.name.split("-", 1)[0].isdigit()),
+                     key=lambda p: p.name)
+    if args.seeds:
+        folders = [p for p in folders if seed_of(p) in args.seeds]
     train_folders = [p for p in folders if seed_of(p) not in args.val][:args.limit_drives]
     val_folders = [p for p in folders if seed_of(p) in args.val]
     note(f"train drives {[p.name for p in train_folders]} val drives {[p.name for p in val_folders]}")
     note(f"grid {bev.X_RANGE} x {bev.Y_RANGE} m, {bev.ROWS} x {bev.COLUMNS} cells")
-    train_set = Ticks([data.Drive(p) for p in train_folders], args.stride, augment=True, use_radar=not args.no_radar)
-    val_set = Ticks([data.Drive(p) for p in val_folders], args.val_stride, use_radar=not args.no_radar)
+    train_set = Ticks([data.Drive(p, lean=True) for p in train_folders], args.stride, augment=True,
+                      use_radar=not args.no_radar)
+    val_set = Ticks([data.Drive(p, lean=True) for p in val_folders], args.val_stride, use_radar=not args.no_radar)
     note(f"{len(train_set)} training ticks an epoch, {len(val_set)} held-out ticks")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     loader = dict(batch_size=args.batch, num_workers=args.workers, persistent_workers=args.workers > 0,
@@ -118,10 +124,10 @@ def main(argv=None):
     scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
     first, best = 0, math.inf
     if args.init and not (args.out / "last.pt").is_file():
-        detector.load_state_dict(torch.load(args.init, map_location=device)["model"])
+        detector.load_state_dict(torch.load(args.init, map_location="cpu", weights_only=False)["model"])
         note(f"starting from the weights of {args.init}")
     if (args.out / "last.pt").is_file():
-        state = torch.load(args.out / "last.pt", map_location=device)
+        state = torch.load(args.out / "last.pt", map_location="cpu", weights_only=False)
         detector.load_state_dict(state["model"])
         optimiser.load_state_dict(state["optimiser"])
         schedule.load_state_dict(state["schedule"])
@@ -170,7 +176,8 @@ def main(argv=None):
         score = held if held is not None else total / max(seen, 1)
         state = dict(model=detector.state_dict(), optimiser=optimiser.state_dict(), schedule=schedule.state_dict(),
                      epoch=epoch, best=min(best, score),
-                     args=vars(args) | dict(data=str(args.data), out=str(args.out), init=str(args.init) if args.init else None))
+                     args=vars(args) | dict(data=[str(p) for p in args.data], out=str(args.out),
+                                            init=str(args.init) if args.init else None))
         if not out_of_time:
             torch.save(state, args.out / "last.pt")
             if score < best:
@@ -180,7 +187,7 @@ def main(argv=None):
             break
     source = args.out / "best.pt" if (args.out / "best.pt").is_file() else None
     if source is not None:
-        detector.load_state_dict(torch.load(source, map_location=device)["model"])
+        detector.load_state_dict(torch.load(source, map_location="cpu", weights_only=False)["model"])
     export(detector, args.out / "eyes.onnx", grid_meta(args))
     note(f"ADO_EYES_DONE best {best} exported {args.out / 'eyes.onnx'}")
     return 0

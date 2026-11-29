@@ -82,9 +82,15 @@ def grid_points(sweeps, poses, mount, ego, radar=None, velocity=(0.0, 0.0), moun
 
 
 class Drive:
-    """One recorded drive held in memory, giving any tick's points and labels."""
+    """One recorded drive, giving any tick's points and labels.
 
-    def __init__(self, folder, lidar=bev.LIDAR):
+    lean: for training on many drives at once. The lidar returns (most of a gigabyte a drive) are kept in
+    plain files beside the tape, written the first time, and read through the page cache instead of being
+    held by every process; and of each tick's ground truth only the car's own pose is kept, which is all an
+    example is built from. A lean drive is cheap to hand to a loader process.
+    """
+
+    def __init__(self, folder, lidar=bev.LIDAR, lean=False):
         self.folder = Path(folder)
         recorded = tape.Tape(folder)
         self.header = recorded.header
@@ -94,19 +100,46 @@ class Drive:
         self.ticks = len(self.truth)
         self.mount = self.header["lidars"][lidar]
         self.mounts = self.header["radars"]
+        self._kept = [self.folder / f"cache-{lidar}-{part}.npy" for part in tape.PARTS] if lean else None
+        fresh = lean and not all(path.is_file() for path in self._kept)
         parts, count, echoes, echo_count = [], [], [], []
         for number in range((self.ticks + recorded.chunk - 1) // recorded.chunk):
             with np.load(self.folder / f"sweeps-{number:04d}.npz") as data:
-                parts.append([data[f"{lidar}_distance"], np.cumsum(data[f"{lidar}_turn"], dtype=np.uint16),
-                              data[f"{lidar}_tilt"]])
+                if fresh or not lean:
+                    parts.append([data[f"{lidar}_distance"], np.cumsum(data[f"{lidar}_turn"], dtype=np.uint16),
+                                  data[f"{lidar}_tilt"]])
                 count.append(data[f"{lidar}_count"])
                 echoes.append(data["radar"])
                 echo_count.append(data["radar_count"])
-        self.parts = [np.concatenate([chunk[which] for chunk in parts]) for which in range(3)]
+        if fresh or not lean:
+            self.parts = [np.concatenate([chunk[which] for chunk in parts]) for which in range(3)]
         self.end = np.cumsum(np.concatenate(count))
         self.echoes = np.concatenate(echoes)
         self.echo_end = np.cumsum(np.concatenate(echo_count).ravel())
         self.static = self._static()
+        if lean:
+            self.rows = [dict(ego=row["ego"]) for row in self.rows]
+            self.truth = [dict(ego=row["ego"]) for row in self.truth]
+            if fresh:
+                for path, part in zip(self._kept, self.parts):
+                    with path.with_suffix(".part").open("wb") as stream:
+                        np.save(stream, part)
+                    path.with_suffix(".part").replace(path)
+            self._open()
+
+    def _open(self):
+        self.parts = [np.load(path, mmap_mode="r") for path in self._kept]
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        if self._kept is not None:
+            del state["parts"]                    # a loader process opens the files itself
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._kept is not None:
+            self._open()
 
     def _static(self):
         """The map's own parked vehicles as right-handed world rows (x, y, heading, length, width)."""
