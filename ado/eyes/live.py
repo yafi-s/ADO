@@ -130,6 +130,7 @@ def merged(truth, seen):
 class Reader(runtime.EyesReader):
     """ado.brain.sim.SceneReader whose road users and light colours come from sensors it mounts on the car itself."""
     lights_from_truth = False             # True: light states from the simulator, to try the detector alone
+    patience = 90.0                       # seconds to wait for a tick's readings: a busy PC slows a drive, it does not end it
 
     def __init__(self, world, ego, route, eyes, lamps=None, *, threads=4, least=0.3, visuals=False, rig=None,
                  warm=True, **reader_options):
@@ -150,7 +151,7 @@ class Reader(runtime.EyesReader):
         frame = self.world.get_snapshot().frame
         if frame == self._frame:
             return self.last              # asked twice on one tick: the sweeps and the tracker must not run twice
-        got = self.rig.read(frame)
+        got = self.rig.read(frame, self.patience)
         self.truth = sim.SceneReader.raw(self)
         pose = self.ego.get_transform()
         six = (pose.location.x, pose.location.y, pose.location.z, pose.rotation.pitch, pose.rotation.yaw,

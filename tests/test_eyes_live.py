@@ -27,7 +27,8 @@ def reader(frame, readings):
     made.world = SimpleNamespace(get_snapshot=lambda: SimpleNamespace(frame=frame[0]))
     place = SimpleNamespace(location=SimpleNamespace(x=1.0, y=2.0, z=0.1), rotation=SimpleNamespace(pitch=0.0, yaw=90.0, roll=0.0))
     made.ego = SimpleNamespace(get_transform=lambda: place)
-    made.rig = SimpleNamespace(read=lambda number: dict(readings, frame=number), collisions=lambda: [(3, "vehicle.x")],
+    made.rig = SimpleNamespace(read=lambda number, timeout=12: dict(readings, frame=number, waited=timeout),
+                               collisions=lambda: [(3, "vehicle.x")],
                                close=mock.Mock())
     made.eyes, made.tap = FakeEyes(), None
     made.truth = made.last = made.readings = made._frame = None
@@ -59,6 +60,7 @@ class LiveReader(unittest.TestCase):
         self.assertEqual(list(made.eyes.got["radar"]), ["radar"])
         self.assertIsNotNone(made.eyes.got["pictures"])
         self.assertEqual(made.readings["frame"], 7)
+        self.assertEqual(made.readings["waited"], 90.0)                 # far longer than the harness's own 12 s
         self.assertEqual(made.collisions(), [(3, "vehicle.x")])
 
     def test_a_tick_is_seen_once_however_often_it_is_asked_for(self):
