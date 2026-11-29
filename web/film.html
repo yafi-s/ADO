@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en" data-display="night">
+<head>
+<meta charset="utf-8">
+<title>ADO film frame</title>
+<!-- Draws single frames of a learned-driver recording for `python -m ado.show film`. Not linked from the site. -->
+<style>
+@font-face { font-family: 'Barlow'; src: url('./fonts/Barlow-Regular.ttf') format('truetype'); font-weight: 400; }
+@font-face { font-family: 'Barlow'; src: url('./fonts/Barlow-SemiBold.ttf') format('truetype'); font-weight: 600; }
+@font-face { font-family: 'Barlow Condensed'; src: url('./fonts/BarlowCondensed-SemiBold.ttf') format('truetype'); font-weight: 600; }
+html, body { margin: 0; background: #080d17; overflow: hidden; }
+#scene { display: block; width: 1920px; height: 720px; }
+#out { display: none; }
+</style>
+</head>
+<body>
+<canvas id="scene" width="1920" height="720"></canvas>
+<canvas id="out" width="1920" height="720"></canvas>
+<script type="module">
+import {PerceptionScene} from './perception-scene.js';
+import {learnedSummary} from './learned-drive.mjs';
+
+const query = new URLSearchParams(location.search);
+const run = query.get('run');
+if (!/^[\w-]+$/.test(run ?? '')) throw new Error('film.html needs ?run=<recording>');
+const dir = `./media/${run}`;
+const json = url => fetch(url).then(answer => { if (!answer.ok) throw new Error(`${url}: ${answer.status}`); return answer.json(); });
+async function gz(url) {
+  const answer = await fetch(url);
+  if (!answer.ok) throw new Error(`${url}: ${answer.status}`);
+  return new Response(answer.body.pipeThrough(new DecompressionStream('gzip'))).json();
+}
+
+const canvas = document.getElementById('scene'), out = document.getElementById('out'), pen = out.getContext('2d');
+const scene = new PerceptionScene(canvas);
+cancelAnimationFrame(scene.raf);
+scene.animate = () => {};                       // frames are drawn on request only
+scene.renderer.setPixelRatio(1);
+scene.renderer.setSize(1920, 720, false);
+scene.camera.aspect = 1920 / 720;
+scene.camera.setViewOffset(1920, 720, 0, 720 * .05, 1920, 720);
+scene.setLayer('returns', false);
+
+const [frames, town, manifest] = await Promise.all([gz(`${dir}/replay.json.gz`), json(`${dir}/town.json`), json(`${dir}/manifest.json`)]);
+scene.setMap(town);
+await scene.loadCar('./vehicle-assets/waymo-ipace.glb').catch(() => scene.loadCar('../assets/waymo-ipace/waymo-ipace.glb'));
+// The town's signals and lane paint are fetched by the scene itself; give them a moment to arrive.
+for (let waited = 0; !scene.features && waited < 40; waited++) await new Promise(done => setTimeout(done, 100));
+await document.fonts.load("600 40px 'Barlow Condensed'");
+await document.fonts.load("600 20px 'Barlow'");
+await document.fonts.load("400 20px 'Barlow'");
+
+const title = manifest.roam ? `Learned driver · ${String(manifest.map).replace(/_Opt$/, '')} free drive` : 'Learned driver · City Maneuvers course';
+function pill(x, y, text, {font = "600 24px 'Barlow'", ink = '#eef3fb', fill = 'rgba(10,16,28,.72)', line = 'rgba(160,185,230,.28)', pad = 16, h = 44, right = false} = {}) {
+  pen.font = font;
+  const w = pen.measureText(text).width + pad * 2, left = right ? x - w : x;
+  pen.beginPath(); pen.roundRect(left, y, w, h, h / 2); pen.fillStyle = fill; pen.fill();
+  pen.strokeStyle = line; pen.lineWidth = 1; pen.stroke();
+  pen.fillStyle = ink; pen.textBaseline = 'middle'; pen.fillText(text, left + pad, y + h / 2 + 1);
+  return w;
+}
+function clockText(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+function hud(frame) {
+  pen.drawImage(canvas, 0, 0);
+  const shade = pen.createLinearGradient(0, 0, 0, 150);
+  shade.addColorStop(0, 'rgba(4,8,16,.55)'); shade.addColorStop(1, 'rgba(4,8,16,0)');
+  pen.fillStyle = shade; pen.fillRect(0, 0, 1920, 150);
+  // Speed, as the car measured it, over the posted limit where the map gives one.
+  const speed = Math.max(0, Math.round((frame.speed_mps ?? 0) * 3.6));
+  pen.textBaseline = 'alphabetic'; pen.fillStyle = '#f2f6fc';
+  pen.font = "600 96px 'Barlow Condensed'"; pen.fillText(String(speed), 44, 112);
+  const w = pen.measureText(String(speed)).width;
+  pen.font = "600 22px 'Barlow'"; pen.fillStyle = '#9fb0c9';
+  pen.fillText('km/h', 54 + w, 84);
+  if (Number.isFinite(frame.posted_limit_kmh) && frame.posted_limit_kmh > 0) pen.fillText(`limit ${Math.round(frame.posted_limit_kmh)}`, 54 + w, 112);
+  let x = 1876;
+  x -= pill(x, 28, clockText(frame.video_time ?? 0), {right: true}) + 10;
+  pill(x, 28, title, {right: true, font: "400 22px 'Barlow'", ink: '#c9d5e8'});
+  const summary = learnedSummary(frame);
+  if (summary) {
+    const lights = Object.entries(summary.colours).map(([colour, count]) => `${count} ${colour}`).join(', ');
+    pill(44, 652, `Eyes: ${summary.roadUsers} road ${summary.roadUsers === 1 ? 'user' : 'users'}${summary.lights ? ' · lights read: ' + lights : ''}`,
+      {font: "400 22px 'Barlow'", ink: '#c9d5e8'});
+  }
+  if (typeof frame.phase === 'string' && frame.phase) {
+    const words = frame.phase.charAt(0).toUpperCase() + frame.phase.slice(1);
+    pill(1876, 652, `${frame.phase_title ?? 'Scenario'} · ${words}`, {right: true, ink: '#ffe9c2', line: 'rgba(255,190,110,.5)'});
+  }
+}
+
+window.film = {
+  ticks: frames.length,
+  // Draw tick `index`, `fraction` of the way to the next one, and hand back the picture as a JPEG data URL.
+  shot(index, fraction = 0, quality = .92) {
+    const last = index >= frames.length - 1;
+    scene.updateReplay(frames, index, last ? 0 : fraction, last ? 0 : fraction);
+    scene.sample(performance.now());
+    scene.placeCamera();
+    scene.renderer.render(scene.scene, scene.camera);
+    hud(frames[index]);
+    return out.toDataURL('image/jpeg', quality);
+  }
+};
+document.title = 'ADO film ready';
+</script>
+</body>
+</html>

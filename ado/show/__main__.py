@@ -3,12 +3,13 @@
     python -m ado.show build <drive folder>     make a finished drive playable
     python -m ado.show serve                    open the display on what has been built
     python -m ado.show capture ...              drive the course again, keeping cameras and lidar (needs the simulator)
+    python -m ado.show film <recording>         make a 1080p film of a built recording (Playwright and FFmpeg)
     python -m ado.show towns <town> ...         export a town's roads and signals for the display (simulator without rendering)
 """
 import sys
 from importlib import import_module
 
-COMMANDS = ("build", "serve", "capture", "towns")
+COMMANDS = ("build", "serve", "capture", "towns", "film")
 
 
 def main():
