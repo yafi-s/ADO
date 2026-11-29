@@ -15,7 +15,7 @@ FEATURES = ROOT / "web/media/map-features"
 TOWNS = {
     "Town01_Opt": (Path(os.environ.get("CARLA_TOWN01_XODR", ".local/Town01_Opt-1.0.xodr")), ROOT / "web/media/town.json"),
     "Town03_Opt": (Path(os.environ.get("CARLA_TOWN03_XODR", ".local/Town03_Opt-1.0.xodr")),
-                   ROOT / "web/media/long-city-drive/town.json"),
+                   ROOT / "web/media/learned-drive-348/town.json"),
 }
 
 
