@@ -89,5 +89,32 @@ class LiveReader(unittest.TestCase):
         made.rig.close.assert_not_called()
 
 
+def walker(x, y, vx=0.0, vy=0.0):
+    return ["pedestrian", x, y, 0.0, vx, vy, 0.2, 0.2, 0.0, 0.0]
+
+
+class Tapes(unittest.TestCase):
+    def test_walkers_get_the_velocity_their_positions_show(self):
+        from ado.eyes import tour
+        car = ["vehicle", 0.0, 0.0, 0.0, 3.0, 0.0, 2.4, 1.0, 0.0, 0.0]
+        rows = [dict(actors=[list(car), walker(10.0, 5.0)]), dict(actors=[list(car), walker(10.1, 5.0), walker(0.0, 0.0)]),
+                dict(actors=[walker(10.2, 5.05), walker(30.0, 0.0)])]
+        truth = [dict(actors=[[1], [7]]), dict(actors=[[1], [7], [8]]), dict(actors=[[7], [8]])]
+        self.assertEqual(tour.walker_velocities(rows, truth), 3)
+        self.assertEqual(rows[1]["actors"][1][4:6], [1.0, 0.0])
+        self.assertEqual(rows[0]["actors"][1][4:6], [1.0, 0.0])          # the first sighting takes the first step's
+        self.assertEqual(rows[2]["actors"][0][4:6], [1.0, 0.5])
+        self.assertEqual(rows[2]["actors"][1][4:6], [0.0, 0.0])          # 30 m in a tick: moved by the simulator
+        self.assertEqual(rows[1]["actors"][0][4:6], [3.0, 0.0])          # vehicles keep what the simulator said
+
+    def test_only_boxes_tall_enough_for_three_lamps_are_signal_heads(self):
+        from ado.eyes import record
+
+        def box(width, height, z):
+            return [[x, y, z + h] for x in (0.0, width) for y in (0.0, 0.4) for h in (0.0, height)]
+        heads = [box(0.4, 1.2, 5.0), box(0.7, 0.5, 2.9), box(0.1, 0.2, 1.3), box(0.4, 0.9, 6.0)]
+        self.assertEqual(record.vehicle_heads(heads), [heads[0], heads[3]])
+
+
 if __name__ == "__main__":
     unittest.main()

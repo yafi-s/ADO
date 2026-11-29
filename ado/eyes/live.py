@@ -15,9 +15,11 @@ reader adds) is the simulator's. Nothing here knows about a course.
 What it needs:
 
   * a rendering simulator (the lamp reader looks at camera pictures) in
-    synchronous mode at 10 Hz, and one call per tick from the first tick after
-    it was made: the detector is shown the last 0.8 s of sweeps, so skipped
-    ticks blur moving things. A second call on the same tick returns the same row;
+    synchronous mode at 10 Hz, and one call per tick from the moment it was
+    made: the detector is shown the last 0.8 s of sweeps, so skipped ticks
+    blur moving things. A second call on the same tick returns the same row.
+    Making a Reader ticks the world once, so its sensors have a reading for
+    the tick the caller is on (warm=False leaves the world alone);
   * the car the networks were trained on (vehicle.lincoln.mkz), or at least
     one whose sensors sit where `record.rig_layout()` says;
   * for the lights of a town, nothing prepared: the table of signal heads is
@@ -130,9 +132,10 @@ class Reader(runtime.EyesReader):
     lights_from_truth = False             # True: light states from the simulator, to try the detector alone
 
     def __init__(self, world, ego, route, eyes, lamps=None, *, threads=4, least=0.3, visuals=False, rig=None,
-                 **reader_options):
+                 warm=True, **reader_options):
         """eyes, lamps: the detector's and the lamp reader's .onnx files (lamps=None: no light is ever reported).
-        rig: sensors already on the car (a `Rig`), else they are mounted here. reader_options go to SceneReader."""
+        rig: sensors already on the car (a `Rig`), else they are mounted here, and with `warm` the world is
+        ticked once so that they have a reading for the tick the caller is on. reader_options go to SceneReader."""
         detector = eyes if hasattr(eyes, "detect") else runtime.Detector(eyes, threads, least)
         lamp_reader = lamps if lamps is None or hasattr(lamps, "read") else runtime.LampReader(lamps)
         sim.SceneReader.__init__(self, world, ego, route, **reader_options)
@@ -140,6 +143,8 @@ class Reader(runtime.EyesReader):
         self.tap, self.truth, self.last, self.readings, self._frame = None, None, None, None, None
         self._own_rig = rig is None
         self.rig = Rig(world, ego, visuals=visuals) if rig is None else rig
+        if rig is None and warm:
+            world.tick()                  # sensors deliver from the tick after they were mounted
 
     def raw(self):
         frame = self.world.get_snapshot().frame

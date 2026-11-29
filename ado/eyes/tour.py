@@ -78,6 +78,79 @@ def fix(folder):
     return changed
 
 
+STAGED = ("stalled", "double-parked", "cones", "bystander")
+STALLED = ("vehicle.audi.a2", "vehicle.nissan.micra", "vehicle.mini.cooper")
+VANS = ("vehicle.mercedes.sprinter", "vehicle.sprinter.mercedes", "vehicle.ford.ambulance", "vehicle.carlamotors.carlacola")
+
+
+def stage(world, rng, count, ego_point):
+    """Things a city puts in a lane, as the planner's free-roam harness stages them (ado.brain.roam.Hazard): a car
+    stalled in the lane, a van double-parked half out of it, a taper of cones across it, somebody standing at the
+    kerb. Returns (actors, {kind: how many})."""
+    import carla
+    library, road_map = world.get_blueprint_library(), world.get_map()
+    lanes = [w for w in road_map.generate_waypoints(15.0) if not w.is_junction and w.lane_type == carla.LaneType.Driving]
+    rng.shuffle(lanes)
+    made, placed, counts = [], [], {}
+
+    def first(names, where):
+        for name in names:
+            for blueprint in library.filter(name):
+                actor = world.try_spawn_actor(blueprint, where)
+                if actor is not None:
+                    return actor
+        return None
+
+    for waypoint in lanes:
+        if len(placed) >= count:
+            break
+        before, after = waypoint.previous(20.0), waypoint.next(25.0)
+        here = waypoint.transform.location
+        if not before or not after or before[0].is_junction or after[0].is_junction or here.distance(ego_point.location) < 30.0:
+            continue
+        if any(here.distance(other) < 60.0 for other in placed):
+            continue
+        beside = [lane for lane in (waypoint.get_left_lane(), waypoint.get_right_lane()) if lane is not None
+                  and lane.lane_type == carla.LaneType.Driving and lane.lane_id * waypoint.lane_id > 0]
+        kind = STAGED[len(placed) % len(STAGED)]
+        if kind in ("stalled", "cones") and not beside:
+            kind = "double-parked" if kind == "stalled" else "bystander"     # never close a street's only lane
+        pose = waypoint.transform
+        right = pose.get_right_vector()
+        new = []
+        if kind in ("stalled", "double-parked"):
+            spot = carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation)
+            if kind == "double-parked":
+                spot.location += right * 1.35
+            actor = first(STALLED if kind == "stalled" else VANS, spot)
+            if actor is not None:
+                actor.apply_control(carla.VehicleControl(hand_brake=True, brake=1.0))
+                new.append(actor)
+        elif kind == "cones":
+            cone = library.find("static.prop.trafficcone01")
+            for along, across in ((0.0, 0.45), (2.5, 0.0), (5.0, -0.45)):
+                at = waypoint.next(along)[0].transform if along else pose
+                actor = world.try_spawn_actor(cone, carla.Transform(
+                    at.location + at.get_right_vector() * (across * waypoint.lane_width) + carla.Location(z=0.2), at.rotation))
+                if actor is not None:
+                    new.append(actor)
+        else:
+            edge, lane = waypoint.lane_width / 2, waypoint.get_right_lane()
+            while lane is not None and lane.lane_type == carla.LaneType.Driving and lane.lane_id * waypoint.lane_id > 0:
+                edge += lane.lane_width
+                lane = lane.get_right_lane()
+            figures = sorted(library.filter("walker.pedestrian.*"), key=lambda bp: bp.id)
+            actor = world.try_spawn_actor(rng.choice(figures), carla.Transform(
+                pose.location + right * (edge + 1.6) + carla.Location(z=1.0), carla.Rotation(yaw=pose.rotation.yaw - 90.0)))
+            if actor is not None:
+                new.append(actor)
+        if new:
+            made.extend(new)
+            placed.append(here)
+            counts[kind] = counts.get(kind, 0) + 1
+    return made, counts
+
+
 def populate(world, client, manager, rng, vehicles, walkers, standing, props, ego_point):
     """Put the other road users down. Returns (actors to destroy at the end, walker controllers, counts)."""
     import carla
@@ -194,8 +267,10 @@ def run(world, manager, args):
     ego = world.spawn_actor(blueprint, start)
     others, controllers, rig = [], [], None
     try:
+        staged, staged_counts = stage(world, rng, args.hazards, start)
         others, controllers, counts = populate(world, client, manager, rng, args.vehicles, args.walkers, args.standing,
                                                args.props, start)
+        others, counts = staged + others, dict(counts, staged=staged_counts)
         ego.set_autopilot(True, manager.get_port())
         manager.vehicle_percentage_speed_difference(ego, 0.0)
         manager.auto_lane_change(ego, True)
@@ -263,6 +338,8 @@ def main(argv=None):
     parser.add_argument("--walkers", type=int, default=70)
     parser.add_argument("--standing", type=int, default=10, help="vehicles left standing in parking lanes and on shoulders")
     parser.add_argument("--props", type=int, default=14, help="cones and barriers on lane edges")
+    parser.add_argument("--hazards", type=int, default=8,
+                        help="things staged in a lane: stalled cars, double-parked vans, cone tapers, people at the kerb")
     parser.add_argument("--crossing", type=float, default=0.15, help="share of walkers that may cross the road anywhere")
     parser.add_argument("--unstick", type=int, default=300,
                         help="ticks the car may stand without a red light before it is put down elsewhere")
