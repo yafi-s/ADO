@@ -27,11 +27,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import screen
+from . import screen, towns
 from .paths import DEFAULT_OUT, PRIVATE, ROOT
 
 DEFAULT_TABLE = PRIVATE / "eyes/recordings/341-later-gap-d0.0/eyes.json"
-TOWN = ROOT / "web/media/learned-drive-348/town.json"      # Town03, the same file every city recording carried
 CAMERAS = ("front", "left", "right", "rear_left", "rear_right")
 FPS = 10
 
@@ -94,6 +93,7 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
         raise ValueError("Recordings of the learned driver stay outside the repository.")
     name = drive.name
     summary = json.loads((drive / "summary.json").read_text(encoding="utf8"))
+    roam = summary.get("scenario") == "roam"       # a free drive through a town, not the staged course
     grade_path = drive / "grade.json"
     grade = json.loads(grade_path.read_text(encoding="utf8")) if grade_path.is_file() else None
     scenes = read_lines(drive / "scenes.jsonl.gz")
@@ -125,7 +125,7 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
     out.mkdir(parents=True, exist_ok=True)
     with gzip.open(out / "replay.json.gz", "wt", encoding="utf8", compresslevel=6) as stream:
         json.dump(rows, stream, separators=(",", ":"), allow_nan=False)
-    shutil.copyfile(TOWN, out / "town.json")
+    shutil.copyfile(towns.town_file(header["map"]), out / "town.json")
     cameras = []
     if captured:
         for camera in CAMERAS:
@@ -135,16 +135,21 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
                 cameras.append(camera)
     models = summary.get("models", {})
     label = f"Learned driver · seed {header.get('seed', summary.get('seed'))}"
+    if roam:
+        label = f"Learned driver · {header['map'].removesuffix('_Opt')} free drive · seed {header.get('seed')}"
     entry = dict(label=label, path=name, cameras=cameras, trial_id=name, manifest=f"./media/{name}/manifest.json",
                  cohort="learned", map_url=f"./media/{name}/town.json", map=header["map"],
                  replay_url=f"./media/{name}/replay.json.gz")
     manifest = dict(trial_id=name, first_frame=rows[0]["frame"], last_frame=rows[-1]["frame"],
-                    perception_version=screen.VERSION, perceived=list(screen.PERCEIVED), given=list(screen.GIVEN),
+                    perception_version=screen.VERSION, perceived=list(screen.PERCEIVED),
+                    given=list(screen.GIVEN_ROAM if roam else screen.GIVEN),
                     notes=notes, models={key: Path(value).parent.name if isinstance(value, str) else value
                                          for key, value in models.items()},
                     grade=grade, outcome=summary.get("outcome"), duration_s=summary.get("duration_s"),
                     progress_m=summary.get("progress_m"), route_length_m=summary.get("route_length_m"),
-                    events=summary.get("events", []), seed=header.get("seed"), schedule=header.get("schedule"),
+                    events=screen.hazard_events(summary.get("hazards", [])) if roam else summary.get("events", []),
+                    roam=roam, score=summary.get("score"), hazards=summary.get("hazards"),
+                    seed=header.get("seed"), schedule=header.get("schedule"),
                     map=header["map"], cameras=cameras, ticks=len(rows), captured=captured, plan_check=check)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf8")
     (out / "entry.json").write_text(json.dumps(entry, indent=1), encoding="utf8")

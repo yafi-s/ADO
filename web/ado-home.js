@@ -576,6 +576,18 @@ function fillList(id, items) {
   list.hidden = !rows.length;
 }
 
+// A free drive has no course grade: its heading gives the distance and what went wrong, if anything.
+function roamScore(manifest) {
+  const score = manifest.score ?? {};
+  const count = (value, one, many) => `${value === 0 ? 'no' : value} ${value === 1 ? one : many}`;
+  const metres = finite(score.distance_m) ? score.distance_m : manifest.progress_m;
+  const collisions = finite(score.collisions) ? score.collisions : null;
+  const reds = finite(score.red_lights) ? score.red_lights : null;
+  return ['free drive', finite(metres) ? `${tenth.format(metres / 1000)} km` : null,
+    collisions == null ? null : count(collisions, 'collision', 'collisions'),
+    reds == null ? null : count(reds, 'red light run', 'red lights run')].filter(Boolean).join(' · ');
+}
+
 function renderLearned(frame) {
   const summary = state.source === 'recorded' ? learnedSummary(frame) : null;
   show('learned', Boolean(summary));
@@ -594,7 +606,7 @@ function renderLearned(frame) {
     (summary.reach != null ? `, ${tenth.format(summary.reach)} m in 4 s` : '') +
     (others ? ` · ${others} other ${others === 1 ? 'candidate' : 'candidates'}, each a thin line ending in a dot` : ''));
   const grade = manifest.grade;
-  text('learned-grade', grade ? (grade.passed ? 'course passed' : 'course not passed') : '', '');
+  text('learned-grade', manifest.roam ? roamScore(manifest) : grade ? (grade.passed ? 'course passed' : 'course not passed') : '', '');
   fillList('learned-perceived', manifest.perceived ?? ['Road users, traffic-light colours and the planned path']);
   fillList('learned-given', [...(manifest.given ?? ["The car's own position and the road map"]),
     'The blue band behind the car: the ground it has already covered, from its recorded positions']);
@@ -833,7 +845,7 @@ function renderTelemetry(frame) {
   const phase = typeof frame?.phase === 'string' ? sentence(frame.phase) : '';
   const context = state.source === 'training'
     ? (state.training?.subject || (frame ? 'Instructor at the controls' : ''))
-    : phase ? `Scenario · ${phase}` : '';
+    : phase ? `${typeof frame.phase_title === 'string' ? frame.phase_title : 'Scenario'} · ${phase}` : '';
   text('context', context, '');
   show('context', Boolean(context));
 

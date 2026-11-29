@@ -58,9 +58,10 @@ def _signals(road_map):
     """One entry per signal post. The road description lists a post once for every junction lane it governs."""
     posts = defaultdict(list)
     for landmark in road_map.get_all_landmarks_of_type(SIGNAL):
-        posts[int(landmark.id)].append(landmark)
+        # Most towns number their signals; some name them ("sig14").
+        posts[int(landmark.id) if str(landmark.id).lstrip('-').isdigit() else str(landmark.id)].append(landmark)
     signals = []
-    for key in sorted(posts):
+    for key in sorted(posts, key=lambda k: (isinstance(k, str), k)):
         post = posts[key][0].transform
         # The landmark points the way the traffic it governs is heading. Its lamps face the other way.
         yaw = math.radians(post.rotation.yaw)

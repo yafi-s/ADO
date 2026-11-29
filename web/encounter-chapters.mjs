@@ -15,10 +15,12 @@ const labels = {
 };
 
 function exposure(event) {
-  if (!event || !Object.hasOwn(labels, event.kind)) return null;
+  // A free drive lists its staged hazards with their own words and a number each.
+  const own = typeof event?.label === 'string' && event.label && typeof event.id === 'string';
+  if (!event || !(own || Object.hasOwn(labels, event.kind))) return null;
   const measured = stamp => Number.isFinite(stamp) && stamp >= 0;
-  const {kind} = event;
-  let label = labels[kind];
+  const kind = own ? event.id : event.kind;
+  let label = own ? event.label : labels[kind];
   let field = 'exposed_s';
   if (kind === 'signal' && measured(event.queue_exposed_s)) {
     label = 'Signal queue';

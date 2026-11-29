@@ -37,6 +37,22 @@ GIVEN = ("The car's own position, heading and speed (taken from the simulator)",
          "Pedals and steering: a fixed path follower, not a network",
          "The \"Scenario\" line and the encounter list: the course's own bookkeeping, which the driver never sees")
 
+GIVEN_ROAM = (*GIVEN[:4],
+              "The \"Hazard\" line and the hazard list: the test's own note of what it staged, which the driver never sees")
+
+
+def hazard_events(hazards):
+    """The staged hazards of a free drive, as the display's chapter marks: one per hazard, at the time it began."""
+    out = []
+    for number, hazard in enumerate(hazards):
+        if not isinstance(hazard.get("start_s"), (int, float)):
+            continue
+        label = str(hazard.get("label") or hazard.get("kind") or "hazard")
+        out.append(dict(hazard, id=f"hazard-{number}", kind=str(hazard.get("kind") or label), label=label[:1].upper() + label[1:],
+                        triggered=True, exposed=True, exposed_s=float(hazard["start_s"])))
+    return out
+
+
 # The eyes name four kinds. The display has a symbol per label, so a "vehicle" gets the symbol its listed length
 # suggests. Heights are not listed by the eyes at all: these are stand-ins for drawing only.
 HEIGHT = dict(car=1.55, truck=3.0, bus=3.1, person=1.75, bicycle=1.6, unknown=1.0)
@@ -177,6 +193,8 @@ def frame(index, trace, seen, *, route, ids, signals, plan=None, ego_z=None, sen
     out = {key: value for key, value in trace.items() if key != "planner"}
     if "posted_limit_kmh" in (trace.get("planner") or {}):
         out["posted_limit_kmh"] = trace["planner"]["posted_limit_kmh"]       # the map's limit where the car is
+    if trace.get("scenario") == "roam":
+        out["phase_title"] = "Hazard"        # what the display calls the line that shows `phase`
     out.update(run_id=run_id, destination=destination, perception_version=VERSION,
                video_index=index, video_time=round(index * dt, 3), detections=[], detection_age_s=0.0)
     path = [[round(x, 2), round(y, 2)] for x, y in route[:-1:4]] + [[round(v, 2) for v in route[-1]]]
