@@ -352,6 +352,8 @@ class _BesideLane(NamedTuple):
         return self.same_way & self.clear
 
 
+PASS_ROOM = 1.3            # m left between the car's side and a vehicle half in its lane (it scraped a van at 0.75)
+PASS_MISREAD = 0.5         # m either way that a passed vehicle is listed off its true place
 STANDING_PASSES = 0.35     # share of the rows given room for a pass that are shown with the car at rest
 PASS_STRETCH = 40.0        # m of straight route with a lane beside it that a made-up pass needs
 
@@ -571,12 +573,17 @@ def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane
     into = ((relative - entry_start[:, None]) / (entry - entry_start)[:, None]).clamp(0.0, 1.0)
     exit_start = distance + length / 2 + 5.0 * cones + EGO_FRONT + 4.0
     away = (1.0 - (relative - exit_start[:, None]) / 14.0).clamp(0.0, 1.0)
-    width_needed = (EGO_HALF_WIDTH + width / 2 + ROOM - park).clamp_min(1.0)
+    width_needed = (EGO_HALF_WIDTH + width / 2 + PASS_ROOM - park).clamp_min(1.8)
     shift = torch.where(van, side * width_needed, offset)[:, None] * into.square() * (3.0 - 2.0 * into)
     shift = shift * away.square() * (3.0 - 2.0 * away)
     point, direction = _pass_point(path, travel)
     moved = point + shift[..., None] * torch.stack([-direction[..., 1], direction[..., 0]], dim=-1)
     target = torch.where(waiting[:, None, None], held, future)
+    # The detector places a vehicle up to half a metre off. The target is made for where the obstacle really
+    # is, and the list then shows it that much to one side, so the room left does not hang on an exact reading.
+    off = (torch.rand(count, device=device) - 0.5) * 2 * PASS_MISREAD
+    seen = (passing | waiting) & ~cones
+    agents[seen, -1, 1] = (agents[seen, -1, 1].float() + off[seen]).to(agents.dtype)
     return dict(inputs, agents=agents, agent_mask=mask), torch.where(passing[:, None, None], moved, target).to(future.dtype)
 
 

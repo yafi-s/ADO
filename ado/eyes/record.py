@@ -117,7 +117,8 @@ def light_table(world):
     for light in world.get_actors().filter("traffic.traffic_light"):
         stops = []
         for waypoint in light.get_stop_waypoints():
-            at, arrow = waypoint.transform.location, waypoint.transform.get_forward_vector()
+            from ado.brain.sim import stop_location          # the same point the planner's ground truth lists
+            at, arrow = stop_location(waypoint), waypoint.transform.get_forward_vector()
             stops.append([round(at.x, 3), round(at.y, 3), round(arrow.x, 4), round(arrow.y, 4)])
         if stops:
             table.append(dict(id=light.id, stops=stops,

@@ -330,7 +330,7 @@ def populate(world, tm, rng, vehicles, walkers, keep_clear, seed):
     tm.set_random_device_seed(seed)
     tm.set_global_distance_to_leading_vehicle(2.0)
     world.set_pedestrians_seed(seed)
-    world.set_pedestrians_cross_factor(0.25)
+    world.set_pedestrians_cross_factor(0.05)                # few walkers wander into the road: the Traffic Manager's cars run them down
     spawned = []
     models = sorted((bp for bp in library.filter("vehicle.*")), key=lambda bp: bp.id)
     spots = sorted(road_map.get_spawn_points(), key=lambda p: (round(p.location.x, 1), round(p.location.y, 1)))
@@ -442,7 +442,7 @@ class Score:
         self.signals = []                                   # lights whose stop line the route crosses
         for light in world.get_actors().filter("traffic.traffic_light"):
             for stop in light.get_stop_waypoints():
-                at, yaw = stop.transform.location, stop.transform.rotation.yaw
+                at, yaw = sim.stop_location(stop), stop.transform.rotation.yaw
                 station = route.station(at.x, at.y)
                 x, y, heading = route.at(station)
                 if math.hypot(x - at.x, y - at.y) < 1.6 and abs((yaw - heading + 180) % 360 - 180) < 35:
@@ -530,6 +530,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
     tow: a hazard the car has stood at for this many seconds is taken away and counted as not passed, so one
     blocked lane does not hide how the rest of the route is driven. 0 leaves it there."""
     carla = _carla()
+    sim.STOP_AT_JUNCTION = True         # this harness lists stop points at the junction's edge (see sim.stop_location)
     rng = random.Random(seed)
     road_map = world.get_map()
     wps = choose_route(road_map, rng, length)

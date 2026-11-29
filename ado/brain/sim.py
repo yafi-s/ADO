@@ -156,6 +156,28 @@ def within_reach(actors, ego, reach=EYES_REACH):
     return kept
 
 
+STOP_AT_JUNCTION = False   # set by a harness: list each light's stop point at the junction's edge, not where the map has it
+
+
+def stop_location(waypoint, short=1.5):
+    """Where a light's stop point is listed. The map's own point, or with STOP_AT_JUNCTION the place `short`
+    metres before the lane runs into its junction: in Town10 the map's points lie 5 to 7 m back from there, and a
+    car that leaves its usual gap to them stops a car's length and more short of the line."""
+    at = waypoint.transform.location
+    if not STOP_AT_JUNCTION:
+        return at
+    here, gone = waypoint, 0.0
+    while gone < 12.0 and not here.is_junction:
+        ahead = here.next(0.5)
+        if not ahead:
+            break
+        here, gone = ahead[0], gone + 0.5
+    if not here.is_junction or gone <= short:
+        return at
+    back = waypoint.next(gone - short)
+    return back[0].transform.location if back else at
+
+
 class SceneReader:
     """Reads the live world. This is the only part that touches simulator objects."""
     REACH = 100.0
@@ -176,8 +198,7 @@ class SceneReader:
         self.path = mirror(self.route)
         self.lights = []
         for light in world.get_actors().filter("traffic.traffic_light"):
-            stops = [(round(w.transform.location.x, 3), round(w.transform.location.y, 3))
-                     for w in light.get_stop_waypoints()]
+            stops = [(round(at.x, 3), round(at.y, 3)) for at in map(stop_location, light.get_stop_waypoints())]
             if stops:
                 self.lights.append((light, stops))
         box = ego.bounding_box

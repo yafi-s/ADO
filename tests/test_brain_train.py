@@ -188,9 +188,12 @@ class Training(unittest.TestCase):
     def test_clear_lane_passes_with_box_clearance_and_keeps_the_pace(self):
         from ado.brain.train import EGO_FRONT, add_passes
 
+        from unittest.mock import patch
+        from ado.brain import train as trainer
         inputs, future = passing_road(256)
         torch.manual_seed(15)
-        out, target = add_passes(inputs, future, 1, occupied=0, crawling=0)
+        with patch.object(trainer, "PASS_MISREAD", 0.0):          # the obstacle listed where it is, to measure the room
+            out, target = add_passes(inputs, future, 1, occupied=0, crawling=0)
         self.assertTrue(out["agent_mask"][:, -1].all())
         car = out["agents"][:, -1]
         centred = (car[:, 6] == 4.6) & (car[:, 1] == 0)
@@ -206,8 +209,8 @@ class Training(unittest.TestCase):
             self.assertTrue((room[alongside] >= 0.3 - 1e-4).all())
             if slot == -1:
                 self.assertTrue((target[..., 1][alongside & centred[:, None]] >= 3.0).all())
-                self.assertTrue((room[alongside & van[:, None]] >= 0.75 - 1e-4).all())
-        self.assertTrue((target[van, :, 1].amax(dim=1) < 2.0).all())
+                self.assertTrue((room[alongside & van[:, None]] >= 1.3 - 1e-4).all())
+        self.assertTrue((target[van, :, 1].amax(dim=1) < 2.6).all())
         self.assertTrue((target[centred, :, 1].amax(dim=1) >= 3.5 - 1e-4).all())    # every pass reaches the lane beside
         self.assertTrue((target[centred, -1, 1] == 0).any())
         cones = car[:, 8:].sum(dim=1) == 0
