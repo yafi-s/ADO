@@ -152,7 +152,7 @@ class Planner(unittest.TestCase):
         self.assertTrue((target[blocked, 1:, 0] >= target[blocked, :-1, 0] - 1e-4).all())          # never reverses
         # Beside the route and untouched samples: the recorded target is unchanged.
         torch.testing.assert_close(target[~blocked], future[~blocked])
-        self.assertTrue((obstacle[placed, 4:6] == 0).all())                                        # stationary
+        self.assertTrue((obstacle[blocked | (placed & (obstacle[:, 9] == 0)), 4:6] == 0).all())     # stationary
 
     def test_standing_road_users_can_be_reported_facing_another_way(self):
         from ado.brain.train import turn_standing

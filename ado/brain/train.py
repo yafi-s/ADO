@@ -17,6 +17,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -153,6 +154,20 @@ def _ease_to(travelled, speed, limit, ease):
     return torch.minimum(torch.stack(out, dim=1), travelled)
 
 
+def _obstacle_limit(distance, half_length, pace, gap, seconds):
+    """Farthest the ego centre can go while leaving room behind an obstacle."""
+    return (distance[:, None] + pace[:, None] * seconds[None]
+            - (half_length + EGO_FRONT + gap + 0.8 * pace)[:, None]).clamp_min(0)
+
+
+def _claim_rows(chosen, available):
+    """Use only unclaimed rows when making several kinds of practice example in one batch."""
+    if available is not None:
+        chosen = chosen & available
+        available.logical_and_(~chosen)
+    return chosen
+
+
 BEND_SIDEWAYS = 2.0        # m/s2 across the car that a made-up bend is taken at
 
 
@@ -170,14 +185,14 @@ def _bent(points, start, radius, angle):
     return torch.stack([out_x, out_y * side], dim=-1), turned * side
 
 
-def add_bends(inputs, future, share, ease=2.0):
+def add_bends(inputs, future, share, ease=2.0, sideways=BEND_SIDEWAYS, *, available=None):
     """Counterfactual training samples: a sharp bend put into a straight road.
 
     Recorded drivers reach a tight corner already slow, so the data never shows one coming up at speed, and the
     planner arrives at a 6 m corner at 35 km/h. For a share of the samples on a straight road everything from 8 to
     35 m ahead is bent through 60 to 100 degrees on a 5 to 14 m radius: route, lanes, road users, lights and the
     recorded path. The target follows the bent path and brakes at `ease` m/s2 to be at the speed the bend can be
-    taken at (BEND_SIDEWAYS across the car) where it begins, holds that round it and pulls away after. A bend
+    taken at (`sideways` m/s2 across the car) where it begins, holds that round it and pulls away after. A bend
     that could not be slowed for at 3 m/s2 is not made. The targets here are designed, not recorded.
     """
     count, device = future.shape[0], future.device
@@ -189,9 +204,10 @@ def add_bends(inputs, future, share, ease=2.0):
     radius = 5.0 + 9.0 * torch.rand(count, device=device)
     angle = torch.deg2rad(60.0 + 40.0 * torch.rand(count, device=device))
     angle = angle * torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
-    corner = (BEND_SIDEWAYS * radius).sqrt()
+    corner = (sideways * radius).sqrt()
     needed = (speed ** 2 - corner ** 2) / (2.0 * start)
     chosen = (torch.rand(count, device=device) < share) & straight & (travelled[:, -1] >= 6.0) & (needed <= 3.0)
+    chosen = _claim_rows(chosen, available)
 
     def bend(values):
         shape = (count,) + (1,) * (values.dim() - 2)
@@ -229,7 +245,7 @@ def add_bends(inputs, future, share, ease=2.0):
 
 
 def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None, ease=0.0,
-                  slow=0.0):
+                  slow=0.0, passable=None, *, available=None):
     """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
 
     Recorded drivers brake early, so the data hardly ever shows a car arriving
@@ -238,7 +254,8 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     the car would be a stand-off short of the object. This part of the target is
     designed, not recorded. For another share the object is placed in the next
     lane and the target is left alone, so nearby objects off the route are not
-    taught as a reason to slow. A share `slow` of the objects on the route are not standing but moving along it at
+    taught as a reason to slow. Most pedestrians there walk along the road. Where `passable` is true, only
+    pedestrians are put on the route. A share `slow` of the objects on the route move along it at
     up to 5 m/s (a pedestrian up to 1.5): the target then closes up and follows, the stand-off plus 0.8 s of the
     object's speed behind it, because a planner shown only standing objects drives into a crawling one.
     """
@@ -255,6 +272,10 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     lateral = torch.where(blocked, torch.rand(count, device=device) - 0.5,
                           side * (3.2 + 1.3 * torch.rand(count, device=device)))
     walker = torch.rand(count, device=device) < 0.3
+    if passable is not None:
+        touched = touched & ~(blocked & passable & ~walker)
+    touched = _claim_rows(touched, available)
+    blocked = blocked & touched
     row = torch.zeros(count, scene.AGENT_FEATURES, device=device)
     row[:, 0:2] = point + lateral[:, None] * normal
     row[:, 2:4] = direction
@@ -262,7 +283,14 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     if slow > 0:
         moving = blocked & (torch.rand(count, device=device) < slow)
         pace = torch.where(moving, 0.5 + torch.rand(count, device=device) * torch.where(walker, 1.0, 4.5), pace)
-        row[:, 4:6] = pace[:, None] * direction
+    velocity = pace
+    if beside > 0:
+        walking = touched & ~blocked & walker & (torch.rand(count, device=device) < 0.7)
+        walk_pace = 0.8 + 0.8 * torch.rand(count, device=device)
+        walk_direction = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
+        row[:, 2:4] = torch.where(walking, walk_direction, 1.0)[:, None] * direction
+        velocity = torch.where(walking, walk_pace, pace)
+    row[:, 4:6] = velocity[:, None] * row[:, 2:4]
     row[:, 6] = torch.where(walker, 0.8, 4.6)
     row[:, 7] = torch.where(walker, 0.8, 2.0)
     row[rows, torch.where(walker, 9, 8)] = 1.0
@@ -274,8 +302,7 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
 
     gap = torch.where(walker, stand_off if walker_stand_off is None else walker_stand_off, stand_off)
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
-    limit = (distance[:, None] + pace[:, None] * seconds[None]
-             - (torch.where(walker, 0.4, 2.3) + EGO_FRONT + gap + 0.8 * pace)[:, None]).clamp_min(0)
+    limit = _obstacle_limit(distance, torch.where(walker, 0.4, 2.3), pace, gap, seconds)
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     speed = inputs["ego"][:, 0].float() if ease > 0 else None
@@ -287,7 +314,202 @@ EGO_HALF_WIDTH = 1.0
 ROOM, MOST_SHIFT = 0.75, 0.45        # m: the room to leave beside a small object, and the most to move over for it
 
 
-def add_margins(inputs, future, share):
+def _route_coordinates(points, path, chunk=128):
+    """Project batched points onto the route, returning arc length and lateral offset (+left).
+
+    The path starts at the ego. Extend its first and last segments to measure traffic behind the ego or past the
+    mapped route. Work in chunks so projecting all the lane points does not dominate a large GPU batch.
+    """
+    stations, offsets = [], []
+    for points, path in zip(points.float().split(chunk), path.float().split(chunk)):
+        steps = path[:, 1:] - path[:, :-1]
+        length = steps.norm(dim=-1)
+        direction = steps / length.clamp_min(1e-4)[..., None]
+        start = length.cumsum(dim=1) - length
+        valid = length > 1e-4
+        first = valid.int().argmax(dim=1)
+        last = length.shape[1] - 1 - valid.flip(dims=(1,)).int().argmax(dim=1)
+        segments = torch.arange(length.shape[1], device=path.device)
+        delta = points[:, :, None] - path[:, None, :-1]
+        along = (delta * direction[:, None]).sum(dim=-1)
+        along = torch.where(segments == first[:, None, None], along, along.clamp_min(0))
+        along = torch.where(segments == last[:, None, None], along, torch.minimum(along, length[:, None]))
+        distance = (delta - along[..., None] * direction[:, None]).square().sum(dim=-1)
+        closest = distance.masked_fill(~valid[:, None], float("inf")).argmin(dim=-1, keepdim=True)
+        lateral = direction[:, None, :, 0] * delta[..., 1] - direction[:, None, :, 1] * delta[..., 0]
+        stations.append((start[:, None] + along).gather(-1, closest).squeeze(-1))
+        offsets.append(lateral.gather(-1, closest).squeeze(-1))
+    return torch.cat(stations), torch.cat(offsets)
+
+
+class _BesideLane(NamedTuple):
+    offset: torch.Tensor
+    same_way: torch.Tensor
+    clear: torch.Tensor
+
+    @property
+    def passable(self):
+        return self.same_way & self.clear
+
+
+def _pass_lanes(inputs, future):
+    """Find the best beside lane, preferring a clear same-way lane. Offset zero means ineligible."""
+    route = inputs["route"].float()
+    path = torch.cat([torch.zeros_like(route[:, :1]), route], dim=1)
+    steps = path[:, 1:] - path[:, :-1]
+    length = steps.norm(dim=-1)
+    axis = torch.nn.functional.normalize(route[:, -1], dim=-1)
+    turn = torch.atan2(axis[:, None, 0] * steps[..., 1] - axis[:, None, 1] * steps[..., 0],
+                       (axis[:, None] * steps).sum(dim=-1))
+    turn = torch.where(length > 1e-4, turn, 0.0)
+    straight = (turn.amax(dim=1) - turn.amin(dim=1) < math.radians(12.0)) & (length.sum(dim=1) >= 59.0)
+    follows = _on_route(future, route).amax(dim=1) <= 1.0
+    agents, controls = inputs["agents"], inputs["controls"]
+    at, lateral = _route_coordinates(agents[..., :2], path)
+    control_at, _ = _route_coordinates(controls[..., :2], path)
+    lead = inputs["agent_mask"] & (at >= 0.0) & (at <= 60.0) & (lateral.abs() <= 2.0)
+    stopping = ((controls[..., 2] + controls[..., 3] + controls[..., 5] > 0) & (controls[..., 6] > 0)
+                & inputs["control_mask"] & (control_at >= 0.0) & (control_at <= 60.0))
+    usable = straight & follows & ~lead.any(dim=1) & ~stopping.any(dim=1)
+
+    pieces = inputs["lanes"].float()
+    lane_at, lane_side = _route_coordinates(pieces.flatten(1, 2), path)
+    lane_at, lane_side = lane_at.reshape(pieces.shape[:-1]), lane_side.reshape(pieces.shape[:-1])
+    heading = torch.nn.functional.normalize(pieces[:, :, -1] - pieces[:, :, 0], dim=-1)
+    _, route_heading = _along(path, lane_at.mean(dim=-1))
+    alignment = (heading * route_heading).sum(dim=-1)
+    best = torch.zeros_like(at[:, 0], dtype=torch.long)
+    offset = torch.zeros_like(at[:, 0])
+    same_way = torch.zeros_like(usable)
+    clear = torch.zeros_like(usable)
+    for way in (1, -1):
+        for side in (1, -1):
+            beside = ((side * lane_side >= 2.7) & (side * lane_side <= 4.5)
+                      & (inputs["lane_mask"] & (way * alignment > 0.7))[..., None])
+            start = lane_at.masked_fill(~beside, float("inf")).amin(dim=-1)
+            end = lane_at.masked_fill(~beside, -float("inf")).amax(dim=-1)
+            spans = (start < end) & (start <= 45.0) & (end >= 10.0)
+            start, order = start.clamp_min(10.0).masked_fill(~spans, float("inf")).sort(dim=1)
+            end = end.masked_fill(~spans, -float("inf")).gather(1, order).cummax(dim=1).values
+            gap = ((start[:, 1:] > end[:, :-1] + 0.05) & spans.gather(1, order)[:, 1:]).any(dim=1)
+            exists = usable & (start[:, 0] <= 10.05) & (end[:, -1] >= 44.95) & ~gap
+            measured = beside & spans[..., None] & (lane_at >= 10.0) & (lane_at <= 45.0)
+            centre = lane_side.masked_fill(~measured, 0.0).sum(dim=(1, 2)) / measured.sum(dim=(1, 2)).clamp_min(1)
+            in_lane = ((lateral - centre[:, None]).abs() <= 1.6) & (at >= -30.0)
+            in_lane = in_lane & (at <= (60.0 if way == 1 else 80.0)) & inputs["agent_mask"]
+            empty = exists & ~in_lane.any(dim=1)
+            rank = exists.long() * (2 if way == 1 else 1) + 2 * empty.long()
+            better = rank > best
+            offset = torch.where(better, centre, offset)
+            same_way = torch.where(better, way == 1, same_way)
+            clear = torch.where(better, empty, clear)
+            best = torch.maximum(best, rank)
+    return _BesideLane(offset, same_way, clear)
+
+
+def _pass_point(path, station):
+    """Like _along, extending the route at either end for signed travel or a closing car behind us."""
+    length = (path[:, 1:] - path[:, :-1]).norm(dim=-1).sum(dim=1, keepdim=True)
+    within = torch.minimum(station.clamp_min(0), (length - 1e-4).clamp_min(0))
+    point, direction = _along(path, within)
+    return point + (station - within)[..., None] * direction, direction
+
+
+def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane=None, stand_off=STAND_OFF,
+               ease=0.0, available=None):
+    """Put a stopped or crawling obstacle ahead and pass it if the beside lane is clear.
+
+    Steer out before reaching the obstacle and back after clearing it. Behind a van parked off centre, just give
+    it room. If the beside lane is occupied, show a vehicle there and brake or follow as in add_obstacles.
+    """
+    count, device = len(future), future.device
+    wanted = max(0, min(count, round(share * count)))
+    if not wanted:
+        return inputs, future
+    offset, same_way, clear = _pass_lanes(inputs, future) if beside_lane is None else beside_lane
+    draw = torch.rand(count, device=device)
+    blocked = ~clear | (torch.rand(count, device=device) < occupied)
+    eligible = (offset != 0) & (blocked | same_way | (torch.rand(count, device=device) < 0.5))
+    kind = torch.rand(count, device=device)
+    van, cones = (kind >= 0.6) & (kind < 0.8), kind >= 0.8
+    slots = torch.arange(scene.AGENTS, device=device)
+    free = (~inputs["agent_mask"] & (slots < scene.AGENTS - 1)
+            & (~cones[:, None] | (slots < scene.AGENTS - 3)))
+    beside_slot = torch.where(free, slots, -1).amax(dim=1)
+    eligible = eligible & (~blocked | (beside_slot >= 0))
+    if available is not None:
+        eligible = eligible & available
+    selected = draw.masked_fill(~eligible, -1.0).topk(wanted).indices
+    chosen = torch.zeros_like(eligible).scatter_(0, selected, True) & eligible
+    chosen = _claim_rows(chosen, available)
+    passing, waiting = chosen & ~blocked, chosen & blocked
+
+    distance = 8.0 + 32.0 * torch.rand(count, device=device)
+    length = torch.where(cones, 0.4, torch.where(van, 5.5, 4.6))
+    width = torch.where(cones, 0.4, torch.where(van, 2.1, 2.0))
+    side = offset.sign()
+    park = torch.where(van, 1.0 + 0.5 * torch.rand(count, device=device), 0.0)
+    moving = ~cones & (torch.rand(count, device=device) < crawling)
+    pace = torch.where(moving, 0.5 + 2.5 * torch.rand(count, device=device), 0.0)
+    route = inputs["route"].float()
+    path = torch.cat([torch.zeros_like(route[:, :1]), route], dim=1)
+    ego = inputs["ego"].float()
+    speed = ego[:, 0]
+    agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+
+    def place(active, slot, station, lateral, course, speed, length, width, vehicle):
+        point, direction = _pass_point(path, station[:, None])
+        point, direction = point[:, 0], direction[:, 0]
+        normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+        heading = direction * course[:, None]
+        row = torch.zeros_like(agents[:, 0])
+        row[:, :2], row[:, 2:4], row[:, 4:6] = point + lateral[:, None] * normal, heading, speed[:, None] * heading
+        row[:, 6], row[:, 7], row[:, 8] = length, width, vehicle
+        if isinstance(slot, torch.Tensor):
+            slot = slot[active]
+        agents[active, slot], mask[active, slot] = row[active], True
+
+    forward = torch.ones_like(speed)
+    first_side = -side * torch.where(cones, 1.2, park)
+    place(chosen, -1, distance, first_side, forward, pace, length, width, (~cones).float())
+    for slot, further, lateral in ((-2, 2.5, 0.0), (-3, 5.0, 1.2)):
+        place(chosen & cones, slot, distance + further, lateral * side, forward, pace, 0.4, 0.4, 0.0)
+    beside_at = torch.where(same_way, -25.0 + 37.0 * torch.rand(count, device=device),
+                           15.0 + 45.0 * torch.rand(count, device=device))
+    beside_pace = torch.where(same_way, speed.clamp_min(4.0) + 4.0 * torch.rand(count, device=device),
+                             6.0 + 6.0 * torch.rand(count, device=device))
+    place(waiting, beside_slot, beside_at, offset, torch.where(same_way, forward, -forward), beside_pace, 4.6, 2.0, 1.0)
+
+    seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    steps = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1)
+    limit = _obstacle_limit(distance, length / 2, pace, stand_off, seconds)
+    held, _ = _along(logged, _ease_to(steps.cumsum(dim=1), speed, limit, ease))
+
+    posted = torch.where(ego[:, 2] > 0, ego[:, 1].clamp_min(0), float("inf"))
+    start = torch.minimum(speed, posted)
+    cruise = torch.minimum(torch.maximum(speed, (pace + 3.0).clamp_min(5.0)), posted)
+    accelerating = torch.minimum(seconds, ((cruise - start) / PULL_AWAY)[:, None])
+    pull = (start[:, None] * accelerating + 0.5 * PULL_AWAY * accelerating.square()
+            + cruise[:, None] * (seconds - accelerating))
+    travel = torch.maximum(torch.minimum(steps, posted[:, None] * scene.FUTURE_DT).cumsum(dim=1), pull)
+    relative = travel - pace[:, None] * seconds
+    # For a close obstacle, begin steering at the ego rather than assuming a shift already happened behind it.
+    entry = distance - length / 2 - EGO_FRONT - 1.0
+    entry_start = (entry - entry.clamp(4.5, 14.0)).clamp_min(0)
+    into = ((relative - entry_start[:, None]) / (entry - entry_start)[:, None]).clamp(0.0, 1.0)
+    exit_start = distance + length / 2 + 5.0 * cones + EGO_FRONT + 4.0
+    away = (1.0 - (relative - exit_start[:, None]) / 14.0).clamp(0.0, 1.0)
+    width_needed = (EGO_HALF_WIDTH + width / 2 + ROOM - park).clamp_min(1.0)
+    shift = torch.where(van, side * width_needed, offset)[:, None] * into.square() * (3.0 - 2.0 * into)
+    shift = shift * away.square() * (3.0 - 2.0 * away)
+    point, direction = _pass_point(path, travel)
+    moved = point + shift[..., None] * torch.stack([-direction[..., 1], direction[..., 0]], dim=-1)
+    target = torch.where(waiting[:, None, None], held, future)
+    return dict(inputs, agents=agents, agent_mask=mask), torch.where(passing[:, None, None], moved, target).to(future.dtype)
+
+
+def add_margins(inputs, future, share, *, available=None):
     """Counterfactual training samples: small objects at the edge of the lane, and a target that gives them room.
 
     Recorded and simulated drivers hold the lane centre past cones and boards however close those stand. For a
@@ -301,6 +523,7 @@ def add_margins(inputs, future, share):
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     chosen = ((torch.rand(count, device=device) < share) & (travelled[:, -1] >= 5.0)
               & (_on_route(future, inputs["route"]).max(dim=1).values < 1.0))
+    chosen = _claim_rows(chosen, available)
     distance = 8.0 + 30.0 * torch.rand(count, device=device)
     side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
     beside = 1.5 + 0.6 * torch.rand(count, device=device)
@@ -329,7 +552,7 @@ CLEAR_OF_WALKER = 4.0      # the same for a pedestrian crossing ahead
 NOSE_TO_LINE = 1.0         # m to leave between the car's nose and the stop point of a red light
 
 
-def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
+def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, available=None):
     """Counterfactual training samples: a red light on the route where the recording has none.
 
     Recorded stops at a light mostly end behind other cars, and maps differ in where they put the stop point, so
@@ -353,8 +576,8 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
     draw = torch.rand(count, device=device)
     usable = ((travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1]
               & (speed ** 2 / (2.0 * limit.clamp_min(0.25)) <= 3.0))
-    red = (draw < share) & usable
-    touched = (draw < share * (1.0 + harmless)) & usable
+    touched = _claim_rows((draw < share * (1.0 + harmless)) & usable, available)
+    red = (draw < share) & touched
     green = touched & ~red & (torch.rand(count, device=device) < 0.5)
     aside = touched & ~red & ~green
     point, direction = _along(route, distance)
@@ -373,7 +596,7 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None):
 
 
 def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, line=0.0, nose_to_line=None,
-                 linger=0.0):
+                 linger=0.0, *, available=None):
     """Counterfactual training samples: a vehicle driving across the path the car is about to take.
 
     Recorded drivers rarely meet one at speed, and a planner that has not learnt to give way turns across
@@ -450,6 +673,8 @@ def add_crossers(inputs, future, share, harmless=0.5, turning=0.0, ease=0.0, lin
     row[:, 6] = torch.where(walker, 0.8, 4.6)
     row[:, 7] = torch.where(walker, 0.8, 2.0)
     row[rows, torch.where(walker, 9, 8)] = 1.0
+    touched = _claim_rows(touched, available)
+    conflict = conflict & touched
     agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
     agents[touched, -4] = row[touched].to(agents.dtype)
     mask[touched, -4] = True
@@ -478,7 +703,7 @@ PULL_AWAY = 1.8        # m/s2: how briskly a stalled copy is shown getting back 
 
 
 def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose_to_line=None, line_any=False,
-                   setting_off=0.0, caution=0.0):
+                   setting_off=0.0, caution=0.0, *, available=None):
     """Counterfactual training samples: oncoming traffic while the left turn is still ahead of the car.
 
     add_crossers puts a vehicle across the next four seconds of driving, so a planner learns to give way only once
@@ -545,7 +770,8 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
     at_line = touched & lined
     hold = torch.where(at_line, torch.minimum(hold, behind), hold)
     late = conflict & (speed ** 2 / (2.0 * hold.clamp_min(0.25)) > 3.0)
-    touched, conflict, at_line = touched & ~late, conflict & ~late, at_line & ~late
+    touched = _claim_rows(touched & ~late, available)
+    conflict, at_line = conflict & touched, at_line & touched
     car = torch.zeros(count, scene.AGENT_FEATURES, device=device)
     car[:, 0:2] = route[rows, first] - back[:, None] * course
     car[:, 2:4], car[:, 4:6] = course, pace[:, None] * course
@@ -598,7 +824,7 @@ def limit_view(inputs, share, behind=100.0, ahead=100.0, aside=52.0):
     return dict(inputs, agents=agents * mask[..., None], agent_mask=mask)
 
 
-def add_stalls(inputs, future, share, allowed, bystanders=0.0):
+def add_stalls(inputs, future, share, allowed, bystanders=0.0, *, available=None):
     """Counterfactual training samples: the car at rest in a scene the recorded driver drove straight through.
 
     Recorded cars at rest mostly stay at rest, so a planner that ever stops for no reason never learns to leave.
@@ -615,6 +841,7 @@ def add_stalls(inputs, future, share, allowed, bystanders=0.0):
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     chosen = ((torch.rand(len(future), device=future.device) < share) & allowed
               & (inputs["ego"][:, 0] >= 2.0) & (travelled[:, -1] >= 6.0))
+    chosen = _claim_rows(chosen, available)
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=future.device)
     held, _ = _along(logged, torch.minimum(travelled, 0.5 * PULL_AWAY * seconds ** 2))
     ego = inputs["ego"].clone()
@@ -881,6 +1108,12 @@ def main(argv=None):
     parser.add_argument("--obstacles", type=float, default=0.0,
                         help="share of training samples given a made-up stationary object on the route "
                              "(two thirds as many more get one in the next lane)")
+    parser.add_argument("--passes", type=float, default=0.0,
+                        help="share of training samples given an obstacle to pass when the next lane is clear")
+    parser.add_argument("--passes-occupied", type=float, default=0.3,
+                        help="share of the passing examples with a car put in the next lane so the ego waits")
+    parser.add_argument("--passes-crawling", type=float, default=0.3,
+                        help="share of the vehicles to pass or follow that are moving slowly")
     parser.add_argument("--stalls", type=float, default=0.0,
                         help="share of training samples where the driver keeps going that are shown with the car "
                              "at rest and a target that pulls away along the recorded path")
@@ -925,6 +1158,8 @@ def main(argv=None):
     parser.add_argument("--bends", type=float, default=0.0,
                         help="share of the samples on a straight road that are given a sharp bend ahead, with a "
                              "target that slows for it in time and follows it round")
+    parser.add_argument("--bend-sideways", type=float, default=BEND_SIDEWAYS,
+                        help="sideways acceleration in m/s2 at the target speed through made-up bends")
     parser.add_argument("--slow-leads", type=float, default=0.0,
                         help="share of the made-up objects on the route that move along it slowly instead of standing, "
                              "with a target that closes up and follows")
@@ -1049,6 +1284,7 @@ def main(argv=None):
         order = (torch.randperm(count, device=device) if weights is None
                  else torch.multinomial(weights, count, replacement=True))
         running, batches, tick = 0.0, 0, time.time()
+        first_passes = ""
         for start in range(0, count, args.batch):
             progress = (time.time() - begun) / budget if budget else step / total_steps
             if progress >= 1.0:
@@ -1059,27 +1295,42 @@ def main(argv=None):
                 group["lr"] = rate
             index = order[start:start + args.batch]
             inputs, future = inputs_at(train, index), train["future"][index]
+            available, passable = None, None
+            if args.passes > 0:
+                available = torch.ones(len(future), device=device, dtype=torch.bool)
+                beside_lane = _pass_lanes(inputs, future)
+                passable = beside_lane.passable
             if args.bends > 0:
-                inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0)
+                inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0,
+                                           sideways=args.bend_sideways, available=available)
             if args.stalls > 0:
-                inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index], args.bystanders)
+                inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index], args.bystanders,
+                                            available=available)
             if args.red_lights > 0:
-                inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line)
+                inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line,
+                                                available=available)
             if args.left_ahead > 0:
                 inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
                                                 line=args.left_at_line, nose_to_line=args.nose_to_line,
                                                 line_any=args.left_line_any, setting_off=args.setting_off,
-                                                caution=args.left_caution)
+                                                caution=args.left_caution, available=available)
             if args.crossers > 0 or args.oncoming > 0:
                 inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
                                               line=args.left_at_line, nose_to_line=args.nose_to_line,
-                                              linger=args.walkers_linger)
+                                              linger=args.walkers_linger, available=available)
             if args.margins > 0:
-                inputs, future = add_margins(inputs, future, args.margins)
+                inputs, future = add_margins(inputs, future, args.margins, available=available)
             if args.obstacles > 0:
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
                                                args.stand_off, args.walker_stand_off, ease=args.ease,
-                                               slow=args.slow_leads)
+                                               slow=args.slow_leads, passable=passable, available=available)
+            if args.passes > 0:
+                before = available.clone() if start == 0 else None
+                inputs, future = add_passes(inputs, future, args.passes, args.passes_occupied, args.passes_crawling,
+                                            beside_lane=beside_lane, stand_off=args.stand_off, ease=args.ease,
+                                            available=available)
+                if before is not None:
+                    first_passes = f"  pass rows {int((before & ~available).sum())}/{len(future)} in first batch"
             if args.limit_view > 0:
                 inputs = limit_view(inputs, args.limit_view)
             if not args.no_augment:
@@ -1128,7 +1379,7 @@ def main(argv=None):
             history[-1]["extra_val_ade"] = extra_ade
             score, note = 0.5 * (ade + extra_ade), f"  extra ADE {extra_ade:.3f} m"
         print(f"epoch {epoch:3d}  loss {running / batches:.4f}  val ADE {ade:.3f} m  "
-              f"best-of-{args.modes} {min_ade:.3f} m{note}  {time.time() - tick:.1f} s", flush=True)
+              f"best-of-{args.modes} {min_ade:.3f} m{note}  {time.time() - tick:.1f} s{first_passes}", flush=True)
         if average is not None or score < best:        # with averaging, the latest average is the model
             best, best_state = score, copy.deepcopy(judged.state_dict())
         if time.time() - probed > args.probe_minutes * 60:
