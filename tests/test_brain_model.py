@@ -58,6 +58,30 @@ def synthetic(count, seed):
 
 @unittest.skipIf(torch is None, "PyTorch, onnx and onnxruntime are only installed where training runs")
 class Planner(unittest.TestCase):
+    def test_v1_checkpoint_gives_identical_paths_and_logits_with_any_limit(self):
+        from ado.brain.model import Brain, SPEED
+        from ado.brain.train import inputs_at
+
+        torch.manual_seed(8)
+        legacy = Brain(dim=32, layers=1, decoder_layers=1).eval()
+        legacy.ego[0] = torch.nn.Linear(1, 32)
+        legacy.ego.register_forward_pre_hook(lambda _, args: (args[0] / SPEED,))
+        checkpoint = legacy.state_dict()
+        model = Brain(dim=32, layers=1, decoder_layers=1).eval()
+        model.load_state_dict(checkpoint)
+        torch.testing.assert_close(model.ego[0].weight[:, :1], checkpoint["ego.0.weight"], rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(model.ego[0].weight[:, 1:]).item(), 0)
+        inputs = inputs_at({k: torch.from_numpy(v) for k, v in synthetic(8, 6).items()}, slice(None))
+        with torch.no_grad():
+            expected = legacy(**dict(inputs, ego=inputs["ego"][:, :1].contiguous()))
+            for limit in (None, 8.33, 13.89, 33.33):
+                with self.subTest(limit=limit):
+                    inputs["ego"][:, 1:] = torch.from_numpy(scene.ego_features(0, limit)[1:])
+                    for actual, before in zip(model(**inputs), expected):
+                        torch.testing.assert_close(actual, before, rtol=0, atol=0)
+        model.ego[0](inputs["ego"]).sum().backward()
+        self.assertTrue((model.ego[0].weight.grad[:, 1:] != 0).all())
+
     def test_model_shapes_and_loss(self):
         from ado.brain.model import Brain, INPUTS, planning_loss
         data = synthetic(8, 0)
@@ -630,6 +654,8 @@ class Planner(unittest.TestCase):
             train.main(["--data", str(data), "--out", str(out), "--epochs", "25", "--batch", "256",
                         "--dim", "64", "--layers", "2", "--device", "cpu", "--emphasis", "3", "--obstacles", "0.15"])
             report = json.loads((out / "metrics.json").read_text())
+            self.assertEqual(report["scene"], "ado-brain-scene-v2")
+            self.assertEqual(report["arguments"]["limit_dropout"], 0.15)
             scores = report["validation"]
             self.assertLess(scores["model"]["ade"], 0.5 * scores["constant_speed"]["ade"])
             # The red light is the only cue for stopping, so hiding the controls must hurt.
@@ -642,6 +668,8 @@ class Planner(unittest.TestCase):
             for key in ("stops_for_stopped_car", "stops_for_pedestrian", "stops_with_nothing_there"):
                 self.assertTrue(0.0 <= probe[key] <= 1.0)
             planner = Runtime(out / "brain.onnx")
+            self.assertEqual(planner.ego_width, 3)
+            self.assertEqual(planner.session.get_modelmeta().custom_metadata_map["scene"], report["scene"])
             sample = {k: v[0] for k, v in synthetic(1, 12).items() if k != "future"}
             paths, weights = planner.plan(sample)
             self.assertEqual(paths.shape, (6, scene.FUTURE_STEPS, 2))

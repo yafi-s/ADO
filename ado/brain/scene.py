@@ -9,8 +9,8 @@ Motion Dataset scenarios for training and from the simulator for driving.
 Positions are the centres of object bounding boxes, as in Waymo's records
 (the ego included). Anything built from the simulator must use the same point.
 
-The ego contributes only its current speed. Earlier pilots showed that a model
-given ego history learns to copy it and ignore the scene.
+The ego features are current speed, posted speed limit (both in m/s), and a
+flag indicating whether the posted limit is known.
 
 NumPy only: this module runs in the simulator environment and in Colab.
 """
@@ -18,7 +18,8 @@ import math
 
 import numpy as np
 
-VERSION = "ado-brain-scene-v1"
+VERSION = "ado-brain-scene-v2"
+LEGACY_VERSION = "ado-brain-scene-v1"
 
 AGENTS, AGENT_FEATURES = 32, 11        # x y cos sin vx vy length width vehicle pedestrian cyclist
 LANES, LANE_POINTS = 48, 10            # centreline pieces of ten points
@@ -37,7 +38,7 @@ KINDS = ("vehicle", "pedestrian", "cyclist")
 SIGNALS = ("red", "yellow", "green", "stop_sign")
 
 ARRAYS = {  # name -> (shape per sample, storage dtype)
-    "ego": ((1,), np.float32),
+    "ego": ((3,), np.float32),
     "agents": ((AGENTS, AGENT_FEATURES), np.float16),
     "agent_mask": ((AGENTS,), np.bool_),
     "lanes": ((LANES, LANE_POINTS, 2), np.float16),
@@ -309,10 +310,24 @@ def pack_controls(items, frame, route):
     return out, mask
 
 
-def make_sample(speed, frame, agents, pieces, controls, route):
+def ego_features(speed, limit_mps=None):
+    """Pack current speed, posted limit and its availability flag as float32."""
+    known = limit_mps is not None and math.isfinite(limit_mps) and limit_mps > 0
+    return np.array([speed, limit_mps if known else 0.0, float(known)], np.float32)
+
+
+def upgrade_ego(values):
+    """Expand v1 ego arrays with an unknown limit."""
+    values = np.asarray(values, dtype=np.float32)
+    if values.shape[-1] == 1:
+        return np.concatenate([values, np.zeros((*values.shape[:-1], 2), np.float32)], axis=-1)
+    return values
+
+
+def make_sample(speed, frame, agents, pieces, controls, route, limit_mps=None):
     """Assemble one model input. `route` is already in the ego frame."""
     route = np.asarray(route, dtype=np.float32).reshape(ROUTE_POINTS, 2)
-    sample = {"ego": np.array([speed], np.float32), "route": route}
+    sample = {"ego": ego_features(speed, limit_mps), "route": route}
     sample["agents"], sample["agent_mask"] = pack_agents(agents, frame, route)
     sample["lanes"], sample["lane_mask"] = pack_lanes(pieces, frame)
     sample["controls"], sample["control_mask"] = pack_controls(controls, frame, route)

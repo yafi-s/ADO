@@ -3,9 +3,15 @@
 No simulator runs here. The real-map tests load Town01's OpenDRIVE file with
 the `carla` Python module alone and are skipped where either is missing.
 """
+import gzip
+import json
 import math
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -46,6 +52,42 @@ class Recovery(unittest.TestCase):
         same = sim.pack(sim.nudged(rows[10], 0.0, 0.0, 0.0), header["offset"], pieces, path)
         for name in scene.ARRAYS:
             np.testing.assert_allclose(same[name], plain[name], atol=1e-6, err_msg=name)
+
+    def test_recorded_limits_follow_the_tick_and_its_copies(self):
+        header, rows, pieces = self.recording()
+        rows[1]["posted_limit_kmh"] = 36
+        rows[2]["posted_limit_kmh"] = 72
+        samples, _, indices = sim.training_samples(header, rows, pieces, nudges=1, stalled=1, seed=3)
+        for sample, index in zip(samples, indices):
+            np.testing.assert_array_equal(sample["ego"][1:], {1: [10, 1], 2: [20, 1]}.get(index, [0, 0]))
+        self.assertEqual(indices.count(1), 3)
+
+    def test_city_pack_recovers_limits_from_aligned_trace(self):
+        from ado.brain import city
+
+        header, rows, _ = self.recording()
+        lanes = turn_left_road()
+        rows[1]["posted_limit_kmh"] = 54
+        trace = [dict(progress_m=i * 0.5) for i in range(len(rows))]
+        trace[0]["posted_limit_kmh"] = 36
+        trace[1]["posted_limit_kmh"] = 99
+        trace[2]["planner"] = {"posted_limit_kmh": 72}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            run = root / "runs" / "one"
+            run.mkdir(parents=True)
+            (run / "grade.json").write_text('{"passed": true}', encoding="utf8")
+            for name, items in (("scenes", [header, *rows]), ("trace", trace)):
+                with gzip.open(run / f"{name}.jsonl.gz", "wt", encoding="utf8") as stream:
+                    stream.writelines(json.dumps(item) + "\n" for item in items)
+            road_map = root / "map.xodr"
+            road_map.touch()
+            out = root / "packed"
+            fake_carla = SimpleNamespace(Map=Mock())
+            with patch.dict(sys.modules, carla=fake_carla), patch.object(sim, "lanes_from_map", return_value=lanes):
+                city.pack(["--runs", str(run.parent), "--out", str(out), "--map", str(road_map)])
+            with np.load(out / "train-carla-one.npz", allow_pickle=False) as data:
+                np.testing.assert_array_equal(data["ego"][:4], [[5, 10, 1], [5, 15, 1], [5, 20, 1], [5, 0, 0]])
 
     def test_a_nudged_car_is_shown_the_way_back(self):
         header, rows, pieces = self.recording()
@@ -118,6 +160,19 @@ class SetBack(unittest.TestCase):
 
 
 class Conversion(unittest.TestCase):
+    def test_live_reader_packs_the_simulator_limit_in_metres_per_second(self):
+        lanes = turn_left_road()
+        reader = sim.SceneReader.__new__(sim.SceneReader)
+        reader.ego = Mock(id=1)
+        reader.ego.get_transform.return_value = SimpleNamespace(location=SimpleNamespace(x=10, y=0),
+                                                                 rotation=SimpleNamespace(yaw=0))
+        reader.ego.get_velocity.return_value = SimpleNamespace(x=5, y=0)
+        reader.ego.get_speed_limit.return_value = 54
+        reader.world = SimpleNamespace(get_actors=lambda: [])
+        reader.lights, reader.eyes_reach, reader.table = [], False, None
+        reader.offset, reader.pieces, reader.path = (0, 0), scene.lane_pieces(lanes), lanes[1][0]
+        np.testing.assert_array_equal(reader.sample()["ego"], [5, 15, 1])
+
     def test_same_scene_described_both_ways_gives_the_same_sample(self):
         lanes = turn_left_road()
         pieces = scene.lane_pieces(lanes)
@@ -154,6 +209,31 @@ class Conversion(unittest.TestCase):
         self.assertEqual(sim.actor_kind("vehicle.bh.crossbike", 2), "cyclist")
         self.assertEqual(sim.actor_kind("vehicle.yamaha.yzf", 2), "vehicle")
         self.assertIsNone(sim.actor_kind("traffic.traffic_light"))
+
+
+class Runtime(unittest.TestCase):
+    def test_planner_feeds_the_onnx_width(self):
+        from ado.brain.runtime import Planner
+
+        sample = {name: np.zeros(shape, dtype) for name, (shape, dtype) in scene.ARRAYS.items()}
+        sample["ego"] = scene.ego_features(7, 15)
+        for width, version in ((1, scene.LEGACY_VERSION), (3, scene.VERSION)):
+            with self.subTest(width=width):
+                session = Mock()
+                session.get_inputs.return_value = [SimpleNamespace(name="ego", shape=["batch", width])]
+                session.get_modelmeta.return_value = SimpleNamespace(custom_metadata_map={"scene": version})
+                session.run.return_value = np.zeros((1, 6, scene.FUTURE_STEPS, 2)), np.zeros((1, 6))
+                ort = SimpleNamespace(SessionOptions=SimpleNamespace, InferenceSession=Mock(return_value=session))
+                with patch.dict(sys.modules, onnxruntime=ort):
+                    planner = Planner("brain.onnx")
+                _, weights = planner.plan(sample)
+                feed = session.run.call_args.args[1]
+                np.testing.assert_array_equal(feed["ego"], sample["ego"][None, :width])
+                self.assertEqual(feed["ego"].dtype, np.float32)
+                self.assertEqual(feed["agent_mask"].dtype, np.bool_)
+                self.assertAlmostEqual(weights.sum(), 1)
+                planner.plan(dict(sample, ego=sample["ego"][:1]))
+                np.testing.assert_array_equal(session.run.call_args.args[1]["ego"], [[7, 0, 0][:width]])
 
 
 class Following(unittest.TestCase):

@@ -102,6 +102,7 @@ class Packing(unittest.TestCase):
         sample = scene.make_sample(6.0, frame, agents, scene.lane_pieces(lanes), controls, route)
         for name, (shape, _) in scene.ARRAYS.items():
             self.assertEqual(sample[name].shape, shape, name)
+        np.testing.assert_array_equal(sample["ego"], [6, 0, 0])
         self.assertEqual(sample["agent_mask"].sum(), 2)            # the far cyclist is out of range
         np.testing.assert_allclose(sample["agents"][0, :2], [5, 4], atol=1e-6)      # nearest first
         np.testing.assert_allclose(sample["agents"][0, 4:6], [0, -1], atol=1e-6)
@@ -165,6 +166,7 @@ def scenario(speed=5.0, steps=91, turn_left=False):
     for lane_id, (points, exits) in lanes.items():
         feature = message.map_features.add(id=lane_id)
         feature.lane.type = 2
+        feature.lane.speed_limit_mph = 25 + 5 * lane_id
         feature.lane.exit_lanes.extend(exits)
         for x, y in points:
             feature.lane.polyline.add(x=x, y=y)
@@ -195,7 +197,7 @@ class WaymoMotion(unittest.TestCase):
         self.assertEqual([t for _, _, t in rows], list(womd.OFFSETS))
         self.assertFalse(skipped)
         sample, future, _ = rows[0]
-        self.assertAlmostEqual(float(sample["ego"][0]), 5.0, places=5)
+        np.testing.assert_allclose(sample["ego"], [5, 30 * 0.44704, 1])
         np.testing.assert_allclose(future[:, 0], 2.5 * np.arange(1, 9), atol=1e-3)   # 5 m/s for 0.5 s steps
         np.testing.assert_allclose(future[:, 1], 0, atol=1e-3)
         # Ego starts at x = 10. The parked car is 20 m ahead and 3.5 m to the left.
@@ -215,6 +217,40 @@ class WaymoMotion(unittest.TestCase):
         np.testing.assert_allclose(future, 0, atol=1e-6)
         np.testing.assert_allclose(sample["route"][:, 0], 3.0 * np.arange(1, 21), atol=0.05)
 
+    def test_posted_limit_selects_the_nearest_aligned_original_point(self):
+        message = womd._schema()()
+        for lane_id, mph, points in (
+            (1, 55, [(1, 0), (0, 0), (-1, 0)]),   # opposite direction
+            (2, 45, [(0, -10), (0, 0), (0, 10)]), # crossing lane
+            (3, 50, [(-10, 0), (10, 0)]),        # passes through ego with neither vertex nearby
+            (4, 35, [(0, 2.5), (10, 2.5)]),      # distance boundary
+            (5, 40, [(0, -2), (1, -1)]),         # heading boundary, closer than lane 4
+        ):
+            lane = message.map_features.add(id=lane_id).lane
+            lane.type, lane.speed_limit_mph = 2, mph
+            for x, y in points:
+                lane.polyline.add(x=x, y=y)
+        limit_points = womd._limit_points(message)
+        self.assertAlmostEqual(womd._posted_limit(limit_points, scene.Frame(0, 0, 0)), 40 * 0.44704)
+        self.assertAlmostEqual(womd._posted_limit(limit_points, scene.Frame(0, 0, -0.01)), 35 * 0.44704)
+        self.assertIsNone(womd._posted_limit(limit_points, scene.Frame(5, 0, 0)))
+
+    def test_nearest_lane_with_missing_or_zero_limit_stays_unknown(self):
+        for limit in (None, 0):
+            with self.subTest(limit=limit):
+                message = scenario()
+                original = message.map_features[0].lane
+                original.ClearField("speed_limit_mph")
+                if limit is not None:
+                    original.speed_limit_mph = limit
+                neighbor = message.map_features.add(id=10).lane
+                neighbor.type, neighbor.speed_limit_mph = 2, 55
+                for point in original.polyline:
+                    neighbor.polyline.add(x=point.x, y=point.y + 1)
+                rows, skipped = womd.scenario_samples(womd.parse(message.SerializeToString()), offsets=(10,))
+                self.assertFalse(skipped)
+                np.testing.assert_array_equal(rows[0][0]["ego"], [5, 0, 0])
+
     def test_invalid_ego_states_are_skipped(self):
         message = scenario()
         message.tracks[1].states[25].valid = False
@@ -223,7 +259,6 @@ class WaymoMotion(unittest.TestCase):
         self.assertEqual(len(rows), 3)
 
     def test_tfrecord_reader_and_shard_extraction(self):
-        payload = scenario().SerializeToString()
         with tempfile.TemporaryDirectory() as folder:
             raw = Path(folder) / "training.tfrecord-00000-of-01000"
             try:
@@ -237,9 +272,16 @@ class WaymoMotion(unittest.TestCase):
 
                 def crc(data):
                     return 0
-            length = struct.pack("<Q", len(payload))
-            record = length + struct.pack("<I", crc(length)) + payload + struct.pack("<I", crc(payload))
-            raw.write_bytes(record * 3)
+            def tfrecord(message):
+                payload = message.SerializeToString()
+                length = struct.pack("<Q", len(payload))
+                return length + struct.pack("<I", crc(length)) + payload + struct.pack("<I", crc(payload))
+
+            record = tfrecord(scenario())
+            higher_limit, unknown_limit = scenario(), scenario()
+            higher_limit.map_features[0].lane.speed_limit_mph = 55
+            unknown_limit.map_features[0].lane.ClearField("speed_limit_mph")
+            raw.write_bytes(record + tfrecord(higher_limit) + tfrecord(unknown_limit))
             self.assertEqual(len(list(womd.records(raw))), 3)
             if google_crc32c:
                 damaged = Path(folder) / "damaged"
@@ -247,13 +289,23 @@ class WaymoMotion(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     list(womd.records(damaged))
             target = Path(folder) / "train-00000.npz"
-            receipt = womd.extract_shard(dict(name="x", raw=str(raw), target=str(target), size=raw.stat().st_size,
-                                              offsets=womd.OFFSETS))
+            job = dict(name="x", raw=str(raw), target=str(target), size=raw.stat().st_size, offsets=womd.OFFSETS)
+            receipt = womd.extract_shard(job)
             self.assertEqual(receipt["samples"], 15)
             self.assertFalse(raw.exists())                         # raw Waymo records are removed after use
+            self.assertEqual(womd.extract_shard(job), receipt)       # resume from the completed shard receipt
             with np.load(target, allow_pickle=False) as data:
                 self.assertEqual(data["future"].shape, (15, 8, 2))
                 self.assertEqual(data["lanes"].dtype, np.float16)
+                self.assertEqual(data["ego"].shape, (15, 3))
+                np.testing.assert_allclose(data["ego"][:, 1], np.repeat([30 * 0.44704, 55 * 0.44704, 0], 5))
+                np.testing.assert_array_equal(data["ego"][:, 2], np.repeat([1, 1, 0], 5))
+            legacy = dict(samples=5)
+            self.assertEqual(womd._limit_summary([legacy]), dict(limit_known_share=0.0, limit_median_kmh=None))
+            shard = dict(samples=8, limit_mps_counts=[[20 * 0.44704, 2], [50 * 0.44704, 4]])
+            limits = womd._limit_summary([receipt, legacy, shard])
+            self.assertEqual(limits["limit_known_share"], 16 / 28)
+            self.assertAlmostEqual(limits["limit_median_kmh"], 50 * 0.44704 * 3.6, places=5)
 
     def test_parallel_downloads_do_not_share_a_partial_file(self):
         import io

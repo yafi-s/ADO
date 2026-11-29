@@ -36,7 +36,8 @@ def load(folder, prefix, limit=None, files=None):
     for path in files:
         with np.load(path, allow_pickle=False) as data:
             for name in names:
-                parts[name].append(data[name])
+                value = data[name]
+                parts[name].append(scene.upgrade_ego(value) if name == "ego" else value)
     arrays = {name: np.concatenate(chunks) for name, chunks in parts.items()}
     if limit:
         arrays = {name: value[:limit] for name, value in arrays.items()}
@@ -46,6 +47,18 @@ def load(folder, prefix, limit=None, files=None):
 def inputs_at(data, index):
     return {name: (data[name][index] if data[name].dtype == torch.bool else data[name][index].float())
             for name in INPUTS}
+
+
+def drop_limits(inputs, share):
+    """Hide the posted limit for a random share of the batch."""
+    ego = inputs["ego"]
+    count = round(share * len(ego))
+    if not count:
+        return inputs
+    chosen = torch.randperm(len(ego), device=ego.device)[:count]
+    ego = ego.clone()
+    ego[chosen, 1:] = 0.0
+    return dict(inputs, ego=ego)
 
 
 def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
@@ -650,7 +663,7 @@ def constant_speed_along_route(ego, route):
     path = np.concatenate([np.zeros((len(route), 1, 2), np.float32), route.astype(np.float32)], axis=1)
     station = np.concatenate([np.zeros((len(route), 1), np.float32),
                               np.cumsum(np.linalg.norm(np.diff(path, axis=1), axis=-1), axis=1)], axis=1)
-    travel = ego.astype(np.float32) * scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1, dtype=np.float32)
+    travel = ego[:, :1].astype(np.float32) * scene.FUTURE_DT * np.arange(1, scene.FUTURE_STEPS + 1, dtype=np.float32)
     out = np.empty((len(route), scene.FUTURE_STEPS, 2), np.float32)
     for i in range(len(route)):
         out[i, :, 0] = np.interp(travel[i], station[i], path[i, :, 0])
@@ -930,6 +943,8 @@ def main(argv=None):
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
+    parser.add_argument("--limit-dropout", type=float, default=0.15,
+                        help="share of each training batch with its posted limit hidden")
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--emphasis", type=float, default=1.0,
                         help="how many times more often to draw logged stops; pull-aways get half the extra")
@@ -949,6 +964,8 @@ def main(argv=None):
     parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
     parser.add_argument("--device", default="auto")
     args = parser.parse_args(argv)
+    if not 0.0 <= args.limit_dropout <= 1.0:
+        parser.error("--limit-dropout must be between 0 and 1")
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "metrics.json").unlink(missing_ok=True)     # its presence means this run finished
@@ -1069,6 +1086,7 @@ def main(argv=None):
                 inputs, future = perturb(inputs, future)
             if args.headings > 0:
                 inputs = turn_standing(inputs, args.headings)
+            inputs = drop_limits(inputs, args.limit_dropout)
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 paths, logits = step_model(**inputs)
             loss, _, _ = planning_loss(paths.float(), logits.float(), future, args.sideways)

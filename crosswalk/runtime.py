@@ -11,7 +11,7 @@ import carla
 
 CARLA_VERSION = "1.0"
 MAP_NAME = "Town01_Opt"
-SUPPORTED_MAPS = ("Town01_Opt", "Town03_Opt")
+SUPPORTED_MAPS = ("Town01_Opt", "Town03_Opt", "Town10HD_Opt", "Eixample", "Town05_Opt", "Town12")
 DEFAULT_QUALITY = "Low"
 LOCAL = Path(__file__).resolve().parents[1] / ".local"
 _ACTIVE_PRODUCERS = {}

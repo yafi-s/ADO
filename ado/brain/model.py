@@ -58,8 +58,25 @@ class Block(nn.Module):
         return x + self.drop(self.mlp(self.norm3(x)))
 
 
-def _encoder(inputs, dim):
-    return nn.Sequential(nn.Linear(inputs, dim), nn.GELU(), nn.Linear(dim, dim))
+class _EgoInput(nn.Linear):
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        key = prefix + "weight"
+        weight = state_dict.get(key)
+        if weight is not None and weight.shape == (self.out_features, 1):
+            wide = weight.new_zeros(self.weight.shape)
+            wide[:, :1] = weight
+            state_dict[key] = wide
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def forward(self, ego):
+        # Preserve the v1 speed calculation, including its floating-point rounding.
+        speed = nn.functional.linear(ego[:, :1].contiguous() / SPEED, self.weight[:, :1].contiguous(), self.bias)
+        limit = torch.cat([ego[:, 1:2] / 30.0, ego[:, 2:3]], dim=1)
+        return speed + nn.functional.linear(limit, self.weight[:, 1:].contiguous())
+
+
+def _encoder(inputs, dim, first=nn.Linear):
+    return nn.Sequential(first(inputs, dim), nn.GELU(), nn.Linear(dim, dim))
 
 
 class Brain(nn.Module):
@@ -67,7 +84,7 @@ class Brain(nn.Module):
         super().__init__()
         self.config = dict(dim=dim, heads=heads, layers=layers, decoder_layers=decoder_layers, modes=modes,
                            dropout=dropout, scene=scene.VERSION)
-        self.ego = _encoder(1, dim)
+        self.ego = _encoder(scene.ARRAYS["ego"][0][0], dim, first=_EgoInput)
         self.route = _encoder(2 * scene.ROUTE_POINTS, dim)
         self.agents = _encoder(scene.AGENT_FEATURES, dim)
         self.lanes = _encoder(2 * scene.LANE_POINTS, dim)
@@ -89,7 +106,7 @@ class Brain(nn.Module):
         """Returns paths (B, modes, FUTURE_STEPS, 2) in metres in the ego frame, and logits (B, modes)."""
         batch = ego.shape[0]
         tokens = torch.cat([
-            (self.ego(ego / SPEED) + self.kind[0])[:, None],
+            (self.ego(ego) + self.kind[0])[:, None],
             (self.route(route.reshape(batch, -1) / POSITION) + self.kind[1])[:, None],
             self.agents(agents / self.agent_scale) + self.kind[2],
             self.lanes(lanes.reshape(batch, scene.LANES, -1) / POSITION) + self.kind[3],

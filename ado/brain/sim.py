@@ -55,14 +55,14 @@ def mirror(points):
     return points * np.array([1.0, -1.0])
 
 
-def build_sample(frame, speed, agents, lights, pieces, route_path):
+def build_sample(frame, speed, agents, lights, pieces, route_path, limit_mps=None):
     """frame: ego_frame(). agents: agent_row() rows. lights: (state, x, y) with CARLA world stop points.
     pieces: scene.lane_pieces() of right-handed lanes. route_path: right-handed world polyline. Returns a sample or None."""
     route = scene.route_from_path(route_path, frame)
     if route is None:
         return None
     controls = [(name, float(x), -float(y)) for name, x, y in lights]
-    sample = scene.make_sample(float(speed), frame, agents, pieces, controls, route)
+    sample = scene.make_sample(float(speed), frame, agents, pieces, controls, route, limit_mps=limit_mps)
     sample["frame"] = frame              # not a model input; lets a recording express later positions in this frame
     return sample
 
@@ -114,7 +114,9 @@ def pack(raw, offset, pieces, path):
     """One tick as SceneReader.raw() wrote it (CARLA numbers) -> a planner sample, or None off the route."""
     x, y, yaw, vx, vy = raw["ego"]
     frame = ego_frame(x, y, yaw, *offset)
-    return build_sample(frame, math.hypot(vx, vy), [agent_row(*row) for row in raw["actors"]], raw["lights"], pieces, path)
+    limit_kmh = raw.get("posted_limit_kmh", (raw.get("planner") or {}).get("posted_limit_kmh"))
+    return build_sample(frame, math.hypot(vx, vy), [agent_row(*row) for row in raw["actors"]], raw["lights"], pieces,
+                        path, limit_mps=None if limit_kmh is None else float(limit_kmh) / 3.6)
 
 
 def readable_lights(lights, ego, table, cameras):
@@ -212,7 +214,7 @@ class SceneReader:
             lights = readable_lights(lights, ego, self.table, self.cameras)
             if self.hold > 0:
                 lights = self._held(lights, self.world.get_snapshot().timestamp.elapsed_seconds)
-        return dict(ego=ego, actors=actors, lights=lights)
+        return dict(ego=ego, actors=actors, lights=lights, posted_limit_kmh=float(self.ego.get_speed_limit()))
 
     def _held(self, lights, now):
         for name, x, y in lights:

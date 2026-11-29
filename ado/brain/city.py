@@ -200,8 +200,17 @@ def pack(argv):
         if args.readable_lights:
             rows = [dict(row, lights=sim.readable_lights(row["lights"], row["ego"], *lights_seen)) for row in rows]
         import gzip
+        progress, limits = [], []
         with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as stream:
-            progress = np.array([json.loads(line)["progress_m"] for line in stream])
+            for line in stream:
+                tick = json.loads(line)
+                progress.append(tick["progress_m"])
+                limits.append(tick.get("posted_limit_kmh", (tick.get("planner") or {}).get("posted_limit_kmh")))
+        progress = np.array(progress)
+        if len(limits) == len(rows):      # city records one scene for each trace tick, in order
+            for row, limit in zip(rows, limits):
+                if limit is not None and row.get("posted_limit_kmh") is None:
+                    row["posted_limit_kmh"] = limit
         keep, note = np.ones(len(rows), bool), dict(passed=result["passed"])
         if args.drop_unhandled:
             # Around an encounter the driver got wrong, what it did is not a demonstration.
