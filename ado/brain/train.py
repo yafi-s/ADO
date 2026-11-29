@@ -352,24 +352,32 @@ class _BesideLane(NamedTuple):
         return self.same_way & self.clear
 
 
+PASS_STRETCH = 40.0        # m of straight route with a lane beside it that a made-up pass needs
+
+
 def _pass_lanes(inputs, future):
-    """Find the best beside lane, preferring a clear same-way lane. Offset zero means ineligible."""
+    """Find the best beside lane, preferring a clear same-way lane. Offset zero means ineligible.
+
+    Only the first 40 m of the route must be straight and have the lane beside it: in a city of 100 m blocks
+    most places a car can be blocked have a junction within 60 m, and a rule that asked for 60 m of straight
+    road left the planner never having seen a pass where it most needs one."""
     route = inputs["route"].float()
     path = torch.cat([torch.zeros_like(route[:, :1]), route], dim=1)
     steps = path[:, 1:] - path[:, :-1]
     length = steps.norm(dim=-1)
-    axis = torch.nn.functional.normalize(route[:, -1], dim=-1)
+    near = int(round(PASS_STRETCH / scene.ROUTE_SPACING))
+    axis = torch.nn.functional.normalize(route[:, near - 1], dim=-1)
     turn = torch.atan2(axis[:, None, 0] * steps[..., 1] - axis[:, None, 1] * steps[..., 0],
                        (axis[:, None] * steps).sum(dim=-1))
-    turn = torch.where(length > 1e-4, turn, 0.0)
+    turn = torch.where(length > 1e-4, turn, 0.0)[:, :near]
     straight = (turn.amax(dim=1) - turn.amin(dim=1) < math.radians(12.0)) & (length.sum(dim=1) >= 59.0)
     follows = _on_route(future, route).amax(dim=1) <= 1.0
     agents, controls = inputs["agents"], inputs["controls"]
     at, lateral = _route_coordinates(agents[..., :2], path)
     control_at, _ = _route_coordinates(controls[..., :2], path)
-    lead = inputs["agent_mask"] & (at >= 0.0) & (at <= 60.0) & (lateral.abs() <= 2.0)
+    lead = inputs["agent_mask"] & (at >= 0.0) & (at <= PASS_STRETCH + 10.0) & (lateral.abs() <= 2.0)
     stopping = ((controls[..., 2] + controls[..., 3] + controls[..., 5] > 0) & (controls[..., 6] > 0)
-                & inputs["control_mask"] & (control_at >= 0.0) & (control_at <= 60.0))
+                & inputs["control_mask"] & (control_at >= 0.0) & (control_at <= PASS_STRETCH + 5.0))
     usable = straight & follows & ~lead.any(dim=1) & ~stopping.any(dim=1)
 
     pieces = inputs["lanes"].float()
@@ -388,12 +396,12 @@ def _pass_lanes(inputs, future):
                       & (inputs["lane_mask"] & (way * alignment > 0.7))[..., None])
             start = lane_at.masked_fill(~beside, float("inf")).amin(dim=-1)
             end = lane_at.masked_fill(~beside, -float("inf")).amax(dim=-1)
-            spans = (start < end) & (start <= 45.0) & (end >= 10.0)
+            spans = (start < end) & (start <= PASS_STRETCH) & (end >= 10.0)
             start, order = start.clamp_min(10.0).masked_fill(~spans, float("inf")).sort(dim=1)
             end = end.masked_fill(~spans, -float("inf")).gather(1, order).cummax(dim=1).values
             gap = ((start[:, 1:] > end[:, :-1] + 0.05) & spans.gather(1, order)[:, 1:]).any(dim=1)
-            exists = usable & (start[:, 0] <= 10.05) & (end[:, -1] >= 44.95) & ~gap
-            measured = beside & spans[..., None] & (lane_at >= 10.0) & (lane_at <= 45.0)
+            exists = usable & (start[:, 0] <= 10.05) & (end[:, -1] >= PASS_STRETCH - 0.05) & ~gap
+            measured = beside & spans[..., None] & (lane_at >= 10.0) & (lane_at <= PASS_STRETCH)
             centre = lane_side.masked_fill(~measured, 0.0).sum(dim=(1, 2)) / measured.sum(dim=(1, 2)).clamp_min(1)
             in_lane = ((lateral - centre[:, None]).abs() <= 1.6) & (at >= -30.0)
             in_lane = in_lane & (at <= (60.0 if way == 1 else 80.0)) & inputs["agent_mask"]
@@ -444,7 +452,7 @@ def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane
     chosen = _claim_rows(chosen, available)
     passing, waiting = chosen & ~blocked, chosen & blocked
 
-    distance = 8.0 + 32.0 * torch.rand(count, device=device)
+    distance = 8.0 + 20.0 * torch.rand(count, device=device)       # the pass is over within PASS_STRETCH
     length = torch.where(cones, 0.4, torch.where(van, 5.5, 4.6))
     width = torch.where(cones, 0.4, torch.where(van, 2.1, 2.0))
     side = offset.sign()

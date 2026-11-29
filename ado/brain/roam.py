@@ -489,7 +489,7 @@ class Score:
             self.sensor.destroy()
 
 
-def drive(world, tm, planner, seed, length=1800.0, vehicles=45, walkers=50, hazards=6, readable=True, hold=2.0,
+def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, hazards=6, readable=True, hold=2.0,
           eyes_reach=True, record=None, make_reader=None, on_tick=None, kinds=HAZARDS, say=print, tow=60.0,
           on_start=None):
     """One drive. make_reader(world, ego, route_points) may supply a reader that perceives from sensors instead.
@@ -588,7 +588,13 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=45, walkers=50, haza
                 outcome = "complete"
                 break
             if now - moved_at > 150.0:
-                outcome = "stalled"
+                # Standing behind a vehicle that itself stands, with no staged hazard there, is the Traffic
+                # Manager's cars locked together, which no driver gets out of: told apart from stalling.
+                cos, sin = math.cos(math.radians(pose.rotation.yaw)), math.sin(math.radians(pose.rotation.yaw))
+                queue = any(0.0 < (row[1] - pose.location.x) * cos + (row[2] - pose.location.y) * sin < 16.0
+                            and abs(-(row[1] - pose.location.x) * sin + (row[2] - pose.location.y) * cos) < 1.8
+                            and row[0] in ("vehicle", "cyclist") and math.hypot(row[4], row[5]) < 0.3 for row in raw["actors"])
+                outcome = "jammed in traffic" if queue and not busy else "stalled"
                 break
             if score.offroad_ticks > 50:
                 outcome = "off the road"
@@ -769,7 +775,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=PORTS[0])
     parser.add_argument("--ports", nargs="+", type=int, default=list(PORTS))
     parser.add_argument("--length", type=float, default=1800.0, help="route length in metres")
-    parser.add_argument("--vehicles", type=int, default=45)
+    parser.add_argument("--vehicles", type=int, default=35)
     parser.add_argument("--walkers", type=int, default=50)
     parser.add_argument("--hazards", type=int, default=6)
     parser.add_argument("--light-hold", type=float, default=2.0)

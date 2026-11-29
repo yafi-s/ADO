@@ -148,7 +148,7 @@ class Training(unittest.TestCase):
                 self.assertTrue((target[..., 1][alongside & centred[:, None]] >= 3.0).all())
                 self.assertTrue((room[alongside & van[:, None]] >= 0.75 - 1e-4).all())
         self.assertTrue((target[van, :, 1].amax(dim=1) < 2.0).all())
-        self.assertTrue((target[centred, -1, 1] == 3.5).any())
+        self.assertTrue((target[centred, :, 1].amax(dim=1) >= 3.5 - 1e-4).all())    # every pass reaches the lane beside
         self.assertTrue((target[centred, -1, 1] == 0).any())
         cones = car[:, 8:].sum(dim=1) == 0
         taper = out["agents"][cones, -3:].flip(dims=(1,))
@@ -203,13 +203,13 @@ class Training(unittest.TestCase):
 
         inputs, future = passing_road(10)
         inputs["lane_mask"][1, 1::2] = False                        # no lane beside
-        inputs["controls"][2, 0, [0, 2, 6]] = torch.tensor([55.0, 1.0, 1.0])
+        inputs["controls"][2, 0, [0, 2, 6]] = torch.tensor([44.0, 1.0, 1.0])   # a red light inside the pass stretch
         inputs["control_mask"][2, 0] = True
-        inputs["agents"][3, 0, :2] = torch.tensor([50.0, 1.9])
+        inputs["agents"][3, 0, :2] = torch.tensor([48.0, 1.9])
         inputs["agent_mask"][3, 0] = True
         inputs["lane_mask"][4, 3] = False                           # gap in the beside lane
         future[5, -1, 1] = 1.1
-        inputs["route"][6, 15:, 1] = torch.arange(1, 6)             # route bends past the recorded future
+        inputs["route"][6, 8:, 1] = torch.arange(1, 13)             # route bends inside the pass stretch
         inputs["lane_mask"][7, [3, 5]] = False                     # isolated piece past 45 m cannot extend coverage
         inputs["controls"][8, 0, [0, 3, 6]] = torch.tensor([40.0, 1.0, 1.0])
         inputs["controls"][9, 0, [0, 5, 6]] = torch.tensor([40.0, 1.0, 1.0])
