@@ -80,7 +80,11 @@ def fix(folder):
 
 STAGED = ("stalled", "double-parked", "cones", "bystander")
 STALLED = ("vehicle.audi.a2", "vehicle.nissan.micra", "vehicle.mini.cooper")
-VANS = ("vehicle.mercedes.sprinter", "vehicle.sprinter.mercedes", "vehicle.ford.ambulance", "vehicle.carlamotors.carlacola")
+VANS = ("vehicle.sprinter.mercedes", "vehicle.ambulance.ford", "vehicle.carlacola.actors", "vehicle.volkswagen.t2*",
+        "vehicle.mercedes.sprinter", "vehicle.ford.ambulance", "vehicle.carlamotors.carlacola")
+# Big vehicles are a small share of the library, and after a first fine-tune they were what the detector still
+# missed standing close by (an ambulance and a lorry, four sightings in ten). --heavy gives them more of the traffic.
+HEAVY = ("ambulance", "carlacola", "firetruck", "fuso", "sprinter", "cybertruck", "european_hgv", "t2", "bus", "truck")
 
 
 def stage(world, rng, count, ego_point):
@@ -94,11 +98,12 @@ def stage(world, rng, count, ego_point):
     made, placed, counts = [], [], {}
 
     def first(names, where):
-        for name in names:
-            for blueprint in library.filter(name):
-                actor = world.try_spawn_actor(blueprint, where)
-                if actor is not None:
-                    return actor
+        found = [blueprint for name in names for blueprint in library.filter(name)]
+        rng.shuffle(found)
+        for blueprint in found:
+            actor = world.try_spawn_actor(blueprint, where)
+            if actor is not None:
+                return actor
         return None
 
     for waypoint in lanes:
@@ -151,7 +156,7 @@ def stage(world, rng, count, ego_point):
     return made, counts
 
 
-def populate(world, client, manager, rng, vehicles, walkers, standing, props, ego_point):
+def populate(world, client, manager, rng, vehicles, walkers, standing, props, ego_point, heavy=0.0):
     """Put the other road users down. Returns (actors to destroy at the end, walker controllers, counts)."""
     import carla
     library = world.get_blueprint_library()
@@ -159,9 +164,10 @@ def populate(world, client, manager, rng, vehicles, walkers, standing, props, eg
     points = [p for p in road_map.get_spawn_points() if p.location.distance(ego_point.location) > 8.0]
     rng.shuffle(points)
     models = sorted(library.filter("vehicle.*"), key=lambda bp: bp.id)
+    big = [bp for bp in models if any(name in bp.id for name in HEAVY)] or models
     made, counts = [], dict(vehicles=0, standing=0, props=0, walkers=0)
     for point in points[:vehicles]:
-        blueprint = rng.choice(models)
+        blueprint = rng.choice(big if rng.random() < heavy else models)
         if blueprint.has_attribute("color"):
             blueprint.set_attribute("color", rng.choice(sorted(blueprint.get_attribute("color").recommended_values)))
         blueprint.set_attribute("role_name", "autopilot")
@@ -183,7 +189,7 @@ def populate(world, client, manager, rng, vehicles, walkers, standing, props, eg
             continue
         where = side.transform
         where.location.z += 0.4
-        blueprint = rng.choice(models)
+        blueprint = rng.choice(big if rng.random() < heavy else models)
         blueprint.set_attribute("role_name", "standing")
         actor = world.try_spawn_actor(blueprint, where)
         if actor is None:
@@ -269,7 +275,7 @@ def run(world, manager, args):
     try:
         staged, staged_counts = stage(world, rng, args.hazards, start)
         others, controllers, counts = populate(world, client, manager, rng, args.vehicles, args.walkers, args.standing,
-                                               args.props, start)
+                                               args.props, start, args.heavy)
         others, counts = staged + others, dict(counts, staged=staged_counts)
         ego.set_autopilot(True, manager.get_port())
         manager.vehicle_percentage_speed_difference(ego, 0.0)
@@ -340,6 +346,8 @@ def main(argv=None):
     parser.add_argument("--props", type=int, default=14, help="cones and barriers on lane edges")
     parser.add_argument("--hazards", type=int, default=8,
                         help="things staged in a lane: stalled cars, double-parked vans, cone tapers, people at the kerb")
+    parser.add_argument("--heavy", type=float, default=0.0,
+                        help="share of the traffic and of the standing vehicles drawn from vans, lorries and buses only")
     parser.add_argument("--crossing", type=float, default=0.15, help="share of walkers that may cross the road anywhere")
     parser.add_argument("--unstick", type=int, default=300,
                         help="ticks the car may stand without a red light before it is put down elsewhere")
