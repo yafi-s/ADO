@@ -26,6 +26,22 @@ makes a finished paired drive playable. It needs no simulator and takes about ha
 
 drives the course again with the traffic schedule and crossing delay the paired drives of that seed use, and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about 25 minutes, and should only run while the PC is free. It does not watch for a game starting: stop it by hand if the PC is needed. The recording `learned-drive-344` was made with exactly this command (planner v10h-ahead, detector e8-long-grid, lamp reader l7) and passed the course: 13 of 13 encounters, no collision or violation. `learned-drive-348` is the same with the frozen planner v10m-third on seed 348, and passed the same way.
 
+## Other towns, free drives and a film
+
+```
+.venv-city\Scripts\python.exe -m ado.show towns Town10HD_Opt Eixample
+```
+
+exports what the display needs to draw a town (lanes and buildings into `web/media/towns`, signal posts, lane paint and crossings into `web/media/map-features`) from the simulator's own road description. It starts the simulator without rendering, so it needs no graphics card time. Town03, Town10HD and Eixample are there.
+
+A free drive through a town has no staged course. Its harness makes one `ado.show.recorder.Recorder` and calls it once per tick with what the driver saw and decided; the module's opening text lists what to pass. The folder it leaves is built like a course drive. Such a recording shows a "Hazard" line and hazard marks on the timeline where the course showed its encounters, and its card heading gives the distance driven and the collisions and red lights counted, since there is no course grade. Those come from the harness's own bookkeeping and are listed under "Given".
+
+```
+py -3.12 -m ado.show film A:\ADO-Private-Research\show\<recording>
+```
+
+makes `film.mp4` in the recording's folder: 1920 x 1080, the 3D view on top and the left, front and right cameras below. It is drawn tick by tick from the recording with the display's own scene code, not grabbed from a screen. It needs Playwright with Chromium and FFmpeg. On the graphics card, 20 seconds of driving took 13 seconds to film.
+
 ## What is on the screen
 
 | On the screen | Where it comes from |
