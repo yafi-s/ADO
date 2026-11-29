@@ -44,7 +44,7 @@ The "Learned driver" card at the top of the sidebar repeats this split on the pa
 
 Simulator ground truth of other road users is not drawn anywhere on the Drive page for these recordings.
 
-The night display is styled after the screen riders see in a Waymo car: a dark navy street seen from above and behind, other vehicles as pale-blue see-through shapes, people as cream figures on a round disc, cones in orange, buildings as dark see-through blocks. The style changes colours and the camera angle only. What is drawn, and where, is as the table says. Marked crossings are drawn the way this town paints them (two lines), not as zebra bars.
+The night display is styled after the visualisation in Waymo's video "Demonstrably Safe AI For Autonomous Driving": a dark navy street seen from above and behind, other vehicles as pale-blue see-through shapes, people as cream figures on a round disc, cones in orange, buildings as dark see-through blocks, a green band ahead of the car and a blue one behind it. Along with the colours and the camera angle, the restyle added the blue band, made the outlines under vehicles and the short trails behind moving road users faint, and starts with the lidar and radar dots switched off. What the networks produced is still drawn as the table says. Marked crossings are drawn the way this town paints them (two lines), not as zebra bars.
 
 Two things on the screen are stand-ins. The eyes name four kinds (vehicle, pedestrian, cyclist, object), so a vehicle gets the car, truck or bus symbol its listed length suggests. The eyes list no heights, so symbols have a usual height for their kind.
 

@@ -118,6 +118,8 @@ function roadIndex(roads) {
   return {
     // Another lane runs alongside this edge, so the line between them is a lane divider.
     beside: (x,z,id) => near(x,z,id,()=>true),
+    // One of those lanes runs the same way as this one.
+    along: (x,z,id,dx,dz) => near(x,z,id,entry=>entry[2]*dx+entry[3]*dz>.5),
     // Another lane crosses or peels away here, which only happens inside a junction.
     crossing: (x,z,id,dx,dz) => near(x,z,id,entry=>Math.abs(entry[2]*dx+entry[3]*dz)<.975)
   };
@@ -156,7 +158,9 @@ function surfaceGeometry(lines, halfWidth, elevation = 0, index = null, reach = 
       for(const sign of [-1,1]) {
         xyz.push(x+sign*laneHalf*nx, y+elevation,z+sign*laneHalf*nz);
         uv.push(sign,s);
-        inside.push(index?.beside(x+sign*laneHalf*2*nx,z+sign*laneHalf*2*nz,id)?1:0);
+        const ox=x+sign*laneHalf*2*nx, oz=z+sign*laneHalf*2*nz;
+        // 0: nothing alongside. 1: a lane alongside. 2: a lane alongside that runs the same way.
+        inside.push(index?.beside(ox,oz,id)?(index.along(ox,oz,id,dx/len,dz/len)?2:1):0);
         calm.push(junction[i]);
         // -1: not recorded, so the shader guesses. 0: unpainted. 1: white. 2: yellow.
         const edge=paints?.[id]?paints[id][sign>0?'plus':'minus']:undefined;
@@ -195,9 +199,9 @@ function streetMaterial(tones) {
       void main(){
         float a=abs(vLane.x), aa=min(.12,fwidth(a)*.7+.001);
         float lane=smoothstep(.96-aa,.96+aa,a);
-        // A broken line between two lanes belongs to both. Their dashes do not start together, so one
-        // lane paints the whole line and the other leaves it.
-        float pairs=step(.58,vInner)*mix(1.,step(.5,vBroken),step(-.5,vPaint));
+        // A recorded broken line between two lanes that run the same way belongs to both. Their dashes
+        // do not start together, so the lane on its left paints the whole line and the other leaves it.
+        float pairs=step(1.5,vInner)*step(.5,vBroken)*step(-.5,vPaint);
         lane=mix(lane,vLane.x<0.?smoothstep(.92-aa,.92+aa,a):0.,pairs);
         float d=mod(vLane.y,7.);
         float dash=smoothstep(.05,.25,d)*(1.-smoothstep(2.65,2.85,d));
@@ -984,7 +988,7 @@ export class PerceptionScene {
       this.frame=null;this.ego.visible=false;this.returnGroup.visible=false;this.localized=false;
       this.measuredSignals.update(null);
       if(this.map)this.map.visible=false;
-      this.setPath(null);this.setPreview(null);this.drivenSpan=0;this.drivenLive.length=0;this.candidates.update([],()=>0);this.clearTracks();this.duration=0;this.memory.ctx=null;
+      this.drivenSpan=0;this.drivenLive.length=0;this.setPath(null);this.setPreview(null);this.candidates.update([],()=>0);this.clearTracks();this.duration=0;this.memory.ctx=null;
       this.dirty=true;return;
     }
     const previous=this.frame;

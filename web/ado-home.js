@@ -32,7 +32,7 @@ const OUTCOME_LABELS = {complete: 'Route complete', red_light: 'Red-light violat
 const SOURCE_LABELS = {rgb: 'Camera', lidar: 'LiDAR', radar: 'Radar', eyes: 'Listed by the eyes network'};
 const VEHICLE_LABELS = new Set(['car', 'truck', 'bus']);
 const ROAD_USER_LABELS = new Set(['person', 'pedestrian', 'bicycle', 'motorcycle']);
-const LAYER_TITLES = {path: 'Planned path (P)', tracks: 'Tracked objects (T)', returns: 'LiDAR and radar returns (R)'};
+const LAYER_TITLES = {path: 'Planned path and ground covered (P)', tracks: 'Tracked objects (T)', returns: 'LiDAR and radar returns (R)'};
 const CORRIDOR_HALF_WIDTH_M = 1.6;  // a track this close to the vehicle axis is shown as "ahead"
 const TRACK_ROWS = 3;
 
@@ -596,7 +596,8 @@ function renderLearned(frame) {
   const grade = manifest.grade;
   text('learned-grade', grade ? (grade.passed ? 'course passed' : 'course not passed') : '', '');
   fillList('learned-perceived', manifest.perceived ?? ['Road users, traffic-light colours and the planned path']);
-  fillList('learned-given', manifest.given ?? ["The car's own position and the road map"]);
+  fillList('learned-given', [...(manifest.given ?? ["The car's own position and the road map"]),
+    'The blue band behind the car: the ground it has already covered, from its recorded positions']);
   fillList('learned-notes', manifest.notes);
   const models = manifest.models ?? {};
   const named = [['Brain', models.brain], ['eyes', models.eyes], ['lamp reader', models.lamps]]
