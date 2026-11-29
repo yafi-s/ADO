@@ -8,11 +8,13 @@ Get-FileHash .\ADO-v0.8.0-Windows.zip -Algorithm SHA256
 
 ## Watch the learned driver's recording
 
-Extract the entire ZIP and double-click `ADO\Watch-Learned.cmd`. It needs 64-bit Python 3.12 and nothing else: it serves the extracted folder to this computer only and opens `http://127.0.0.1:8765/web/` in your browser, where the recorded drive plays with the road users the detector listed, the light colours the reader read, the planner's paths, five camera views and the lidar and radar returns. Press Ctrl+C in the launcher window to stop it. To start it by hand, run this from the `ADO` folder and open the same address.
+Extract the entire ZIP and double-click `ADO\Watch-Learned.cmd`. It needs 64-bit Python 3.12 and nothing else: it serves the extracted folder to this computer only and opens `http://127.0.0.1:8760/` in your browser, where the recorded drive plays with the road users the detector listed, the light colours the reader read, the planner's paths, five camera views and the lidar and radar returns. Press Ctrl+C in the launcher window to stop it. To start it by hand, run this from the `ADO` folder; add `--port` if 8760 is taken.
 
 ```powershell
-py -3.12 -m http.server 8765 --bind 127.0.0.1
+py -3.12 -m ado.show serve web\media
 ```
+
+Python's own `http.server` can serve the folder too (open `/web/`), but it cannot seek inside the films, so links to a frame show the right scene with the film out of step.
 
 The v0.8 package is the source of both drivers and one recording: the learned two-network driver's passing drive on City Maneuvers seed 348, in `ADO\web\media\learned-drive-348`. [How that driver is built, trained and tested](learned-driver.md) · [What the display draws](learned-display.md) · [v0.8 release](https://github.com/yafi-s/ADO/releases/tag/v0.8.0) · [The recording on the site](https://yafi-s.github.io/ADO/)
 

@@ -225,7 +225,7 @@ LEARNED_REQUIRED = (
     "web/index.html", "web/drive.html", "web/builds.html", "web/media/build.json", "web/media/viewer-catalog.json",
     "ado/brain/model.py", "ado/brain/runtime.py", "ado/brain/scene.py", "ado/brain/sim.py", "ado/brain/train.py",
     "ado/eyes/model.py", "ado/eyes/runtime.py", "ado/eyes/track.py", "ado/eyes/lamps.py",
-    "ado/show/build.py", "ado/show/screen.py", "ado/show/serve.py",
+    "ado/show/build.py", "ado/show/paths.py", "ado/show/screen.py", "ado/show/serve.py",
     "docs/learned-driver.md", "docs/learned-display.md", "web/learned-drive.mjs", "web/learned-paths.js",
     *(f"{LEARNED_MEDIA}/{name}" for name in (*LEARNED_NOTICES, "SHA256SUMS.txt", "entry.json", "manifest.json",
                                            "replay.json.gz", "town.json")),

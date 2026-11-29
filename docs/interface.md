@@ -1,5 +1,7 @@
 # ADO perception display
 
+> This page describes the display as it played the rule-based drivers' recordings up to v0.7, including a Results page that v0.8 removed with those recordings. What the display draws for the learned driver is in [the learned-display page](learned-display.md).
+
 The home screen follows the simulated vehicle from above and behind. The independently modeled I-PACE shows the vehicle's measured position and heading. The route ribbon comes from mapped lane geometry. Speed, steering, throttle, braking and elapsed time come from the current simulation frame. A native CARLA camera view and the run log let a viewer inspect the same moment from another perspective.
 
 On City Maneuvers, the activity below the scene follows the planner's recorded decision on that exposure. It shows when the driver yields before passing, signals, moves left, waits to return and completes a return. The Results page opens the exact exposure at which the ego and obstruction were alongside or a passing-lane vehicle occupied the gap. The posted road limit, current operating ceiling, requested speed and measured vehicle speed are separate readings. [Maneuver results](https://github.com/yafi-s/ADO/releases/tag/v0.7.0)

@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .build import DEFAULT_OUT, ROOT
+from .paths import DEFAULT_OUT, ROOT
 
 WEB = ROOT / "web"
 CATALOGUE = "media/viewer-catalog.json"
@@ -148,12 +148,13 @@ def start(folders, port=8760):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("folders", nargs="*", type=Path, help=f"default: every recording in {DEFAULT_OUT}")
+    parser.add_argument("folders", nargs="*", type=Path, help=f"default: every recording in {DEFAULT_OUT}, or in web/media where that folder does not exist")
     parser.add_argument("--port", type=int, default=8760)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
     try:
-        server, found = start(args.folders or [DEFAULT_OUT], args.port)
+        # Without the private folder (an extracted release package) the recording under web/media is what there is.
+        server, found = start(args.folders or [DEFAULT_OUT if DEFAULT_OUT.is_dir() else WEB / "media"], args.port)
     except OSError as problem:
         parser.error(f"Port {args.port} is taken, probably by a display server that is already running: open "
                      f"http://127.0.0.1:{args.port} or pass --port. ({problem})")

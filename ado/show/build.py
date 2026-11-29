@@ -28,12 +28,10 @@ import subprocess
 from pathlib import Path
 
 from . import screen
+from .paths import DEFAULT_OUT, PRIVATE, ROOT
 
-ROOT = Path(__file__).resolve().parents[2]
-PRIVATE = Path("A:/ADO-Private-Research")
-DEFAULT_OUT = PRIVATE / "show"
 DEFAULT_TABLE = PRIVATE / "eyes/recordings/341-later-gap-d0.0/eyes.json"
-TOWN = ROOT / "web/media/city-maneuvers/town.json"
+TOWN = ROOT / "web/media/learned-drive-348/town.json"      # Town03, the same file every city recording carried
 CAMERAS = ("front", "left", "right", "rear_left", "rear_right")
 FPS = 10
 

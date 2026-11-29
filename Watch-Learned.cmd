@@ -14,10 +14,8 @@ if errorlevel 1 (
     popd
     exit /b 1
 )
-echo The learned driver's recorded drive is opening at http://127.0.0.1:8765/web/
-echo Press Ctrl+C in this window to stop.
-start "" "http://127.0.0.1:8765/web/"
-py -3.12 -m http.server 8765 --bind 127.0.0.1
+echo Opening the learned driver's recorded drive. Press Ctrl+C in this window to stop.
+py -3.12 -m ado.show serve "web\media" %*
 set "ado_result=%errorlevel%"
 popd
 exit /b %ado_result%
