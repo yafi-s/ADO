@@ -231,7 +231,7 @@ class WindowsReleaseTests(unittest.TestCase):
         self.assertTrue(release.learned_release("v0.8.0"))
         self.assertIs(release.release_paths("v0.8.0"), release.LEARNED_PACKAGE_PATHS)
         self.assertIs(release.required_files("v0.8.0"), release.LEARNED_REQUIRED)
-        self.assertNotIn("results", release.LEARNED_PACKAGE_PATHS)
+        self.assertTrue({"results", "tests"}.isdisjoint(release.LEARNED_PACKAGE_PATHS))
         self.assertIn(f"{release.LEARNED_MEDIA}/WAYMO_DATASET_AGREEMENT.txt", release.LEARNED_REQUIRED)
         self.assertFalse(any(name.endswith(release.LEARNED_WEIGHTS) for name in release.LEARNED_REQUIRED))
         with self.assertRaisesRegex(ValueError, "no chase master"):

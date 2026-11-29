@@ -212,9 +212,10 @@ LEARNED_NOTICES = ("NOTICE.md", "README.md", "WAYMO_DATASET_AGREEMENT.txt")
 LEARNED_WEIGHTS = (".onnx", ".pt", ".pth", ".ckpt", ".safetensors")
 LEARNED_FILMS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".rec", ".mjpeg")
 # From v0.8 the package is the source and the learned driver's one recording. Earlier drives stay in their releases.
+# The unit tests and the earlier drivers' study tools read results/, so they run from the Git checkout.
 LEARNED_PACKAGE_PATHS = (
     "LICENSE", "README.md", "Start-ADO.cmd", "Watch-Live.cmd", "Watch-City.cmd", "Watch-Learned.cmd",
-    "requirements.txt", "setup.ps1", "ado", "assets", "crosswalk", "data", "docs", "models", "tests", "tools", "vendor",
+    "requirements.txt", "setup.ps1", "ado", "assets", "crosswalk", "data", "docs", "models", "tools", "vendor",
     "waymo_training", "web",
 )
 LEARNED_REQUIRED = (
@@ -1850,7 +1851,7 @@ def validate_learned_zip(path, files, commit, tag, scratch):
                 require(f"web/{item['url'][2:]}" in files, f"Missing published evidence: {item['url']}")
         films = {name for name in files if PurePosixPath(name).suffix.lower() in LEARNED_FILMS}
         require(films == {f"{LEARNED_MEDIA}/{camera}.mp4" for camera in LEARNED_CAMERAS}
-                and not any(name.startswith("results/") for name in files),
+                and not any(name.startswith(("results/", "tests/")) for name in files),
                 "The package holds a recording other than the learned drive")
         viewer_records = read_json(archive, "web/media/viewer-catalog.json")
         require(len(viewer_records) == 1, "The viewer lists a recording other than the learned drive")

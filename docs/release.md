@@ -18,7 +18,7 @@ The v0.8 package is the source of both drivers and one recording: the learned tw
 
 The planner in that drive was trained on the Waymo Open Dataset, so the recording is released under the Waymo Dataset License Agreement for Non-Commercial Use; the notice, the attribution and a copy of the agreement are in the recording's folder. The trained models of the learned driver are not in the package, so it replays this drive but cannot drive it again. Training them yourself is described in [the learned-driver page](learned-driver.md#running-it). [Attribution and terms](../web/media/learned-drive-348/NOTICE.md) · [Waymo research terms](../waymo_training/NOTICE.md)
 
-The recordings, films and evaluation evidence of the earlier drivers are not in this package or on the site. They are in the releases v0.1 to v0.7, described below, and in the Git history. [All releases](https://github.com/yafi-s/ADO/releases)
+The recordings, films and evaluation evidence of the earlier drivers are not in this package or on the site. They are in the releases v0.1 to v0.7, described below, and in the Git history. The unit tests and the earlier drivers' study tools read the evaluation summaries under `results`, so they run from a clone of the repository, not from the package. [All releases](https://github.com/yafi-s/ADO/releases)
 
 ## Run the earlier drivers live
 
