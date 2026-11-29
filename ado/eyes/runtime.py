@@ -65,10 +65,12 @@ class LampReader:
         self.session = _session(path, threads)
         meta = json.loads(Path(path).with_suffix(".json").read_text(encoding="utf8"))
         self.reach, self.least_height = float(meta["reach_m"]), int(meta["least_height_px"])
+        self.least_facing = float(meta.get("least_facing", 0.0))      # readers before Town10 took any head cut out
 
     def trusted(self, facts):
-        """True for a cut-out no further away and no smaller than those the reader learnt from."""
-        return facts["distance"] <= self.reach and facts["bottom"] - facts["top"] >= self.least_height
+        """True for a cut-out no further away, no smaller and no more turned away than those the reader learnt from."""
+        return (facts["distance"] <= self.reach and facts["bottom"] - facts["top"] >= self.least_height
+                and facts["facing"] >= self.least_facing)
 
     def read(self, crops):
         """-> (N, 4) probabilities over LAMPS."""

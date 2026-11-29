@@ -107,6 +107,16 @@ class Tapes(unittest.TestCase):
         self.assertEqual(rows[2]["actors"][1][4:6], [0.0, 0.0])          # 30 m in a tick: moved by the simulator
         self.assertEqual(rows[1]["actors"][0][4:6], [3.0, 0.0])          # vehicles keep what the simulator said
 
+    def test_a_lamp_reader_only_trusts_heads_as_square_on_as_it_learnt_from(self):
+        from ado.eyes import runtime
+        reader = object.__new__(runtime.LampReader)
+        reader.reach, reader.least_height, reader.least_facing = 80.0, 10, 0.5
+        seen = dict(distance=40.0, top=100, bottom=130, facing=0.9)
+        self.assertTrue(reader.trusted(seen))
+        self.assertFalse(reader.trusted(dict(seen, facing=0.4)))
+        self.assertFalse(reader.trusted(dict(seen, distance=90.0)))
+        self.assertFalse(reader.trusted(dict(seen, bottom=105)))
+
     def test_only_boxes_tall_enough_for_three_lamps_are_signal_heads(self):
         from ado.eyes import record
 

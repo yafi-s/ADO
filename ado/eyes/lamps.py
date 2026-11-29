@@ -63,12 +63,17 @@ def train(argv):
     parser.add_argument("--val", type=int, nargs="*", default=list(range(340, 350)))
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--least-facing", type=float, default=0.3,
+                        help="leave out heads turned further from the car than this (1 is square on). Town10's "
+                             "heads show nothing from the side: at 0.3 to 0.5 a reader is right half the time")
     args = parser.parse_args(argv)
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
     args.out.mkdir(parents=True, exist_ok=True)
     with np.load(args.data) as data:
         picture, answer, facts = data["picture"], data["answer"].astype(np.int64), data["facts"]
+    square = facts[:, 4] >= args.least_facing
+    picture, answer, facts = picture[square], answer[square], facts[square]
     held = np.isin(facts[:, 0].astype(int), args.val)
     x = torch.from_numpy(picture).permute(0, 3, 1, 2).float() / 255.0
     y = torch.from_numpy(answer)
@@ -117,7 +122,8 @@ def train(argv):
                       input_names=["picture"], output_names=["logits"], dynamic_axes={"picture": {0: "n"}, "logits": {0: "n"}},
                       opset_version=17, dynamo=False)
     # The reader is only to be trusted on cut-outs like those it learnt from: no further away and no smaller.
-    report.update(reach_m=round(float(facts[~held, 3].max()), 1), least_height_px=int(facts[~held, 5].min()))
+    report.update(reach_m=round(float(facts[~held, 3].max()), 1), least_height_px=int(facts[~held, 5].min()),
+                  least_facing=args.least_facing)
     (args.out / "lamps.json").write_text(json.dumps(dict(report, answers=list(runtime.LAMPS)), indent=1), encoding="utf8")
     print("ADO_EYES_LAMPS " + json.dumps(report), flush=True)
     return 0
@@ -135,9 +141,10 @@ def check(argv):
     with np.load(args.data) as data:
         picture, answer, facts = data["picture"], data["answer"].astype(np.int64), data["facts"]
     pick = np.ones(len(answer), bool) if not args.seeds else np.isin(facts[:, 0].astype(int), args.seeds)
-    trusted = pick & (facts[:, 3] <= reader.reach) & (facts[:, 5] >= reader.least_height)
+    trusted = pick & (facts[:, 3] <= reader.reach) & (facts[:, 5] >= reader.least_height) & (
+        facts[:, 4] >= reader.least_facing)
     report = dict(lamps=str(args.lamps), cutouts=int(pick.sum()), trusted=int(trusted.sum()),
-                  reach_m=reader.reach, least_height_px=reader.least_height)
+                  reach_m=reader.reach, least_height_px=reader.least_height, least_facing=reader.least_facing)
     index = np.flatnonzero(trusted)
     odds = np.concatenate([reader.read(list(picture[index[i:i + 1024]])) for i in range(0, len(index), 1024)])         if len(index) else np.zeros((0, len(runtime.LAMPS)))
     guess, sure, truth, far = odds.argmax(1), odds.max(1), answer[index], facts[index, 3]
