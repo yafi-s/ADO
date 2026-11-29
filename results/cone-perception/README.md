@@ -34,7 +34,7 @@ A separate native roadworks passage with the fitted speed controller supplied 38
 
 The detector tests for three aligned orange body sections interrupted by two lighter, less saturated bands. Camera intrinsics and mounts project ego-frame XYZ points into their image. The image box, estimated body dimensions, ground-foot intersection and projected height constrain eligible depths. A compact group of returns supplies depth. A near-shell correction estimates the body center. Confidence is an appearance score and has no probability calibration.
 
-New surround recordings evaluate each current camera image against the full synchronized XYZ sweep. Fresh observations and the specific supporting laser coordinates travel with each replay frame. The archived drive uses a separate [frame-keyed observation file](../../web/media/urban-pace/cone-observations.json) containing the same measurements. An empty or missing observation row supplies no fresh detection. The source contains no cone locations or encounter timing.
+New surround recordings evaluate each current camera image against the full synchronized XYZ sweep. Fresh observations and the specific supporting laser coordinates travel with each replay frame. The archived drive uses a separate [frame-keyed observation file](https://github.com/yafi-s/ADO/blob/v0.7.0/web/media/urban-pace/cone-observations.json) containing the same measurements. An empty or missing observation row supplies no fresh detection. The source contains no cone locations or encounter timing.
 
 ## Reproduction
 

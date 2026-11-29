@@ -8,7 +8,7 @@ A crossing pedestrian remained track 5 as the ego car passed it. On the seed 211
 | [Crossing, 12.0 s](crossing-rear-left/) | Person 5, rear-left RGB | 21 object lidar returns and 8 rear-left radar returns, median +1.623 m/s |
 | [Roadside vegetation, 24.5 s](rear-right-edge/) | Seed 212 rear-right RGB assigned a car label to a sliver at the edge of the image | 10 lidar and 22 rear-right radar returns, median +0.234 m/s. A simultaneous right-camera view shows the hedge. The revised tracker retains the 2D candidate and rejects it as a new 3D car. |
 
-The seed 211 preflight stopped at its planned 155-frame limit. Each selected snapshot contains the original five lossless CARLA RGB images, raw roof lidar and five radar arrays, ego pose, camera boxes and time-stamped track state. The registry and image review of the false positive are saved separately. [Semantic review evidence](../perception/seed212-hedge-source.zip)
+The seed 211 preflight stopped at its planned 155-frame limit. Each selected snapshot contains the original five lossless CARLA RGB images, raw roof lidar and five radar arrays, ego pose, camera boxes and time-stamped track state. The registry and image review of the false positive are saved separately. [Semantic review evidence](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/results/perception/seed212-hedge-source.zip)
 
 ## Rig and measurement
 

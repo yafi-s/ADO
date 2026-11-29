@@ -4,9 +4,6 @@ on:
     branches: [main]
     paths:
       - 'web/**'
-      - 'results/behavior-v2/**'
-      - 'results/perception/rider-motion/*.mp4'
-      - 'results/perception/rider-turns/*.mp4'
       - 'tools/prepare_pages_film.py'
       - 'assets/robotaxi/vehicle/meridian.glb'
       - 'assets/robotaxi/vehicle/meridian-studio.png'
@@ -26,7 +23,7 @@ concurrency:
 jobs:
   publish-from-main:
     # The Pages environment permits deployments from main. A release event runs on a tag.
-    if: github.repository == 'yafi-s/ADO' && github.event_name == 'release' && contains(fromJSON('["v0.3.0", "v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0"]'), github.event.release.tag_name)
+    if: github.repository == 'yafi-s/ADO' && github.event_name == 'release' && contains(fromJSON('["v0.3.0", "v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0", "v0.8.0"]'), github.event.release.tag_name)
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -58,36 +55,9 @@ jobs:
           cp assets/robotaxi/vehicle/meridian.glb assets/robotaxi/vehicle/meridian-studio.png web/vehicle-assets/
           cp assets/waymo-ipace/waymo-ipace.glb web/vehicle-assets/
           cp assets/waymo-ipace/studio.png web/vehicle-assets/ipace-studio.png
-      - name: Include the verified driving comparison
-        if: ${{ hashFiles('results/behavior-v2/study.json') != '' }}
-        run: cp -r results/behavior-v2 web/media/behavior-v2
-      - name: Include the measured frame-by-frame comparison
-        if: ${{ hashFiles('results/perception/rider-motion/high-occluded-pedestrian-and-van.mp4') != '' }}
-        run: cp results/perception/rider-motion/high-occluded-pedestrian-and-van.mp4 web/media/frame-comparison.mp4
-      - name: Include the measured turning-camera comparison
-        if: ${{ hashFiles('results/perception/rider-turns/right-turn.mp4') != '' }}
-        run: cp results/perception/rider-turns/right-turn.mp4 web/media/turn-camera.mp4
-      - name: Restore verified playback encodes
-        id: film-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .local/pages-film
-          key: pages-film-v1-${{ hashFiles('web/media/urban-pace/manifest.json', 'web/media/city-life/manifest.json', 'web/media/city-progress/manifest.json', 'web/media/city-maneuvers/manifest.json') }}
-          restore-keys: pages-film-v1-
-      - name: Fit the verified city recordings within the Pages budget
-        id: films
-        run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
-          fi
-          python3 tools/prepare_pages_film.py --archive-revision "$GITHUB_SHA" --cache-dir .local/pages-film
-      - name: Save verified playback encodes
-        if: steps.film-cache.outputs.cache-hit != 'true' && steps.films.outputs.cache-ready == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .local/pages-film
-          key: ${{ steps.film-cache.outputs.cache-primary-key }}
+      - name: Check the site against the Pages size limit
+        # From v0.8 the site carries one recording, the learned driver's, and no city film needs staging.
+        run: python3 tools/prepare_pages_film.py --archive-revision "$GITHUB_SHA"
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web

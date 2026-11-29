@@ -1,6 +1,6 @@
 # Rider display motion check
 
-The comparison plays 91 consecutive acquisitions from Town03_Opt, seed 211, at their native 10 Hz. Frame 1062 starts at 33.5 s of simulator time and frame 1152 ends at 42.5 s. The clip runs for 9.1 s. [Play the High replay comparison](high-occluded-pedestrian-and-van.mp4)
+The comparison plays 91 consecutive acquisitions from Town03_Opt, seed 211, at their native 10 Hz. Frame 1062 starts at 33.5 s of simulator time and frame 1152 ends at 42.5 s. The clip runs for 9.1 s. [Play the High replay comparison](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/results/perception/rider-motion/high-occluded-pedestrian-and-van.mp4)
 
 - The **left panel** shows the rider display from commit `35b0af102a9d4ebbf9e0c1619df19f0b6b88a1fc`.
 - The **center panel** shows the updated rider display. A faint dashed outline marks remembered vehicles as their last measurement ages. [Geometry checks and source hashes](high-replay-geometry.json)

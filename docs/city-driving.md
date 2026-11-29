@@ -1,27 +1,29 @@
 # City driving in ADO
 
+> This page describes the rule-based drivers of releases v0.1 to v0.7. Their recordings are in those [releases](https://github.com/yafi-s/ADO/releases) and in the Git history, not on the site or in the v0.8 package. The current driver is described in [the learned-driver page](learned-driver.md).
+
 City Maneuvers adds an in-lane obstruction and a moving lead with adjacent traffic. Market Loop follows the original 1.42 km Market route, then continues 303 m onto the opposite carriageway. The three in-lane cones are on the outbound road. The moving pass uses the return carriageway, where the source and passing lane run in the opposite direction. The bus on the original road still has a separate navigation-planned lane change. The logs identify the turn signal, lane choice and body clearance through each attempt. [How the maneuvers are scored](../results/city-maneuvers/README.md) · [Surveyed route and original waypoints](../results/city-maneuvers/audit/market-loop-survey.json)
 
-For the previous City Progress driver use `Watch-City.cmd --model models/city-progress/candidate.npz --population-profile city-life`. For City Life use `Watch-City.cmd --model models/city-clearance/candidate.npz --population-profile city-life`. Both recordings include five onboard cameras and a chase view. [Watch City Progress](https://yafi-s.github.io/ADO/?run=city-progress) · [Watch City Life](https://yafi-s.github.io/ADO/?run=city-life)
+For the previous City Progress driver use `Watch-City.cmd --model models/city-progress/candidate.npz --population-profile city-life`. For City Life use `Watch-City.cmd --model models/city-clearance/candidate.npz --population-profile city-life`. Both recordings include five onboard cameras and a chase view. [Watch City Progress](https://github.com/yafi-s/ADO/releases/tag/v0.6.0) · [Watch City Life](https://github.com/yafi-s/ADO/releases/tag/v0.5.0)
 
 The Town03 Market route covers roughly 1.42 km and passes through 11 junctions. CARLA advances the car from its measured steering, throttle and brake inputs. Its cameras, roof lidar and forward radar observe the resulting world on the next simulation tick. A website recording can therefore be checked against what the sensors saw and what the driver commanded.
 
 ## Watch the v0.4 drive
 
-The current High-rendering film follows seed 212 across 3,354 matched exposures, including a 0.5 s additional delay for crossing pedestrians. ADO passed all eleven encounters and eleven junctions with zero contacts or recorded red-light or yield violations. Two roadside barricades form the additional encounter on this version of the Market route. The car passed them with 1.047 m minimum side clearance. [Watch v0.4](https://yafi-s.github.io/ADO/?run=urban-pace) · [Inspect frame 3460](https://yafi-s.github.io/ADO/inspect.html?run=urban-pace&frame=3460&camera=front) · [Release review](../results/urban-pace/README.md) · [Speed and braking traces](../results/city-pace/README.md)
+The current High-rendering film follows seed 212 across 3,354 matched exposures, including a 0.5 s additional delay for crossing pedestrians. ADO passed all eleven encounters and eleven junctions with zero contacts or recorded red-light or yield violations. Two roadside barricades form the additional encounter on this version of the Market route. The car passed them with 1.047 m minimum side clearance. [Watch v0.4](https://github.com/yafi-s/ADO/releases/tag/v0.4.0) · [Inspect frame 3460](https://github.com/yafi-s/ADO/releases/tag/v0.4.0) · [Release review](../results/urban-pace/README.md) · [Speed and braking traces](../results/city-pace/README.md)
 
 ## Archived v0.2 drive
 
-The original v0.2 seed-211 recording ran for **354.3 simulated seconds**. The car traveled 1,415.16 m along the 1,415.44 m Market route, passed eleven junctions and reached 18.66 km/h. CARLA recorded zero contacts, red-light violations or yield violations. The chase camera captured 1920×1080 at ten frames per simulated second with High rendering and DLSS at 67%. The forward policy camera stayed at 640×360. The mounted sensors move with CARLA's native Lincoln. The separate perception display renders ADO's Blender robotaxi at the recorded ego pose. [Watch the synchronized recording](https://yafi-s.github.io/ADO/?run=long-city-drive) · [Run and camera manifest](../web/media/long-city-drive/manifest.json)
+The original v0.2 seed-211 recording ran for **354.3 simulated seconds**. The car traveled 1,415.16 m along the 1,415.44 m Market route, passed eleven junctions and reached 18.66 km/h. CARLA recorded zero contacts, red-light violations or yield violations. The chase camera captured 1920×1080 at ten frames per simulated second with High rendering and DLSS at 67%. The forward policy camera stayed at 640×360. The mounted sensors move with CARLA's native Lincoln. The separate perception display renders ADO's Blender robotaxi at the recorded ego pose. [Watch the synchronized recording](https://github.com/yafi-s/ADO/releases/tag/v0.2.0) · [Run and camera manifest](https://github.com/yafi-s/ADO/blob/v0.7.0/web/media/long-city-drive/manifest.json)
 
-[![The recorded CARLA chase camera shows ADO drawing alongside the stopped bus in the adjacent lane](media/town03-bus.jpg)](https://yafi-s.github.io/ADO/?run=long-city-drive&at=210)
+[![The recorded CARLA chase camera shows ADO drawing alongside the stopped bus in the adjacent lane](media/town03-bus.jpg)](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
 
-- **0:36** — A pedestrian emerges from behind a parked van. ADO stops before passing. [Watch the occluded crossing](https://yafi-s.github.io/ADO/?run=long-city-drive&at=33)
-- **1:15** — A queue is stopped at a red light. ADO stops, then crosses on green. [Watch the queue](https://yafi-s.github.io/ADO/?run=long-city-drive&at=72)
-- **1:36** — The car enters the six-cone work zone. The scorer measures 0.27 m minimum vehicle-body clearance. [Watch the taper](https://yafi-s.github.io/ADO/?run=long-city-drive&at=93)
-- **3:28** — ADO crosses into the neighboring lane and clears the stopped bus with 0.928 m of lateral clearance. [Watch the bus pass](https://yafi-s.github.io/ADO/?run=long-city-drive&at=202)
-- **4:12** — ADO yields to oncoming traffic before its left turn. [Watch the turn](https://yafi-s.github.io/ADO/?run=long-city-drive&at=249)
-- **4:52** — A cyclist rides ahead before taking a side road. [Watch the cyclist](https://yafi-s.github.io/ADO/?run=long-city-drive&at=289)
+- **0:36** — A pedestrian emerges from behind a parked van. ADO stops before passing. [Watch the occluded crossing](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
+- **1:15** — A queue is stopped at a red light. ADO stops, then crosses on green. [Watch the queue](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
+- **1:36** — The car enters the six-cone work zone. The scorer measures 0.27 m minimum vehicle-body clearance. [Watch the taper](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
+- **3:28** — ADO crosses into the neighboring lane and clears the stopped bus with 0.928 m of lateral clearance. [Watch the bus pass](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
+- **4:12** — ADO yields to oncoming traffic before its left turn. [Watch the turn](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
+- **4:52** — A cyclist rides ahead before taking a side road. [Watch the cyclist](https://github.com/yafi-s/ADO/releases/tag/v0.2.0)
 
 ## The city route
 

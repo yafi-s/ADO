@@ -1,6 +1,6 @@
 # Matched native driving controls
 
-Both drivers ran the same registered Town03 fixtures at seed 212 with native vehicle controls, camera observations, lidar and radar. Each case retains its 10 Hz forward film, frame-aligned control trace, native participant geometry and checkpoint identity. Road s measures distance along the surveyed OpenDRIVE road. The split screen uses elapsed time from each matched start and ends each chapter on the final candidate exposure. [Watch the rigid board and moving lead](../../../web/media/city-maneuvers-tests/comparison.mp4) · [Movie frame index](../../../web/media/city-maneuvers-tests/comparison.json)
+Both drivers ran the same registered Town03 fixtures at seed 212 with native vehicle controls, camera observations, lidar and radar. Each case retains its 10 Hz forward film, frame-aligned control trace, native participant geometry and checkpoint identity. Road s measures distance along the surveyed OpenDRIVE road. The split screen uses elapsed time from each matched start and ends each chapter on the final candidate exposure. [Watch the rigid board and moving lead](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/web/media/city-maneuvers-tests/comparison.mp4) · [Movie frame index](https://github.com/yafi-s/ADO/blob/v0.7.0/web/media/city-maneuvers-tests/comparison.json)
 
 | Case | 0.6 City Progress | 0.7 City Maneuvers |
 | --- | --- | --- |

@@ -34,7 +34,7 @@ Two additional starts used a 0.75 s departure delay for each crossing pedestrian
 
 ## Development collision
 
-The initial fit collided with the occluded pedestrian at 144.0 m on seed 211. At 33.0 simulated seconds, measured speed was about 5 m/s and the in-lane range was under four metres. The revised model retains a conservative learned speed beside close lateral returns, limits increases in requested speed to 1.85 m/s², and maintains braking based on corridor clearance and the learned 4.26 m stand-off. Its revised seed-211 run stopped for that crossing. An interrupted rerun had ended before it produced a scored trace. [Original collision and actor](development-occlusion-211/summary.json) · [Failed trace](development-occlusion-211/trace.jsonl.gz) · [Original checkpoint, fit report and corresponding inference code](development-occlusion-211/development-model.zip)
+The initial fit collided with the occluded pedestrian at 144.0 m on seed 211. At 33.0 simulated seconds, measured speed was about 5 m/s and the in-lane range was under four metres. The revised model retains a conservative learned speed beside close lateral returns, limits increases in requested speed to 1.85 m/s², and maintains braking based on corridor clearance and the learned 4.26 m stand-off. Its revised seed-211 run stopped for that crossing. An interrupted rerun had ended before it produced a scored trace. [Original collision and actor](development-occlusion-211/summary.json) · [Failed trace](development-occlusion-211/trace.jsonl.gz) · [Original checkpoint, fit report and corresponding inference code](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/results/city-pace/development-occlusion-211/development-model.zip)
 
 ## Reproduction
 

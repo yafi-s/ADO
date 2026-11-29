@@ -224,4 +224,4 @@ The in-car display for these drives is described in [learned-display.md](learned
 
 ## Licence note
 
-The planner is trained on the Waymo Open Motion Dataset, which is licensed for non-commercial use only. Weights, samples and calibration derived from it are kept outside this repository and are not distributed. The code here is under the project's MIT licence.
+The planner is trained on the Waymo Open Motion Dataset, which is licensed for non-commercial use only. Weights, samples and calibration derived from it are kept outside this repository and are not distributed. The one published recording of this driver, in `web/media/learned-drive-348`, was made with that planner and is released under the Waymo Dataset License Agreement for Non-Commercial Use; its folder holds the notice, the attribution and a copy of the agreement. The code here is under the project's MIT licence.

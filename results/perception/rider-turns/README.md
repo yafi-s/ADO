@@ -1,6 +1,6 @@
 # Follow camera through recorded junctions
 
-The two panels follow the same 59 Town03 exposures through a right turn, from frame 1319 at 59.2 s to frame 1377 at 65.0 s. The right panel is the recorded CARLA chase camera. Its lens and mounting position differ from the virtual rider camera. The clip uses the native 10 Hz cadence. [Play the side-by-side turn](right-turn.mp4)
+The two panels follow the same 59 Town03 exposures through a right turn, from frame 1319 at 59.2 s to frame 1377 at 65.0 s. The right panel is the recorded CARLA chase camera. Its lens and mounting position differ from the virtual rider camera. The clip uses the native 10 Hz cadence. [Play the side-by-side turn](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/results/perception/rider-turns/right-turn.mp4)
 
 On the featured drive's eight major turns, the old rider camera's heading trailed the vehicle by about a third of a second. Its look-ahead pivot turned immediately while its boom followed that lag, moving the car across the screen. The new pivot and boom share a bearing. The camera smooths body heading over 0.8 seconds on each side of the replay time, follows a constant turn rate without delay, and stops smoothing at a recording discontinuity.
 

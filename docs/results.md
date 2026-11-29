@@ -1,16 +1,18 @@
 # ADO driving results
 
-City Maneuvers completed 13 encounters and 14 junction traversals on the populated Market route. Its native camera and telemetry identify the in-lane cone bypass, the wait behind a stopped car, the decision to wait for an occupied lane, the overtake and the return. The comparison includes a rigid barrier, slower roadside stretches, stopping distances and higher-speed runs. [Watch the full recording](https://yafi-s.github.io/ADO/?run=city-maneuvers) · [Maneuver results and controls](../results/city-maneuvers/README.md)
+> This page describes the rule-based drivers of releases v0.1 to v0.7. Their recordings are in those [releases](https://github.com/yafi-s/ADO/releases) and in the Git history, not on the site or in the v0.8 package. The current driver is described in [the learned-driver page](learned-driver.md).
 
-City Progress completed the populated Market route in 298.7 seconds, 33.3 seconds faster than the previous City Life driver. Time below 15 km/h dropped from 202.0 to 124.3 seconds, including required stops. The comparison includes all road sections, tighter turns, occupied controls and remaining conservative behavior. [Open the synchronized results](https://yafi-s.github.io/ADO/benchmarks.html#progress-review) · [Route-wide driving review](../results/city-progress/README.md)
+City Maneuvers completed 13 encounters and 14 junction traversals on the populated Market route. Its native camera and telemetry identify the in-lane cone bypass, the wait behind a stopped car, the decision to wait for an occupied lane, the overtake and the return. The comparison includes a rigid barrier, slower roadside stretches, stopping distances and higher-speed runs. [Watch the full recording](https://github.com/yafi-s/ADO/releases/tag/v0.7.0) · [Maneuver results and controls](../results/city-maneuvers/README.md)
 
-The v0.5 City Life drive completed all 11 encounters and 11 junctions among 22 background vehicles and 30 walkers. On 41 exposures both a pedestrian and a vehicle had fresh camera and range evidence and a correctly located current 3D drawing. [Open the interactive pace and traffic timeline](https://yafi-s.github.io/ADO/benchmarks.html#traffic-study) · [Release evidence and remaining gaps](../results/city-life/README.md)
+City Progress completed the populated Market route in 298.7 seconds, 33.3 seconds faster than the previous City Life driver. Time below 15 km/h dropped from 202.0 to 124.3 seconds, including required stops. The comparison includes all road sections, tighter turns, occupied controls and remaining conservative behavior. [Open the synchronized results](https://github.com/yafi-s/ADO/releases/tag/v0.7.0) · [Route-wide driving review](../results/city-progress/README.md)
 
-The v0.4 Town01 policy passed all 16 targeted assessment drives and both additional interactive trips. Its matched clear-road control took 15.1 s. The v0.4 Town03 film separately passed 11/11 encounters and 11/11 junctions across 3,354 exposures. Both CARLA-calibrated Waymo research arms passed all four cases on one development seed, including the arm using only CARLA inputs. [Town01 assessment design and scores](../results/town01-yield-gated-v04/README.md) · [Town03 release review](../results/urban-pace/README.md) · [Watch the current film](https://yafi-s.github.io/ADO/?run=urban-pace) · [Waymo calibration results](../waymo_training/CARLA_SPEED_CALIBRATION.md)
+The v0.5 City Life drive completed all 11 encounters and 11 junctions among 22 background vehicles and 30 walkers. On 41 exposures both a pedestrian and a vehicle had fresh camera and range evidence and a correctly located current 3D drawing. [Open the interactive pace and traffic timeline](https://github.com/yafi-s/ADO/releases/tag/v0.7.0) · [Release evidence and remaining gaps](../results/city-life/README.md)
+
+The v0.4 Town01 policy passed all 16 targeted assessment drives and both additional interactive trips. Its matched clear-road control took 15.1 s. The v0.4 Town03 film separately passed 11/11 encounters and 11/11 junctions across 3,354 exposures. Both CARLA-calibrated Waymo research arms passed all four cases on one development seed, including the arm using only CARLA inputs. [Town01 assessment design and scores](../results/town01-yield-gated-v04/README.md) · [Town03 release review](../results/urban-pace/README.md) · [Watch the current film](https://github.com/yafi-s/ADO/releases/tag/v0.4.0) · [Waymo calibration results](../waymo_training/CARLA_SPEED_CALIBRATION.md)
 
 ## Archived Town01 evaluations
 
-The following is the archived v0.1 evaluation. The v0.2 comparison reports 47/50 clean finishes against 32/50 on fresh matched cases, and 97/100 against the historical 70/100. The complete comparison archive includes every saved frame trace. [Read the v0.2 results](../results/behavior-v2/README.md) · [View comparisons by case](https://yafi-s.github.io/ADO/benchmarks.html)
+The following is the archived v0.1 evaluation. The v0.2 comparison reports 47/50 clean finishes against 32/50 on fresh matched cases, and 97/100 against the historical 70/100. The complete comparison archive includes every saved frame trace. [Read the v0.2 results](../results/behavior-v2/README.md) · [View comparisons by case](https://github.com/yafi-s/ADO/releases/tag/v0.7.0)
 
 
 The fusion policy finished **70/100** primary trials cleanly in CARLA 1.0 on Town01_Opt. The primary suite exercised 10 cases across 10 seeds (101, 102, 103, 104, 105, 106, 107, 108, 109, 110). The scored ego vehicle made 6.35 km of route progress across 7.64 km of planned routes.
@@ -115,7 +117,7 @@ A separate local timing profile selected `mixed` RGB rendering.
 
 [Hardware, timings and rendering profile](../results/rendering.json)
 
-Showcase `showcase-211-pedestrian-fusion` is a separate closed-loop drive. Its chase recording is 1920×1080 with requested `High` quality. The policy's front camera video is 640×360. [Showcase capture manifest](../web/media/showcase/pedestrian/manifest.json)
+Showcase `showcase-211-pedestrian-fusion` is a separate closed-loop drive. Its chase recording is 1920×1080 with requested `High` quality. The policy's front camera video is 640×360. [Showcase capture manifest](https://github.com/yafi-s/ADO/blob/v0.7.0/web/media/showcase/pedestrian/manifest.json)
 
 ## Development comparison
 

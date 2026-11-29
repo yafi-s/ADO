@@ -23,7 +23,7 @@ The sample contains 18 observations at 20-second intervals starting at 0.5 s, pl
 
 Boxes are matched against the hand-drawn visible extents at intersection-over-union of at least 0.30. The six cyclist annotations bound the combined rider and bike. Correctly located person and bicycle boxes can both support the same cyclist. The strict bicycle count requires the COCO bicycle class. A second motor-vehicle box on a matched vehicle counts as a false positive. Predictions use the standard 0.35 confidence cutoff for all classes. Both detectors use their own confidence scales. The same archived images were used to compare candidates and report these development results.
 
-- [Archived camera sample](sample.mjpeg), [human-readable pixel labels](labels.json) and [per-frame raw outputs, false positives and misses](audit.json)
+- [Archived camera sample](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/results/surround-recognition/sample.mjpeg), [human-readable pixel labels](labels.json) and [per-frame raw outputs, false positives and misses](audit.json)
 - [Dense cyclist window, YOLOX-S and original online NanoDet outputs](cyclist-approach.json)
 - [Observer weights, upstream source and license](../../vendor/yolox/README.md)
 - [Scoring and reproduction code](../../tools/audit_surround_recognition.py)

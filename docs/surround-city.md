@@ -1,16 +1,18 @@
 # Surround sensing and urban overtaking
 
-The City Life observer acquires 1280 × 720 front imagery and a 100 m roof-lidar sweep, with a registered 640 × 360 front movie. In the rider display, camera-only observations stay attached to their image until a range-supported track exists. [Inspect a ranged vehicle at 76.7 m](https://yafi-s.github.io/ADO/?run=city-life&frame=281&track=20&camera=front) · [Native measurements and coverage by distance](../results/distant-awareness/README.md)
+> This page describes the rule-based drivers of releases v0.1 to v0.7. Their recordings are in those [releases](https://github.com/yafi-s/ADO/releases) and in the Git history, not on the site or in the v0.8 package. The current driver is described in [the learned-driver page](learned-driver.md).
+
+The City Life observer acquires 1280 × 720 front imagery and a 100 m roof-lidar sweep, with a registered 640 × 360 front movie. In the rider display, camera-only observations stay attached to their image until a range-supported track exists. [Inspect a ranged vehicle at 76.7 m](https://github.com/yafi-s/ADO/releases/tag/v0.5.0) · [Native measurements and coverage by distance](../results/distant-awareness/README.md)
 
 The rider display and camera movies share the same CARLA frame clock. Select **Front**, **Left**, **Right**, **Rear left** or **Rear right** to see the measurements that supplied a track. **Chase** is an independent spectator camera. The center screen renders the revised I-PACE from Blender; the camera movies show CARLA's Lincoln carrying the simulated sensors.
 
 ## Current rider recording
 
-The v0.4 replay pairs all 3,354 native exposures with the rider display and vehicle pose. At frame 3460 the front camera shows the approach to the striped barricades. The full drive scored eleven encounters and eleven junctions. Separate work-zone films compare stopping for a board across the lane with continuing alongside a board at the curb. [Watch the v0.4 drive](https://yafi-s.github.io/ADO/?run=urban-pace) · [Inspect the barricade exposure](https://yafi-s.github.io/ADO/inspect.html?run=urban-pace&frame=3460&camera=front) · [Work-zone films](../results/workzone-stop/README.md) · [Current perception and motion review](../results/urban-pace/README.md)
+The v0.4 replay pairs all 3,354 native exposures with the rider display and vehicle pose. At frame 3460 the front camera shows the approach to the striped barricades. The full drive scored eleven encounters and eleven junctions. Separate work-zone films compare stopping for a board across the lane with continuing alongside a board at the curb. [Watch the v0.4 drive](https://github.com/yafi-s/ADO/releases/tag/v0.4.0) · [Inspect the barricade exposure](https://github.com/yafi-s/ADO/releases/tag/v0.4.0) · [Work-zone films](../results/workzone-stop/README.md) · [Current perception and motion review](../results/urban-pace/README.md)
 
 ## Two moving overtakes from v0.3
 
-[Open-lane pass](https://yafi-s.github.io/ADO/?run=overtake-clear) · [Wait for adjacent traffic](https://yafi-s.github.io/ADO/?run=overtake-yield) · [Physical measurements and no-lead control](../results/tactical-pass/paired-4fppmp4k/summary.json)
+[Open-lane pass](https://github.com/yafi-s/ADO/releases/tag/v0.3.0) · [Wait for adjacent traffic](https://github.com/yafi-s/ADO/releases/tag/v0.3.0) · [Physical measurements and no-lead control](../results/tactical-pass/paired-4fppmp4k/summary.json)
 
 Both recordings place a slower moving car in the original lane on a Town03 boulevard with a broken lane line. The tactical model measures the lead's distance and motion and the front and rear gap in the passing lane using the roof lidar. A supervised model selects keep, yield or pass. Its labels come from synthetic counterfactual traffic rollouts that score progress and collision risk. The car steers along the chosen lane preview. Ordinary steering and pedal feedback are fitted from demonstrations. When the tactical classifier selects yield, a brake hold keeps the car in its source lane until it accepts the gap.
 
@@ -22,7 +24,7 @@ These are paired development scenarios on one legal two-lane segment. The viewer
 
 ## Inspect a single exposure
 
-[Inspect the moving-lead pass one frame at a time](https://yafi-s.github.io/ADO/inspect.html?run=overtake-yield&frame=8057&camera=chase). The inspector opens paused. Step forward or backward by one recorded exposure and switch between cameras at that instant. The overhead view independently toggles the rider drawing, sensor measurements and CARLA actor footprints. Each uses the same metric coordinate frame. This reference overlay is available only for inspection and scoring.
+[Inspect the moving-lead pass one frame at a time](https://github.com/yafi-s/ADO/releases/tag/v0.3.0). The inspector opens paused. Step forward or backward by one recorded exposure and switch between cameras at that instant. The overhead view independently toggles the rider drawing, sensor measurements and CARLA actor footprints. Each uses the same metric coordinate frame. This reference overlay is available only for inspection and scoring.
 
 For example, on frame 8057 the native chase image shows the ego beside the white lead car. The inspector reports the actor's body center, the track estimate, and the displayed center in metres ahead and right of the ego. The box uses the native blueprint's measured offset from the actor origin. These positions allow a reviewer to separate an actual moving vehicle from a wobbling estimate. [Actor body calibration](../web/media/map-features/Town03_Opt-bodies.json)
 

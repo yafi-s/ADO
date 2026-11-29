@@ -38,7 +38,7 @@ The six targeted failures cover five unprotected left turns and one delayed pede
 
 ## Evidence and reproduction
 
-- [Frozen assessment audit](audit.json), [full source snapshot](study-source.zip), [source and input hashes](manifest.json), and [interactive trip comparison](launcher/comparison.json). Each drive directory contains its scored summary and compressed per-frame trace.
+- [Frozen assessment audit](audit.json), [full source snapshot](https://raw.githubusercontent.com/yafi-s/ADO/v0.7.0/results/town01-yield-gated-v04/study-source.zip), [source and input hashes](manifest.json), and [interactive trip comparison](launcher/comparison.json). Each drive directory contains its scored summary and compressed per-frame trace.
 - `python -m crosswalk.town01_interaction_gate` fits the gate from the training archive. [Fitted gate](../../models/town01-yield-gated-v04/calibration.json)
 - `python -m crosswalk.town01_interaction_study --gated --output out/town01-gated-repeat` repeats the frozen case schedule on a new offscreen Town01 host. Use the CARLA-enabled Python environment.
 - `python -m crosswalk.town01_interaction_audit --output results/town01-yield-gated-v04` independently checks summary and trace hashes, consecutive frame IDs, scores, timing and matched setups.
