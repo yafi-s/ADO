@@ -30,6 +30,35 @@ def passing_road(count, speed=10.0):
 
 @unittest.skipIf(torch is None, "PyTorch is only installed where training runs")
 class Training(unittest.TestCase):
+    def test_company_adds_only_traffic_that_cannot_matter_and_leaves_the_target(self):
+        from ado.brain import scene, train
+
+        torch.manual_seed(3)
+        inputs, future = passing_road(400, speed=0.0)
+        inputs["agents"][:, 0, :2] = torch.tensor([30.0, 0.0])           # a recorded road user in the first place
+        inputs["agent_mask"][:, 0] = True
+        inputs["agent_mask"][:5, -7] = True                               # these rows have no room for a follower
+        out, target = train.add_company(inputs, future, 1.0)
+        torch.testing.assert_close(target, future, atol=0, rtol=0)
+        torch.testing.assert_close(out["ego"], inputs["ego"], atol=0, rtol=0)
+        torch.testing.assert_close(out["agents"][:, 0], inputs["agents"][:, 0], atol=0, rtol=0)
+        self.assertTrue(out["agent_mask"][:, 0].all())
+        torch.testing.assert_close(out["agents"][:5, -7], inputs["agents"][:5, -7], atol=0, rtol=0)
+        added = out["agent_mask"] & ~inputs["agent_mask"]
+        rows = out["agents"][added]
+        self.assertGreater(len(rows), 800)
+        ahead, side = rows[:, 0], rows[:, 1]
+        in_lane = side.abs() < 1.0
+        self.assertTrue((ahead[in_lane] < -5.0).all(), "nothing is added in the car's own lane ahead of it")
+        self.assertTrue((side[~in_lane].abs() >= 2.5).all(), "what is beside the route leaves the car room")
+        followers = out["agents"][5:, -7]
+        self.assertTrue((followers[:, 4:6].abs() < 1e-6).all(), "a car at rest is followed by cars at rest")
+        moving, future = passing_road(50, speed=8.0)
+        out, _ = train.add_company(moving, future, 1.0)
+        self.assertTrue(((out["agents"][:, -7, 4] - 8.0).abs() < 1e-5).all(), "a moving car's follower keeps its speed")
+        untouched, _ = train.add_company(moving, future, 0.0)
+        self.assertFalse(untouched["agent_mask"].any())
+
     def test_load_mixes_v1_and_v2_packs(self):
         from ado.brain import train
 

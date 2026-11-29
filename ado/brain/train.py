@@ -865,6 +865,56 @@ def add_stalls(inputs, future, share, allowed, bystanders=0.0, *, available=None
     return out, torch.where(chosen[:, None, None], held.to(future.dtype), future)
 
 
+def add_company(inputs, future, share):
+    """Counterfactual context: traffic that stands or rolls behind the car, beside it and along the kerb.
+
+    In recorded driving a car at rest among cars at rest nearly always stays at rest, so the planner took the
+    cars queued behind it, the ones in the next lane and the parked ones for reasons to stand, and would not set
+    off at a green light with a queue behind it. For a share of samples up to six road users are added in places
+    that cannot matter to what the car should do, and the target is left exactly as it was: one or two followers
+    close behind in its own lane (standing if it stands, at its speed if it moves), one in each next lane from 12 m
+    behind to 6 m ahead (standing, or rolling when the car stands), and up to two parked along either side of the
+    route 2.6 to 3.8 m off its line. Only empty places in the list are used, so no recorded road user is lost.
+    """
+    count, device = len(future), future.device
+    chosen = torch.rand(count, device=device) < share
+    speed = inputs["ego"][:, 0].float()
+    route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1).float()
+    agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
+    rand = lambda: torch.rand(count, device=device)
+    ones, zeros = torch.ones(count, device=device), torch.zeros(count, device=device)
+
+    def place(slot, wanted, x, y, cos, sin, pace, length, width, kind):
+        ok = chosen & wanted & ~mask[:, slot]
+        row = torch.zeros(count, scene.AGENT_FEATURES, device=device)
+        row[:, 0], row[:, 1], row[:, 2], row[:, 3] = x, y, cos, sin
+        row[:, 4], row[:, 5], row[:, 6], row[:, 7] = pace * cos, pace * sin, length, width
+        row[torch.arange(count, device=device), kind] = 1.0
+        agents[ok, slot] = row[ok].to(agents.dtype)
+        mask[ok, slot] = True
+
+    car = torch.full((count,), 8, device=device)
+    bike = rand() < 0.2
+    # followers in the car's own lane
+    back = -(5.3 + 3.0 * rand())
+    place(-7, ones.bool(), back, 0.4 * (rand() - 0.5), ones, zeros, speed, torch.where(bike, 1.8, 4.6),
+          torch.where(bike, 0.6, 2.0), torch.where(bike, 10, 8))
+    place(-8, rand() < 0.5, back - 5.6 - 2.0 * rand(), 0.4 * (rand() - 0.5), ones, zeros, speed, 4.6 * ones, 2.0 * ones, car)
+    # one in each next lane, alongside or a little behind
+    for slot, side in ((-9, 1.0), (-10, -1.0)):
+        rolling = torch.where(speed < 0.5, torch.where(rand() < 0.3, 1.0 + 7.0 * rand(), zeros), speed * (0.8 + 0.4 * rand()))
+        place(slot, rand() < 0.5, -12.0 + 18.0 * rand(), side * (3.5 + 0.6 * (rand() - 0.5)), ones, zeros, rolling,
+              4.6 * ones, 2.0 * ones, car)
+    # parked along the kerb, either side of the route ahead
+    for slot in (-11, -12):
+        point, direction = _along(route, 4.0 + 40.0 * rand())
+        side = torch.where(rand() < 0.5, -1.0, 1.0) * (2.6 + 1.2 * rand())
+        at = point + side[:, None] * torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
+        place(slot, rand() < 0.6, at[:, 0], at[:, 1], direction[:, 0], direction[:, 1], zeros, (4.2 + 1.2 * rand()),
+              (1.8 + 0.3 * rand()), car)
+    return dict(inputs, agents=agents, agent_mask=mask), future
+
+
 @torch.no_grad()
 def predict(model, data, drop=(), batch=4096, amp=False):
     """Top-scored path and all candidate paths for every sample. `drop` hides whole input groups."""
@@ -1181,6 +1231,9 @@ def main(argv=None):
     parser.add_argument("--limit-dropout", type=float, default=0.15,
                         help="share of each training batch with its posted limit hidden")
     parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--company", type=float, default=0.0,
+                        help="share of samples given standing or rolling traffic behind the car, beside it and parked "
+                             "along the kerb, with the target unchanged: none of it is a reason to stand")
     parser.add_argument("--emphasis", type=float, default=1.0,
                         help="how many times more often to draw logged stops; pull-aways get half the extra")
     parser.add_argument("--idle-holds", type=float, default=1.0,
@@ -1331,6 +1384,8 @@ def main(argv=None):
                                             available=available)
                 if before is not None:
                     first_passes = f"  pass rows {int((before & ~available).sum())}/{len(future)} in first batch"
+            if args.company > 0:
+                inputs, future = add_company(inputs, future, args.company)
             if args.limit_view > 0:
                 inputs = limit_view(inputs, args.limit_view)
             if not args.no_augment:

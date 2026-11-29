@@ -120,18 +120,27 @@ class Hazard:
             bp = rng.choice(walkers)
             if bp.has_attribute("is_invincible"):
                 bp.set_attribute("is_invincible", "false")
-            edge, lane = self.wp.lane_width / 2, self.wp.get_right_lane()
-            while lane is not None and lane.lane_type == carla.LaneType.Driving and same_way(self.wp, lane):
-                edge += lane.lane_width
+            # The walker starts on the pavement itself: the lane of that type to the right of the car's, whatever
+            # lies between (more lanes, a parking strip, a verge). No pavement there, no walker.
+            lane, pavement = self.wp.get_right_lane(), None
+            for _ in range(6):
+                if lane is None:
+                    break
+                if lane.lane_type == carla.LaneType.Sidewalk:
+                    pavement = lane
+                    break
                 lane = lane.get_right_lane()
             self.across = (-right.x, -right.y)                  # the way over the road, from the kerb
-            spot = carla.Transform(pose.location + right * (edge + 1.6) + carla.Location(z=1.0),
-                                   carla.Rotation(yaw=pose.rotation.yaw - 90.0))
-            actor = world.try_spawn_actor(bp, spot)
-            if actor is not None:
-                self.actors.append(actor)
-                self.walked = 0.0
-                self.cross = edge * 2 + 6.0
+            if pavement is not None:
+                at = pavement.transform.location
+                off = math.hypot(at.x - pose.location.x, at.y - pose.location.y)
+                actor = world.try_spawn_actor(bp, carla.Transform(at + carla.Location(z=1.0),
+                                                                  carla.Rotation(yaw=pose.rotation.yaw - 90.0)))
+                if actor is not None and off > self.wp.lane_width / 2 + 1.0:
+                    self.actors.append(actor)
+                    self.walked, self.cross = 0.0, off + self.wp.lane_width / 2 + 4.0
+                elif actor is not None:
+                    actor.destroy()
         self.ready = bool(self.actors)                      # the passing kinds become ready when they are set down
         self.wps, self.index, self.gone = wps, index, False
 
@@ -368,7 +377,8 @@ class CityReader(sim.SceneReader):
             label = getattr(carla.CityObjectLabel, name, None)
             for thing in (world.get_environment_objects(label) if label is not None else ()):
                 box = thing.bounding_box
-                if box.extent.x > 0.3 and box.extent.y > 0.15:
+                twin = any(math.hypot(box.location.x - row[1], box.location.y - row[2]) < 1.2 for row in self.parked)
+                if box.extent.x > 0.3 and box.extent.y > 0.15 and not twin:      # some are listed under two labels
                     self.parked.append([kind, round(box.location.x, 3), round(box.location.y, 3), round(box.rotation.yaw, 2),
                                         0.0, 0.0, round(box.extent.x, 3), round(box.extent.y, 3), 0.0, 0.0])
 
@@ -422,7 +432,9 @@ class Score:
         now = event.timestamp
         if now - self._hit_at.get(other.id, -1e9) > 3.0:    # one long scrape is one contact
             impulse = event.normal_impulse
-            self.contacts.append(dict(t=round(now, 1), kind=kind, type=other.type_id,
+            # A contact while the car stands still is something running into it, which is not its doing.
+            self.contacts.append(dict(t=round(now, 1), kind=kind, type=other.type_id, moving=bool((self._speed or 0.0) > 0.5),
+                                      ego_mps=round(self._speed or 0.0, 2),
                                       impulse=round(math.sqrt(impulse.x ** 2 + impulse.y ** 2 + impulse.z ** 2), 1)))
         self._hit_at[other.id] = now
 
@@ -461,7 +473,7 @@ class Score:
         signal_near = any(0.0 < signal["station"] - front < 55.0 and
                           signal["light"].get_state() != carla.TrafficLightState.Green for signal in self.signals)
         free = straight and not blocked and not signal_near and not busy and limit > 1.0
-        if free:
+        if free and speed > 0.5:                            # standing with nothing ahead is counted on its own
             self.free_ratio.append(speed / limit)
             self.free_speed.append(speed)
         if speed < 0.3:
@@ -590,7 +602,8 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=45, walkers=50, haza
         moving = [row["v"] for row in trace if row["v"] > 0.3]
         completion = float(np.clip(station / route.along[-1], 0.0, 1.0))
         factor = 1.0
-        for contact in score.contacts:
+        own = [contact for contact in score.contacts if contact["moving"]]
+        for contact in own:
             factor *= PENALTY.get(contact["kind"], PENALTY["object"])
         factor *= PENALTY["red_light"] ** len(score.red_lights)
         for row in staged_rows:
@@ -601,7 +614,8 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=45, walkers=50, haza
             town=road_map.name.rsplit("/", 1)[-1], seed=seed, outcome=outcome, duration_s=round(now, 1),
             route_length_m=round(float(route.along[-1]), 1), progress_m=round(station, 1),
             completion=round(completion, 3), driving_score=round(100 * completion * factor, 1),
-            collisions=len(score.contacts), contacts=score.contacts, red_light_violations=len(score.red_lights),
+            collisions=len(own), struck_while_standing=len(score.contacts) - len(own), contacts=score.contacts,
+            red_light_violations=len(score.red_lights),
             red_lights=score.red_lights, offroad_s=round(score.offroad_ticks * dt, 1),
             oncoming_lane_s=round(score.oncoming_ticks * dt, 1),
             mean_speed_kmh=round(3.6 * station / max(now, 1.0), 1),
@@ -611,7 +625,8 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=45, walkers=50, haza
             open_road_s=round(len(score.free_ratio) * dt, 1),
             corner_sideways_mps2=round(float(np.median(score.corners)), 2) if score.corners else None,
             standing_s=round(score.stand_ticks * dt, 1), standing_for_nothing_s=round(score.stand_free_ticks * dt, 1),
-            hardest_braking_mps2=round(float(-accel.min()), 2), hardest_pull_mps2=round(float(accel.max()), 2),
+            hardest_braking_mps2=round(float(-np.percentile(accel, 0.2)), 2),      # the worst 0.2% aside: a contact is not braking
+            hardest_pull_mps2=round(float(np.percentile(accel, 99.8)), 2),
             braking_over_3_s=round(float((accel < -3.0).sum() * dt), 1),
             hazards=staged_rows, hazards_passed=sum(row["passed"] for row in passing), hazards_to_pass=len(passing),
             hazard_lost_s=round(float(np.mean([row["lost_s"] for row in passing if "lost_s" in row])), 1) if any(
@@ -666,8 +681,9 @@ def table(results):
     return dict(drives=len(results), completed=sum(r["outcome"] == "complete" for r in results),
                 outcomes={o: sum(r["outcome"] == o for r in results) for o in sorted({r["outcome"] for r in results})},
                 driving_score=mean("driving_score"), collisions=sum(r["collisions"] for r in results),
-                contact_kinds={k: sum(c["kind"] == k for r in results for c in r["contacts"])
-                               for k in sorted({c["kind"] for r in results for c in r["contacts"]})},
+                struck_while_standing=sum(r.get("struck_while_standing", 0) for r in results),
+                contact_kinds={k: sum(c["kind"] == k and c.get("moving", True) for r in results for c in r["contacts"])
+                               for k in sorted({c["kind"] for r in results for c in r["contacts"] if c.get("moving", True)})},
                 red_light_violations=sum(r["red_light_violations"] for r in results), offroad_s=mean("offroad_s"),
                 mean_speed_kmh=mean("mean_speed_kmh"), open_road_speed_over_limit=mean("open_road_speed_over_limit"),
                 corner_sideways_mps2=mean("corner_sideways_mps2"), standing_for_nothing_s=mean("standing_for_nothing_s"),
