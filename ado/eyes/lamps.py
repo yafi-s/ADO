@@ -2,6 +2,7 @@
 
     python -m ado.eyes.lamps pack --drives <folder> ... --out lamps.npz      (needs OpenCV; no PyTorch)
     python -m ado.eyes.lamps train --data lamps.npz --out <run folder>       (needs PyTorch; minutes on a CPU)
+    python -m ado.eyes.lamps check --lamps lamps.onnx --data lamps.npz       (a finished reader on other cut-outs)
 
 `pack` reads every cut-out of the given drives, scales it to the reader's
 input size and stores it with the state the simulator said the light was in.
@@ -122,6 +123,45 @@ def train(argv):
     return 0
 
 
+def check(argv):
+    """Score a finished lamp reader on packed cut-outs it was not taught: by the light's true state and by distance."""
+    parser = argparse.ArgumentParser(description=check.__doc__)
+    parser.add_argument("--lamps", type=Path, required=True)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--seeds", type=int, nargs="*", help="only cut-outs of these drives")
+    parser.add_argument("--sure", type=float, default=0.6, help="the share the car-side light memory asks for")
+    args = parser.parse_args(argv)
+    reader = runtime.LampReader(args.lamps)
+    with np.load(args.data) as data:
+        picture, answer, facts = data["picture"], data["answer"].astype(np.int64), data["facts"]
+    pick = np.ones(len(answer), bool) if not args.seeds else np.isin(facts[:, 0].astype(int), args.seeds)
+    trusted = pick & (facts[:, 3] <= reader.reach) & (facts[:, 5] >= reader.least_height)
+    report = dict(lamps=str(args.lamps), cutouts=int(pick.sum()), trusted=int(trusted.sum()),
+                  reach_m=reader.reach, least_height_px=reader.least_height)
+    index = np.flatnonzero(trusted)
+    odds = np.concatenate([reader.read(list(picture[index[i:i + 1024]])) for i in range(0, len(index), 1024)])         if len(index) else np.zeros((0, len(runtime.LAMPS)))
+    guess, sure, truth, far = odds.argmax(1), odds.max(1), answer[index], facts[index, 3]
+
+    def row(mask):
+        confident = mask & (sure >= args.sure)
+        said = {runtime.LAMPS[k]: int((guess[confident] == k).sum()) for k in range(len(runtime.LAMPS))}
+        return dict(cutouts=int(mask.sum()), accuracy=round(float((guess[mask] == truth[mask]).mean()), 4),
+                    share_sure=round(float(confident.sum() / mask.sum()), 4),
+                    accuracy_when_sure=round(float((guess[confident] == truth[confident]).mean()), 4) if confident.any() else None,
+                    said_when_sure=said)
+    for k, name in enumerate(runtime.LAMPS):
+        if (truth == k).any():
+            report[f"truly {name}"] = row(truth == k)
+    for low, high in ((0, 20), (20, 40), (40, 60), (60, 101)):
+        mask = (far >= low) & (far < high)
+        if mask.any():
+            report[f"{low}-{high} m"] = row(mask)
+    if len(index):
+        report["all"] = row(np.ones(len(index), bool))
+    print("ADO_EYES_LAMPS_CHECK " + json.dumps(report), flush=True)
+    return 0
+
+
 def main(argv=None):
     import sys
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -129,7 +169,9 @@ def main(argv=None):
         return pack(argv[1:])
     if argv[:1] == ["train"]:
         return train(argv[1:])
-    raise SystemExit("usage: python -m ado.eyes.lamps pack|train ...")
+    if argv[:1] == ["check"]:
+        return check(argv[1:])
+    raise SystemExit("usage: python -m ado.eyes.lamps pack|train|check ...")
 
 
 if __name__ == "__main__":

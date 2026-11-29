@@ -21,6 +21,7 @@ written or removed. Recorded drives are private research data and stay
 outside the repository.
 """
 import argparse
+import os
 import json
 import shlex
 import subprocess
@@ -120,6 +121,8 @@ print('ADO_EYES_AGENT ' + _pid.read_text(), flush=True)
 
 
 def session():
+    if os.environ.get("ADO_EYES_COLAB_SESSION"):          # a session of the eyes' own, when the planner's is busy
+        return os.environ["ADO_EYES_COLAB_SESSION"]
     state = planner_colab.load_state(planner_colab.DEFAULT_PRIVATE)
     if state is None:
         raise SystemExit("No Colab session is recorded by ado.brain.colab.")

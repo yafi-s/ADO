@@ -78,6 +78,9 @@ def main(argv=None):
     parser.add_argument("--stride", type=int, default=2, help="train on every n-th tick (with a random offset)")
     parser.add_argument("--val-stride", type=int, default=10)
     parser.add_argument("--no-radar", action="store_true")
+    parser.add_argument("--init", type=Path, metavar="CHECKPOINT",
+                        help="start from the weights of another run's best.pt (a fresh schedule: use a lower --lr), "
+                             "to teach a trained detector more drives")
     parser.add_argument("--limit-drives", type=int, help="use only the first n training drives (for a quick trial)")
     parser.add_argument("--x-range", type=float, nargs=2, metavar=("BEHIND", "AHEAD"),
                         help="metres of road the grid covers along the car, e.g. -100 100 (default -48 80)")
@@ -114,6 +117,9 @@ def main(argv=None):
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, args.lr, total_steps=steps, pct_start=0.1)
     scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
     first, best = 0, math.inf
+    if args.init and not (args.out / "last.pt").is_file():
+        detector.load_state_dict(torch.load(args.init, map_location=device)["model"])
+        note(f"starting from the weights of {args.init}")
     if (args.out / "last.pt").is_file():
         state = torch.load(args.out / "last.pt", map_location=device)
         detector.load_state_dict(state["model"])
@@ -163,7 +169,8 @@ def main(argv=None):
              f"{(time.time() - started) / 60:.1f} min")
         score = held if held is not None else total / max(seen, 1)
         state = dict(model=detector.state_dict(), optimiser=optimiser.state_dict(), schedule=schedule.state_dict(),
-                     epoch=epoch, best=min(best, score), args=vars(args) | dict(data=str(args.data), out=str(args.out)))
+                     epoch=epoch, best=min(best, score),
+                     args=vars(args) | dict(data=str(args.data), out=str(args.out), init=str(args.init) if args.init else None))
         if not out_of_time:
             torch.save(state, args.out / "last.pt")
             if score < best:

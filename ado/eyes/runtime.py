@@ -173,5 +173,8 @@ class EyesReader(sim.SceneReader):
         pose = self.ego.get_transform()
         six = (pose.location.x, pose.location.y, pose.location.z, pose.rotation.pitch, pose.rotation.yaw,
                pose.rotation.roll)
-        return self.eyes.see(self.truth["ego"], six, got[self.eyes.detector.lidar],
+        seen = self.eyes.see(self.truth["ego"], six, got[self.eyes.detector.lidar],
                              {name: got[name] for name in self.eyes.layout["radars"]}, got, self.REACH)
+        # The simulator's row with the eyes' road users and lights in place of its own: whatever else the
+        # planner's reader puts in the row (it is not the eyes' to know) stays.
+        return dict(self.truth, actors=seen["actors"], lights=seen["lights"])

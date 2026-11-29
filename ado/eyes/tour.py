@@ -1,0 +1,292 @@
+"""Record a labelled tape in any town, with the car on the simulator's autopilot in busy traffic.
+
+    python -m ado.eyes.tour --town Town10HD_Opt --seed 440 --out <folder>/440-town10 --ticks 3000
+
+The city course (ado.eyes.record) is one route in Town03. This is for
+everywhere else: a car of the same model with the same sensors is put down at
+a spawn point the seed picks and driven by the Traffic Manager among other
+vehicles of every model, walkers, a few standing vehicles at the kerb and
+cones and barriers at lane edges. Nothing of v0.7's driver or the course is
+used. The folder gets what a course recording gets (the tape, `scenes.jsonl.gz`
+with the planner's ground truth of the same ticks), so `ado.eyes.label`,
+`ado.eyes.score` and `ado.eyes.train` read it unchanged. The route in the
+scenes header is the path the car actually drove.
+
+--no-cameras records lidar and radar only on a simulator that does not render
+(no pictures, no cut-outs of signal heads): enough to teach and score the
+detector, and it leaves the rendering GPU alone.
+"""
+import argparse
+import json
+import math
+import random
+import time
+from pathlib import Path
+
+from ado.brain import sim
+
+from . import live, record
+
+PROPS = ("static.prop.trafficcone01", "static.prop.trafficcone02", "static.prop.constructioncone",
+         "static.prop.streetbarrier", "static.prop.trafficwarning", "static.prop.warningconstruction")
+FASTEST_WALKER = 4.0          # m/s: a walker that moved faster between two ticks was moved, it did not walk
+STUCK_TICKS = 1500            # the tape ends early when the car has stood this long (150 s): a jam teaches nothing
+
+
+def walker_velocities(rows, truth, dt=0.1):
+    """Give every walker the velocity its positions show. Changes `rows` in place and returns how many were set.
+
+    A walker steered by the simulator's own navigation reports no velocity at all while it walks (measured in
+    Town10HD_Opt: 1.2 m/s by positions, 0.0 reported), so labels taken from the simulator would teach the
+    detector that people stand still. rows: SceneReader.raw() of consecutive ticks. truth: the tape's rows of
+    the same ticks, whose actors carry the simulator's id in the same order.
+    """
+    last, first, changed = {}, {}, 0
+    for row, extra in zip(rows, truth):
+        for actor, facts in zip(row["actors"], extra["actors"]):
+            if actor[0] != "pedestrian":
+                continue
+            key, here = facts[0], (actor[1], actor[2])
+            if key in last:
+                actor[4], actor[5] = round((here[0] - last[key][0]) / dt, 3), round((here[1] - last[key][1]) / dt, 3)
+                if math.hypot(actor[4], actor[5]) > FASTEST_WALKER:
+                    actor[4], actor[5] = 0.0, 0.0        # put somewhere else by the simulator, not walking
+                changed += 1
+                if key in first:                      # its first sighting had no earlier place: use this step
+                    first.pop(key)[4:6] = actor[4:6]
+            else:
+                first[key] = actor
+            last[key] = here
+    return changed
+
+
+def fix(folder):
+    """Apply walker_velocities to a tape recorded before it was built in, and label the tape again."""
+    import gzip
+
+    from . import label, tape
+    header, rows = sim.load_recording(folder / "scenes.jsonl.gz")
+    if header.get("walker_velocity") == "from positions, at most 4 m/s":
+        return 0
+    changed = walker_velocities(rows, tape.Tape(folder).truth(), header.get("dt", 0.1))
+    with gzip.open(folder / "scenes.jsonl.gz", "wt", encoding="utf8") as stream:
+        for row in (dict(header, walker_velocity="from positions, at most 4 m/s"), *rows):
+            stream.write(json.dumps(row))
+            stream.write(chr(10))
+    if (folder / "labels.npz").is_file():
+        label.label(folder)
+    return changed
+
+
+def populate(world, client, manager, rng, vehicles, walkers, standing, props, ego_point):
+    """Put the other road users down. Returns (actors to destroy at the end, walker controllers, counts)."""
+    import carla
+    library = world.get_blueprint_library()
+    road_map = world.get_map()
+    points = [p for p in road_map.get_spawn_points() if p.location.distance(ego_point.location) > 8.0]
+    rng.shuffle(points)
+    models = sorted(library.filter("vehicle.*"), key=lambda bp: bp.id)
+    made, counts = [], dict(vehicles=0, standing=0, props=0, walkers=0)
+    for point in points[:vehicles]:
+        blueprint = rng.choice(models)
+        if blueprint.has_attribute("color"):
+            blueprint.set_attribute("color", rng.choice(sorted(blueprint.get_attribute("color").recommended_values)))
+        blueprint.set_attribute("role_name", "autopilot")
+        actor = world.try_spawn_actor(blueprint, point)
+        if actor is None:
+            continue
+        actor.set_autopilot(True, manager.get_port())
+        manager.vehicle_percentage_speed_difference(actor, rng.uniform(-10.0, 30.0))
+        made.append(actor)
+        counts["vehicles"] += 1
+    # Standing vehicles beside the driving lanes (parking lanes and shoulders), and props on lane edges.
+    lanes = road_map.generate_waypoints(12.0)
+    rng.shuffle(lanes)
+    for waypoint in lanes:
+        if counts["standing"] >= standing:
+            break
+        side = waypoint.get_right_lane()
+        if side is None or side.lane_type not in (carla.LaneType.Parking, carla.LaneType.Shoulder) or side.lane_width < 2.2:
+            continue
+        where = side.transform
+        where.location.z += 0.4
+        blueprint = rng.choice(models)
+        blueprint.set_attribute("role_name", "standing")
+        actor = world.try_spawn_actor(blueprint, where)
+        if actor is None:
+            continue
+        actor.apply_control(carla.VehicleControl(hand_brake=True))
+        made.append(actor)
+        counts["standing"] += 1
+    rng.shuffle(lanes)
+    for waypoint in lanes:
+        if counts["props"] >= props:
+            break
+        if waypoint.is_junction:
+            continue
+        right = waypoint.transform.get_right_vector()
+        shift = waypoint.lane_width / 2.0 + rng.uniform(0.1, 0.5)
+        where = carla.Transform(waypoint.transform.location + carla.Location(right.x * shift, right.y * shift, 0.2),
+                                carla.Rotation(yaw=waypoint.transform.rotation.yaw + rng.uniform(-20.0, 20.0)))
+        actor = world.try_spawn_actor(library.find(rng.choice(PROPS)), where)
+        if actor is not None:
+            made.append(actor)
+            counts["props"] += 1
+    walker_models = sorted(library.filter("walker.pedestrian.*"), key=lambda bp: bp.id)
+    people = []
+    for _ in range(walkers * 3):
+        if len(people) >= walkers:
+            break
+        place = world.get_random_location_from_navigation()
+        if place is None:
+            break                           # this town has no walker navigation
+        blueprint = rng.choice(walker_models)
+        if blueprint.has_attribute("is_invincible"):
+            blueprint.set_attribute("is_invincible", "false")
+        actor = world.try_spawn_actor(blueprint, carla.Transform(place + carla.Location(z=0.3)))
+        if actor is not None:
+            people.append(actor)
+    world.tick()
+    controllers = []
+    brain = library.find("controller.ai.walker")
+    for person in people:
+        controller = world.spawn_actor(brain, carla.Transform(), attach_to=person)
+        controllers.append(controller)
+    world.tick()
+    for controller in controllers:
+        controller.start()
+        target = world.get_random_location_from_navigation()
+        if target is not None:
+            controller.go_to_location(target)
+        controller.set_max_speed(rng.uniform(1.0, 1.9))
+    counts["walkers"] = len(people)
+    return made + people, controllers, counts
+
+
+def relocate(world, ego, rng):
+    """Put the car down at a spawn point with no vehicle near it. True when one was found."""
+    import carla
+    points = world.get_map().get_spawn_points()
+    rng.shuffle(points)
+    others = [actor.get_location() for actor in world.get_actors().filter("vehicle.*") if actor.id != ego.id]
+    for point in points:
+        if all(point.location.distance(other) > 12.0 for other in others):
+            ego.set_transform(point)
+            ego.set_target_velocity(carla.Vector3D())
+            return True
+    return False
+
+
+def run(world, manager, args):
+    import carla
+    rng = random.Random(args.seed)
+    client = None
+    world.set_weather(getattr(carla.WeatherParameters, live.WEATHER))
+    manager.set_random_device_seed(args.seed)
+    manager.set_global_distance_to_leading_vehicle(2.0)
+    world.set_pedestrians_seed(args.seed)
+    world.set_pedestrians_cross_factor(args.crossing)
+    library = world.get_blueprint_library()
+    points = world.get_map().get_spawn_points()
+    start = points[rng.randrange(len(points))]
+    blueprint = library.find("vehicle.lincoln.mkz")
+    blueprint.set_attribute("role_name", "hero")
+    ego = world.spawn_actor(blueprint, start)
+    others, controllers, rig = [], [], None
+    try:
+        others, controllers, counts = populate(world, client, manager, rng, args.vehicles, args.walkers, args.standing,
+                                               args.props, start)
+        ego.set_autopilot(True, manager.get_port())
+        manager.vehicle_percentage_speed_difference(ego, 0.0)
+        manager.auto_lane_change(ego, True)
+        rig = live.Rig(world, ego, cameras=not args.no_cameras)
+        reader = sim.SceneReader(world, ego, [start.location])
+        recorder = record.Recorder(None, reader)
+        recorder.folder, recorder.views = args.out, not args.no_cameras
+        if args.no_cameras:
+            recorder.lidars = ("top",)
+        for _ in range(20):                               # let everything settle and the sensors start
+            rig.read(world.tick())
+        record.Tap.rig = rig
+        path, stood, started, ended, moved_at, driven = [], 0, time.time(), "complete", [], 0.0
+        for tick in range(args.ticks):
+            frame = world.tick()
+            record.Tap.latest, record.Tap.frame = rig.read(frame), frame
+            raw = reader.raw()
+            recorder.rows.append(raw)
+            recorder._tape(raw)
+            x, y = raw["ego"][0], raw["ego"][1]
+            if not path or math.hypot(x - path[-1][0], y - path[-1][1]) >= 1.0:
+                if path and math.hypot(x - path[-1][0], y - path[-1][1]) < 5.0:
+                    driven += math.hypot(x - path[-1][0], y - path[-1][1])
+                path.append((round(x, 3), round(y, 3)))
+            stood = stood + 1 if math.hypot(raw["ego"][3], raw["ego"][4]) < 0.2 else 0
+            # The Traffic Manager jams in a busy town (a walker standing in a junction holds a car for good).
+            # A car that has stood this long without a red light is put down somewhere else and the tape goes on.
+            waiting = str(ego.get_traffic_light_state()).endswith("Red")
+            if (stood >= args.unstick and not waiting) or stood >= 3 * args.unstick:
+                if relocate(world, ego, rng):
+                    moved_at.append(tick)
+                    stood = 0
+            if tick % 250 == 0:
+                print(f"tick {tick} of {args.ticks}: {len(raw['actors'])} road users within reach, "
+                      f"{driven:.0f} m driven, wall {time.time() - started:.0f} s", flush=True)
+            if stood >= STUCK_TICKS:
+                ended = "stood too long"
+                break
+        reader.route = path if len(path) > 1 else [path[0], (path[0][0] + 1.0, path[0][1])]
+        recorder.save(args.out / "scenes.jsonl.gz", seed=args.seed, town=args.town, driver="traffic manager autopilot")
+        fix(args.out)                                     # walkers get the velocity their positions show
+        return dict(town=args.town, seed=args.seed, ticks=len(recorder.rows), ended=ended, driven_m=round(driven),
+                    put_elsewhere_at_ticks=moved_at,
+                    cameras=not args.no_cameras, weather=live.WEATHER, spawned=counts, collisions=rig.collisions(),
+                    wall_seconds=round(time.time() - started, 1))
+    finally:
+        if rig is not None:
+            rig.close()
+        for controller in controllers:
+            controller.stop()
+        for actor in [*controllers, *others, ego]:
+            if actor.is_alive:
+                actor.destroy()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--town", default="Town10HD_Opt")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--fix", type=Path, nargs="+", metavar="FOLDER",
+                        help="no recording: give the walkers of these earlier tapes the velocity their positions show")
+    parser.add_argument("--ticks", type=int, default=3000)
+    parser.add_argument("--vehicles", type=int, default=50)
+    parser.add_argument("--walkers", type=int, default=70)
+    parser.add_argument("--standing", type=int, default=10, help="vehicles left standing in parking lanes and on shoulders")
+    parser.add_argument("--props", type=int, default=14, help="cones and barriers on lane edges")
+    parser.add_argument("--crossing", type=float, default=0.15, help="share of walkers that may cross the road anywhere")
+    parser.add_argument("--unstick", type=int, default=300,
+                        help="ticks the car may stand without a red light before it is put down elsewhere")
+    parser.add_argument("--no-cameras", action="store_true")
+    parser.add_argument("--port", type=int, default=2468)
+    parser.add_argument("--quality", default="Low")
+    args = parser.parse_args(argv)
+    if args.fix:
+        for folder in args.fix:
+            print(f"ADO_EYES_TOUR_FIXED {folder.name}: {fix(folder)} walker sightings", flush=True)
+        return 0
+    if args.seed is None or args.out is None:
+        parser.error("--seed and --out are needed to record")
+    if (args.out / "eyes.json").is_file():
+        parser.error(f"{args.out} already holds a tape")
+    from crosswalk.runtime import simulator
+    args.out.mkdir(parents=True, exist_ok=True)
+    with simulator(args.port, quality=args.quality, with_manager=True, physics_only=args.no_cameras,
+                   map_name=args.town) as (world, manager):
+        summary = run(world, manager, args)
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf8")
+    print("ADO_EYES_TOUR " + json.dumps(summary), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

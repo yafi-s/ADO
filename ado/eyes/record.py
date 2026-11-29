@@ -101,6 +101,15 @@ def rig_layout():
                 cameras=cameras, radars={name: list(mount) for name, mount in RADARS.items()})
 
 
+LEAST_HEAD = 0.8            # metres: a box lower than this is not a three-lamp head (Town03's are 0.9, Town10's 1.2)
+
+
+def vehicle_heads(heads):
+    """Of a light's boxes, those tall enough to be a head with three lamps. Town10 also boxes each pole's
+    pedestrian signal (0.5 m) and push button (0.2 m), which show nothing a driver reads."""
+    return [head for head in heads if float(np.ptp(np.asarray(head)[:, 2])) >= LEAST_HEAD]
+
+
 def light_table(world):
     """Every traffic light that has stop lines: its id, stop points with travel direction, and head corners."""
     from crosswalk.lamp import head_vertices
@@ -112,7 +121,7 @@ def light_table(world):
             stops.append([round(at.x, 3), round(at.y, 3), round(arrow.x, 4), round(arrow.y, 4)])
         if stops:
             table.append(dict(id=light.id, stops=stops,
-                              heads=[np.round(head, 3).tolist() for head in head_vertices(light)]))
+                              heads=[np.round(head, 3).tolist() for head in vehicle_heads(head_vertices(light))]))
     return table
 
 
@@ -133,6 +142,7 @@ class Recorder(sim.Recorder):
     """ado.brain.sim.Recorder that also writes a tape of the sensors into `folder`."""
     folder = None
     views = True
+    lidars = None               # names of the lidars to tape, when the car carries fewer than rig_layout() lists
 
     def __init__(self, inner, reader):
         super().__init__(inner, reader)
@@ -154,6 +164,8 @@ class Recorder(sim.Recorder):
         reader = self._reader
         box = reader.ego.bounding_box
         self._layout = rig_layout()
+        if self.lidars is not None:
+            self._layout["lidars"] = {name: self._layout["lidars"][name] for name in self.lidars}
         self._table = light_table(reader.world)
         known = {row["id"] for row in self._table}
         self._light_actors = {light.id: light for light in reader.world.get_actors().filter("traffic.traffic_light")
