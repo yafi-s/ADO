@@ -25,7 +25,7 @@ flowchart LR
 |---|---|---|
 | Detector | Convolutional network over a bird's-eye grid of lidar and radar. Finds vehicles, pedestrians, cyclists and loose objects, with size, heading and velocity. | Yes |
 | Tracker | Pairs each tick's boxes with the ones before, so a road user keeps one identity and a steady box. | No, bookkeeping |
-| Light reader | Small network that reads red, yellow or green from camera cut-outs of each signal head. | Yes |
+| Light reader | Small network that reads a signal head's colour from a camera cut-out. It has been shown red and green only. | Yes |
 | Planner | Transformer that turns the scene, the map and the route into six candidate paths with a confidence each. | Yes |
 | Path follower | Turns the chosen path into steering and pedals. | No, a fixed controller |
 
@@ -180,9 +180,9 @@ The learned driver is quicker and far smoother under braking. v0.7 pulls away mo
 - **Overtaking order.** It overtakes when the lane is clear, which the published grader does not count on two of four traffic schedules.
 - **Speed.** About 42 km/h at most on a 40 km/h course. This is reported, not graded.
 - **A few seconds slower from the eyes.** The frozen planner takes 2.4 to 5.3 s longer on the eyes' list than on ground truth cut to the same coverage. The cause has not been examined.
-- **Narrow training ground for the eyes.** The detector was trained and tested on the same city course, with different traffic.
+- **Narrow training ground for the eyes.** The detector and the light reader were trained and tested on the same city course, with different traffic.
 - **Not perceived.** The car's position, the map and the positions of the signal heads are given.
-- **Yellow lights** are not treated as a separate case.
+- **Yellow lights.** The light reader has never seen one, and this course shows none, so nothing here says how the driver handles a yellow.
 
 This is a student project in a simulator. It is not comparable to a production driving system, and nothing here says how it would drive on a real road.
 
