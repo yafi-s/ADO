@@ -42,11 +42,12 @@ test('the other candidate paths come most confident first, and only for a learne
   const planner = {confidence: .6, planned_travel_m: 20, candidates: [
     {path: [[0, 0], [5, 1]], confidence: .1}, {path: [[0, 0], [5, -1]], confidence: .3}, {path: [[0, 0]], confidence: .5}]};
   const learned = frame(0, [], {learned: {planner}, signals: [
-    {id: 'a', x: 1, y: 2, z: 5, state: 'red', source: 'camera'}, {id: 'b', x: 1, y: 3, z: 5, state: 'unknown', source: 'map'}]});
+    {id: 'a', light: 7, x: 1, y: 2, z: 5, state: 'red', source: 'camera'}, {id: 'c', light: 7, x: 4, y: 2, z: 5, state: 'red', source: 'camera'},
+    {id: 'b', light: 8, x: 1, y: 3, z: 5, state: 'unknown', source: 'map'}]});
   assert.deepEqual(candidatePaths(learned).map(row => row.confidence), [.3, .1]);
   assert.deepEqual(candidatePaths({...learned, perception_version: 'surround-v1'}), []);
   const summary = learnedSummary(learned);
-  assert.equal(summary.lightHeads, 1);
+  assert.equal(summary.lights, 1);                 // two heads of one light
   assert.deepEqual(summary.colours, {red: 1});
   assert.equal(summary.confidence, .6);
   assert.equal(learnedSummary({perception_version: 'surround-v1'}), null);

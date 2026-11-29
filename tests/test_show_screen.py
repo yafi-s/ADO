@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import types
+
 import numpy as np
 
 from ado.brain import sim
@@ -163,6 +165,85 @@ class Returns(unittest.TestCase):
         self.assertEqual(capture.lidar_for_screen(sweep), [[5.0, 1.0, 1.0]])
         many = np.column_stack([np.linspace(1, 50, 5000), np.zeros(5000), np.full(5000, -1.0)])
         self.assertLessEqual(len(capture.lidar_for_screen(many)), capture.RETURNS)
+
+
+class FakeDriver:
+    """Stands in for ado.brain.sim.Driver: the planner and the lamp reader report through the capture's hooks."""
+
+    def observe_and_predict(self, *_, **__):
+        capture.Kept.plan = dict(paths=[[[1.0, 0.0]] * 8, [[2.0, 0.0]] * 8], confidence=[0.3, 0.7], chosen=1)
+        capture.Kept.lamps.append([7, 0, 5, 600, 100, 620, 150])           # camera 5 is the sharp front picture
+        return 0.0, 0.3, 0.0
+
+
+class Capture(unittest.TestCase):
+    """The recorder that rides along on a paired drive, fed stand-in sensor readings instead of a simulator."""
+
+    def setUp(self):
+        import ado.brain.runtime as brain_runtime
+        import ado.eyes.drive as drive
+        import ado.eyes.runtime as eyes_runtime
+        from ado.eyes import record
+        self.record, self.drive = record, drive
+        self.swapped = [(brain_runtime, "Planner", brain_runtime.Planner),
+                        (eyes_runtime, "LampReader", eyes_runtime.LampReader), (drive, "Witness", drive.Witness)]
+        self.tap = (record.Tap.latest, record.Tap.frame)
+
+    def tearDown(self):
+        for module, name, original in self.swapped:
+            setattr(module, name, original)
+        self.record.Tap.latest, self.record.Tap.frame = self.tap
+        capture.Kept.folder = None
+
+    def reader(self, layout):
+        at = types.SimpleNamespace(location=types.SimpleNamespace(x=100.0, y=50.0, z=0.5),
+                                   rotation=types.SimpleNamespace(pitch=0.0, yaw=0.0, roll=0.0))
+        eyes = types.SimpleNamespace(ids=np.array([11, 12, 13]), layout=layout, mount=layout["lidars"]["top"],
+                                     detector=types.SimpleNamespace(lidar="top"), detections=np.zeros((0, 9)))
+        return types.SimpleNamespace(eyes=eyes, last=seen_row(), truth=dict(ego=[0] * 5, actors=[], lights=[]),
+                                     ego=types.SimpleNamespace(get_transform=lambda: at), map_name="Town03_Opt",
+                                     offset=OFFSET, route=HEADER["route"])
+
+    def readings(self, layout, rng):
+        got = {name: rng.integers(0, 255, (180, 320, 3), dtype=np.uint8) for name in layout["cameras"]}
+        got["front"] = rng.integers(0, 255, (360, 640, 3), dtype=np.uint8)
+        got["front_optical"] = rng.integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+        got["top"] = rng.normal(0.0, 10.0, (4000, 4)).astype(np.float32)
+        for name in layout["radars"]:                                       # velocity, azimuth, altitude, depth
+            got[name] = np.column_stack([rng.normal(0, 1, 30), rng.normal(0, 0.3, 30), rng.normal(0, 0.05, 30),
+                                         rng.uniform(2, 40, 30)]).astype(np.float32)
+        return got
+
+    def test_every_tick_keeps_pictures_returns_numbers_plan_and_lamp_cut_outs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            capture.Kept.folder = folder / "show"
+            capture.install()
+            layout = dict(self.record.rig_layout(), lights=TABLE, ego=dict(offset=[0.35, 0.0, 0.7], extent=[2.4, 0.9, 0.7]))
+            witness = self.drive.Witness(FakeDriver(), self.reader(layout))
+            witness.seen = []
+            rng = np.random.default_rng(0)
+            for index in range(3):
+                self.record.Tap.latest, self.record.Tap.frame = self.readings(layout, rng), 200 + index
+                self.assertEqual(witness.observe_and_predict(), (0.0, 0.3, 0.0))      # the drive itself is untouched
+            witness.save(folder / "scenes.jsonl.gz", seed=1)
+            ticks = build.read_lines(folder / "show/ticks.jsonl.gz")
+            self.assertEqual(len(ticks), 3)
+            self.assertEqual(len(witness.seen), 3)                             # the eyes' own notes are still made
+            tick = ticks[1]
+            self.assertEqual((tick["frame"], tick["ids"], tick["plan"]["chosen"]), (201, [11, 12, 13], 1))
+            self.assertEqual(tick["pose"][:3], [100.0, 50.0, 0.5])
+            self.assertEqual(tick["lamps"], [[7, 0, "front_optical", 600, 100, 620, 150, 1280, 720]])
+            self.assertTrue(0 < len(tick["sensors"]["lidar_xyz"]) <= capture.RETURNS)
+            self.assertEqual(set(tick["sensors"]["corner_radar"]), set(layout["radars"]) - {"radar"})
+            for name in capture.CAMERAS:                                       # three JPEG pictures per camera
+                self.assertEqual((folder / f"show/{name}.mjpeg").read_bytes().count(b"\xff\xd8\xff"), 3, name)
+            self.assertEqual(json.loads((folder / "show/layout.json").read_text())["lights"], TABLE)
+            # And the build reads them back into frames.
+            frames = build.frames([trace_row(i) for i in range(3)], [seen_row()] * 3, HEADER, TABLE, ticks=ticks,
+                                  run_id="a-drive", map_name="NoSuchTown")
+            self.assertEqual(len(frames[1]["learned"]["planner"]["candidates"]), 1)
+            self.assertEqual(frames[1]["lidar_xyz"], tick["sensors"]["lidar_xyz"])
 
 
 class Server(unittest.TestCase):

@@ -22,16 +22,16 @@ makes a finished paired drive playable. It needs no simulator and takes about ha
 .venv-city\Scripts\python.exe -m ado.show capture --brain <brain.onnx> --eyes <eyes.onnx> --lamps <lamps.onnx> --seed 343 --speed-drag --near-in-bends --stop-where-planned
 ```
 
-drives the course again and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about half an hour, and should only run while the PC is free.
+drives the course again with the traffic schedule and crossing delay the paired drives of that seed use, and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about half an hour, and should only run while the PC is free.
 
 ## What is on the screen
 
 | On the screen | Where it comes from |
 |---|---|
-| Cars, trucks, pedestrians, cyclists and plain boxes | The eyes network's own list of that tick, drawn as listed: place, heading, length and width. Nothing is added, held or turned to fit a lane. A road user the eyes miss is missing, and one listed back to front is drawn back to front. |
-| Lit traffic-light heads | The lamp reader's colour for that light, read from camera cut-outs of the mapped heads. A head it has not read stays unlit. |
+| Cars, trucks, pedestrians, cyclists and plain boxes | The list the eyes hand the planner on that tick, drawn as listed: place, heading, length and width. The detector network finds road users in the lidar and radar returns, and the eyes' tracker (hand-written, not a network) numbers and steadies them. The display adds nothing, holds nothing and turns nothing to fit a lane. A road user the eyes miss is missing, and one listed back to front is drawn back to front. |
+| Lit traffic-light heads | The lamp reader network's colour for that light, read from camera cut-outs of its mapped heads. The eyes keep a colour for 2 s after the last reading, and one colour lights every head of that light. A light with no colour stays unlit. The card counts lights, not heads. |
 | The wide path ribbon ahead of the car | The brain network's path that was followed on that tick (4 s ahead). |
-| Thin lines beside it | The other paths the brain weighed. A firmer line had more of its confidence. |
+| Thin lines inside it, each ending in a dot | The other paths the brain weighed. They mostly run along the same line and differ in how far they get, so the dot marks where each would have the car after 4 s. A firmer line had more of the planner's confidence. |
 | Camera views, lidar and radar returns | What the car's sensors delivered on that tick (captured drives only). The lamp reader's cut-outs are outlined in the camera view. |
 | The car itself, the road, lanes, the route line, unlit signal heads and their poles | Given, not perceived: the car's position and heading are taken from the simulator, and the road, the route and where the signal heads hang come from the map. |
 | Speed, pedals, steering | Measured from the car. The pedals and steering come from a fixed path follower, not from a network. |

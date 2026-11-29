@@ -175,7 +175,11 @@ def main(argv=None):
         parser.error("Recordings of the learned driver stay outside the repository.")
     Kept.folder = out / "show"
     install()
-    from ado.eyes import drive
+    from ado.eyes import drive, queue
+    if "--schedule" not in rest and "--crossing-delay" not in rest:
+        # The traffic schedule and crossing delay the paired drives of this seed are made with.
+        _, schedule, delay = queue.plan(args.seed)
+        rest = ["--schedule", schedule, "--crossing-delay", str(delay), *rest]
     result = drive.main(["--out", str(out), "--seed", str(args.seed), *rest])
     if result == 0 and not args.no_build:
         manifest = build.build(out, build.DEFAULT_OUT / out.name)

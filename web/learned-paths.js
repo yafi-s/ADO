@@ -1,5 +1,7 @@
 // Thin ribbons for the planner's candidate paths that were not followed. The followed
-// path is the wide preview ribbon the scene already draws from plan_xy.
+// path is the wide preview ribbon the scene already draws from plan_xy. Candidates mostly
+// share its line and differ in how far they get, so each ends in a dot: where that
+// candidate would have the car at the end of the plan.
 import * as T from './vendor/city-view/three-view.js';
 
 const SLOTS = 6, POINTS = 24, HALF_WIDTH = .16;
@@ -11,6 +13,13 @@ export class CandidatePaths {
     this.ribbons = [];
     const index = [];
     for (let i = 0; i < POINTS - 1; i++) index.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2);
+    // A flat disc lying on the road, as a fan of triangles.
+    const rim = [0, 0, 0], fan = [];
+    for (let i = 0; i < 20; i++) rim.push(.42 * Math.cos(i * Math.PI / 10), 0, .42 * Math.sin(i * Math.PI / 10));
+    for (let i = 0; i < 20; i++) fan.push(0, 1 + i, 1 + (i + 1) % 20);
+    const disc = new T.BufferGeometry();
+    disc.setAttribute('position', new T.BufferAttribute(new Float32Array(rim), 3));
+    disc.setIndex(fan);
     for (let slot = 0; slot < SLOTS; slot++) {
       const geometry = new T.BufferGeometry();
       const position = new T.BufferAttribute(new Float32Array(POINTS * 2 * 3), 3);
@@ -20,7 +29,9 @@ export class CandidatePaths {
       const material = new T.MeshBasicMaterial({transparent: true, depthWrite: false, side: T.DoubleSide, opacity: 0});
       const mesh = new T.Mesh(geometry, material);
       mesh.frustumCulled = false; mesh.visible = false; mesh.renderOrder = 2;
-      this.group.add(mesh); this.ribbons.push(mesh);
+      mesh.userData.end = new T.Mesh(disc, material);
+      mesh.userData.end.renderOrder = 2; mesh.userData.end.visible = false;
+      this.group.add(mesh, mesh.userData.end); this.ribbons.push(mesh);
     }
     scene.add(this.group);
   }
@@ -30,14 +41,15 @@ export class CandidatePaths {
   // rows: [{path: [[x, y], ...] in world metres, confidence}], heightAt(x, y) -> ground height.
   update(rows, heightAt) {
     this.ribbons.forEach((mesh, slot) => {
-      const row = rows[slot];
-      mesh.visible = Boolean(row);
+      const row = rows[slot], end = mesh.userData.end;
+      mesh.visible = end.visible = Boolean(row);
       if (!row) return;
       const waypoints = [];
       for (const [x, y] of row.path) {
         const p = new T.Vector3(x, heightAt(x, y) + .09, y);
         if (!waypoints.length || p.distanceToSquared(waypoints.at(-1)) > .0001) waypoints.push(p);
       }
+      end.position.copy(waypoints.at(-1)).y += .01;
       if (waypoints.length < 2) { mesh.visible = false; return; }
       const samples = new T.CatmullRomCurve3(waypoints).getPoints(POINTS - 1);
       const position = mesh.geometry.attributes.position;

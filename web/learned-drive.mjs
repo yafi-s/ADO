@@ -54,12 +54,13 @@ export function candidatePaths(frame) {
 export function learnedSummary(frame) {
   if (!isLearned(frame)) return null;
   const planner = frame.learned?.planner ?? {};
-  const lights = (frame.signals ?? []).filter(head => head?.source === 'camera');
+  // The lamp reader answers per light, and every head of that light is lit: count lights, not heads.
+  const lights = new Map((frame.signals ?? []).filter(head => head?.source === 'camera').map(head => [head.light ?? head.id, head]));
   const colours = {};
-  for (const head of lights) colours[head.state] = (colours[head.state] ?? 0) + 1;
+  for (const head of lights.values()) colours[head.state] = (colours[head.state] ?? 0) + 1;
   return {
     roadUsers: Array.isArray(frame.tracks) ? frame.tracks.length : 0,
-    lightHeads: lights.length, colours,
+    lights: lights.size, colours,
     confidence: finite(planner.confidence) ? planner.confidence : null,
     reach: finite(planner.planned_travel_m) ? planner.planned_travel_m : null,
     candidates: candidatePaths(frame).map(row => row.confidence),

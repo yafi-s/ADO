@@ -584,12 +584,12 @@ function renderLearned(frame) {
   const manifest = state.learned ?? {};
   const lights = Object.entries(summary.colours).map(([colour, count]) => `${count} ${colour}`).join(', ');
   text('learned-eyes', `${summary.roadUsers} road ${summary.roadUsers === 1 ? 'user' : 'users'} · ` +
-    (summary.lightHeads ? `light heads read: ${lights}` : 'no light read'));
+    (summary.lights ? `lights read: ${lights}` : 'no light read'));
   const others = summary.candidates.length;
   text('learned-brain', summary.confidence == null ? 'No plan recorded on this frame' :
     `Follows a path it gives ${percent.format(summary.confidence)}` +
     (summary.reach != null ? `, ${tenth.format(summary.reach)} m in 4 s` : '') +
-    (others ? ` · ${others} other ${others === 1 ? 'candidate' : 'candidates'} drawn thin` : ''));
+    (others ? ` · ${others} other ${others === 1 ? 'candidate' : 'candidates'}, each a thin line ending in a dot` : ''));
   const grade = manifest.grade;
   text('learned-grade', grade ? (grade.passed ? 'course passed' : 'course not passed') : '', '');
   fillList('learned-perceived', manifest.perceived ?? ['Road users, traffic-light colours and the planned path']);

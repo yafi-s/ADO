@@ -26,8 +26,10 @@ import math
 import numpy as np
 
 VERSION = "learned-v1"
-PERCEIVED = ("Road users: the eyes network's own list, from lidar and radar",
-             "Traffic-light colours: the lamp reader, from camera cut-outs of mapped heads",
+PERCEIVED = ("Road users: found by the eyes network in lidar and radar, then numbered and steadied by its tracker "
+             "(the tracker is hand-written, not a network)",
+             "Traffic-light colours: the lamp reader network, from camera cut-outs of mapped heads. A colour is "
+             "kept for 2 s after the last reading, and lights every head of that light",
              "Planned path and the alternatives: the brain network")
 GIVEN = ("The car's own position, heading and speed (taken from the simulator)",
          "Road map, lanes and route",
@@ -143,7 +145,7 @@ class Lights:
             if math.hypot(head["x"] - ego[0], head["y"] - ego[1]) > LIGHT_REACH:
                 continue
             colour = states.get(head["light"])
-            row = dict(id=head["id"], map_id=head["map_id"], x=head["x"], y=head["y"], z=head["z"],
+            row = dict(id=head["id"], map_id=head["map_id"], light=head["light"], x=head["x"], y=head["y"], z=head["z"],
                        state=colour or "unknown", source="camera" if colour else "map")
             if colour and read and (head["light"], head["head"]) in read:
                 row.update(read[(head["light"], head["head"])])
@@ -192,7 +194,8 @@ def frame(index, trace, seen, *, route, ids, signals, plan=None, ego_z=None, sen
                                    for number, (path, share) in enumerate(zip(plan["paths"], plan["confidence"]))
                                    if number != chosen])
     out["learned"] = dict(planner=planner, eyes=dict(road_users=len(out["tracks"]),
-                                                    lights_read=sum(s["source"] == "camera" for s in signals)))
+                                                    lights_read=len({s["light"] for s in signals
+                                                                     if s["source"] == "camera"})))
     for key, value in (sensors or {}).items():
         out[key] = value
     return out
