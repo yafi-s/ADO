@@ -570,6 +570,21 @@ def add_left_waits(inputs, future, share, harmless=0.5, ease=2.0, line=0.7, nose
 
 
 
+def limit_view(inputs, share, behind=100.0, ahead=100.0, aside=52.0):
+    """For a share of the samples, hide the road users outside the box the sensors cover round the car.
+
+    The recorded lists reach 100 m all round (and the simulator's 80 m), further than the detector sees to the
+    side, and a planner trained only on full lists came to lean on pedestrians 55 to 90 m off to the side: when
+    they dropped out of the sensor list it pulled away at half the pace. Shown both, it has to drive the same.
+    """
+    agents = inputs["agents"]
+    x, y = agents[..., 0], agents[..., 1]
+    outside = (x < -behind) | (x > ahead) | (y.abs() > aside)
+    chosen = torch.rand(len(x), device=x.device) < share
+    mask = inputs["agent_mask"] & ~(outside & chosen[:, None])
+    return dict(inputs, agents=agents * mask[..., None], agent_mask=mask)
+
+
 def add_stalls(inputs, future, share, allowed, bystanders=0.0):
     """Counterfactual training samples: the car at rest in a scene the recorded driver drove straight through.
 
@@ -872,6 +887,9 @@ def main(argv=None):
     parser.add_argument("--ease", type=float, default=0.0,
                         help="m/s2 the made-up obstacle and give-way samples brake at into their stop (harder only "
                              "when the car is too fast for that); 0 cuts the recorded path off where it must stop")
+    parser.add_argument("--limit-view", type=float, default=0.0,
+                        help="share of the samples whose road users outside the detector's box (100 m behind and "
+                             "ahead, 52 m to either side) are hidden")
     parser.add_argument("--bystanders", type=float, default=0.0,
                         help="with --stalls: share of the at-rest copies that get a pedestrian standing clear of the "
                              "road beside them (the car still pulls away)")
@@ -1045,6 +1063,8 @@ def main(argv=None):
                 inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
                                                args.stand_off, args.walker_stand_off, ease=args.ease,
                                                slow=args.slow_leads)
+            if args.limit_view > 0:
+                inputs = limit_view(inputs, args.limit_view)
             if not args.no_augment:
                 inputs, future = perturb(inputs, future)
             if args.headings > 0:

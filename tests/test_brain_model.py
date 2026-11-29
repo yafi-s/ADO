@@ -544,6 +544,25 @@ class Planner(unittest.TestCase):
         far = (target[:500, :, 0] < first[:, None, 0] - 11.0) | (target[:500, :, 0] > first[:, None, 0] + 16.0)
         self.assertTrue((moved[far].abs() < 1e-5).all())                # untouched well before and after
 
+    def test_road_users_outside_the_sensors_box_are_hidden_for_a_share_of_samples(self):
+        from ado.brain.train import limit_view
+        count = 400
+        agents = torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES)
+        agents[:, 0, :2] = torch.tensor([30.0, 3.5])                      # a car ahead in the next lane: always kept
+        agents[:, 1, :2] = torch.tensor([46.0, 58.0])                     # a pedestrian 58 m to the side
+        agents[:, 2, :2] = torch.tensor([-120.0, 0.0])                    # a car far behind
+        mask = torch.zeros(count, scene.AGENTS, dtype=torch.bool)
+        mask[:, :3] = True
+        torch.manual_seed(7)
+        out = limit_view({"agents": agents, "agent_mask": mask}, 0.5)
+        self.assertTrue(out["agent_mask"][:, 0].all())
+        hidden = ~out["agent_mask"][:, 1]
+        self.assertTrue(120 < int(hidden.sum()) < 280)
+        self.assertTrue((hidden == ~out["agent_mask"][:, 2]).all())      # a sample is limited as a whole
+        self.assertEqual(float(out["agents"][hidden, 1].abs().max()), 0.0)
+        torch.testing.assert_close(out["agents"][~hidden], agents[~hidden])
+        self.assertTrue(mask[:, 1].all())                                 # the input is left alone
+
     def test_a_stalled_copy_pulls_away_along_the_recorded_path(self):
         from ado.brain.train import PULL_AWAY, add_stalls
         count = 300
