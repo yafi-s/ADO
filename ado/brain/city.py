@@ -259,8 +259,8 @@ def main(argv=None):
     parser.add_argument("--stop-where-planned", action="store_true",
                         help="student: when the plan ends at rest, brake to be standing within the distance it covers")
     parser.add_argument("--eyes-reach", action="store_true",
-                        help="student: list only road users inside the box the detector covers (48 m behind, 80 m "
-                             "ahead, 52 m to either side)")
+                        help="student: list only road users inside the box the detector covers (100 m behind and ahead, "
+                             "52 m to either side)")
     parser.add_argument("--near-in-bends", action="store_true",
                         help="student: steer for a nearer point where the plan turns, so tight corners are not cut")
     parser.add_argument("--speed-drag", action="store_true",
