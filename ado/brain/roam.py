@@ -39,6 +39,32 @@ RED_PAST = 3.0                   # m the nose must be past a red light's stop po
 PENALTY = dict(pedestrian=0.5, vehicle=0.6, cyclist=0.6, object=0.65, red_light=0.7)      # as CARLA's leaderboard
 
 
+MEMORY_LIMIT_GB = 6.0            # a drive whose process has committed more than this is stopped: one ran away to 85 GB
+
+
+def committed_gb():
+    """Memory this process has committed, in GB (Windows; 0 elsewhere)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                                     "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                                     "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        ctypes.windll.psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return counters.PagefileUsage / 2 ** 30
+    except Exception:
+        pass
+    return 0.0
+
+
 def _carla():
     import carla
     return carla
@@ -410,6 +436,7 @@ class Score:
         carla = _carla()
         self.world, self.ego, self.wps, self.route, self.map = world, ego, wps, route, world.get_map()
         self.contacts, self.red_lights, self._hit_at = [], [], {}
+        self.began = world.get_snapshot().timestamp.elapsed_seconds
         self.sensor = world.spawn_actor(world.get_blueprint_library().find("sensor.other.collision"), carla.Transform(), attach_to=ego)
         self.sensor.listen(self._contact)
         self.signals = []                                   # lights whose stop line the route crosses
@@ -430,7 +457,7 @@ class Score:
     def _contact(self, event):
         other = event.other_actor
         kind = sim.actor_kind(other.type_id, other.attributes.get("number_of_wheels", 4)) or "object"
-        now = event.timestamp
+        now = event.timestamp - self.began
         if now - self._hit_at.get(other.id, -1e9) > 3.0:    # one long scrape is one contact
             impulse = event.normal_impulse
             # A contact while the car stands still is something running into it, which is not its doing.
@@ -538,6 +565,8 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         best = 0.0
         for tick in range(int(limit_s / dt)):
             now = world.get_snapshot().timestamp.elapsed_seconds - began
+            if tick % 50 == 0 and committed_gb() > MEMORY_LIMIT_GB:
+                raise MemoryError(f"the drive's process committed {committed_gb():.1f} GB at tick {tick}: stopped")
             pose, velocity = ego.get_transform(), ego.get_velocity()
             speed = math.hypot(velocity.x, velocity.y)
             # The route may cross itself, so the car is placed on it by searching only near where it last was,

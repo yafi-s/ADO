@@ -352,6 +352,7 @@ class _BesideLane(NamedTuple):
         return self.same_way & self.clear
 
 
+STANDING_PASSES = 0.35     # share of the rows given room for a pass that are shown with the car at rest
 PASS_STRETCH = 40.0        # m of straight route with a lane beside it that a made-up pass needs
 
 
@@ -468,6 +469,12 @@ def make_passable(inputs, future, share):
     out.update(agent_mask=torch.where(keep, mask, inputs["agent_mask"]),
                lanes=torch.where(made[:, None, None, None], lanes, inputs["lanes"]),
                lane_mask=torch.where(keep, lane_mask, inputs["lane_mask"]))
+    # A third of them start at rest: the car that has stopped behind the obstacle must learn to pull out, and in
+    # town it mostly meets a blocked lane after stopping for it.
+    still = made & (torch.rand(count, device=device) < STANDING_PASSES)
+    ego = inputs["ego"].clone()
+    ego[still, 0] = 0.0
+    out.update(ego=ego)
     return out, made
 
 
