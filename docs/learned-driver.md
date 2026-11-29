@@ -10,9 +10,9 @@ This page explains how it is built, how it was trained and tested, what it score
 flowchart LR
     L[Lidar sweeps] --> D
     R[Radar returns] --> D
-    C[Camera images] --> LR
+    C[Camera images] --> G
     D[Detector network] --> T[Tracker]
-    LR[Light reader network] --> S
+    G[Light reader network] --> S
     T --> S[Scene: road users and light colours]
     M[Map and route] --> P
     E[Car's own position and speed] --> P
@@ -106,13 +106,13 @@ Every drive is closed-loop in the CARLA simulator: the driver's own choices deci
 **Two courses.**
 
 - *City Maneuvers* in Town03: 1.72 km with 13 staged encounters among other traffic, graded by the published v0.7 grader. Two of that grader's checks read v0.7's internal state and are replaced here by checks on the scene.
-- *Town01 suite*: nine short cases (clear road, pedestrian, occluded pedestrian, lead car, braking lead car, right turn, red light, left turn across oncoming traffic, mixed trip). Town01 was never used for training.
+- *Town01 suite*: nine short scripted cases (clear road, pedestrian, occluded pedestrian, lead car, braking lead car, right turn, red light, left turn across oncoming traffic, mixed trip). No Town01 drive is in the training data. The same nine cases were used on other seeds during development, though, and several practice examples were designed from failures seen in them, so the sealed Town01 seeds test new starting positions and timing, not new kinds of situation.
 
 **Paired drives.** The eyes' output feeds the brain, with a ground-truth drive of the same seed alongside, so a difference can be put down to the eyes or to the brain.
 
-**Seeds.** Development seeds were used freely. City seeds 260 to 279 and Town01 seeds 101 to 110 were sealed until one version was frozen, then driven once. The plan for that run, including what would be reported, was written before the first sealed drive.
+**Seeds.** Development seeds were used freely. City seeds 260 to 279 and Town01 seeds 101 to 110 were sealed until one version was frozen, then driven once. The plan for that run, including what would be reported, was written before the first sealed drive. A sealed city seed is new traffic and new timing on the course the demonstrations were recorded on; it is not a new road.
 
-**Training runs differ.** Training the same recipe twice gave noticeably different drivers. The final recipe was therefore trained four times; all four completed every development city drive without a violation, and the best on development drives was frozen.
+**Training runs differ.** Training the same recipe twice gave noticeably different drivers. The final recipe was therefore trained four times (three alike, one with one extra option); all four completed every development city drive without a violation, and the best on development drives was frozen.
 
 ## Results on the sealed seeds
 
@@ -127,7 +127,7 @@ Planner `v10m-third`, detector `e8-long-grid`, light reader `l7`. One drive per 
 | Encounters handled | 250 of 260 |
 | Passed every check of the published grader | 10 of 20 |
 
-All ten drives that did not pass every check are on the two "clear feeder" traffic schedules, and the one unhandled encounter is the same each time. The next lane is empty when the car reaches a slow vehicle; the driver waits about 15 seconds, overtakes and returns without contact. The grader counts the encounter only if the driver is still waiting when scripted traffic passes later. On the plain clear-feeder schedule no driver, v0.7 included, has scored it.
+All ten drives that did not pass every check are on the two "clear feeder" traffic schedules, and the one unhandled encounter is the same each time: overtaking a slow vehicle. In all ten the driver stayed behind it for 13 to 17 seconds, pulled out with no vehicle in the next lane within 100 m behind or 60 m ahead, passed with 3.5 m between centres and returned to its lane. The grader counts the encounter only if the driver was still waiting when scripted traffic came past in the next lane. On the plain clear-feeder schedule no driver, v0.7 included, has scored it.
 
 **Town01, 10 seeds, nine cases, brain alone**
 
@@ -138,10 +138,11 @@ All ten drives that did not pass every check are on the two "clear feeder" traff
 | Red-light violations | 0 |
 | Lane departures | 1 |
 | Stalls | 1 |
+| Yield violations by the suite's stop-line rule | 8, all on left turns |
 | Left turns completed without a collision | 10 of 10 |
 | Hardest braking on any left turn | 2.2 m/s² |
 
-By the suite's strict count 80 of 90 are clean. Eight of the other ten are left turns where the car rolls into the junction to wait for the oncoming car; the suite counts a left turn only if the car stays behind the stop line. Two training runs of one recipe scored 6 of 12 and 0 of 12 on that rule, so it was not used to choose the version.
+By the suite's strict count 80 of 90 are clean. Eight of the other ten are left turns where the car rolls into the junction to wait for the oncoming car; the suite records a yield violation whenever the car crosses the stop line before the oncoming car has passed. Two training runs of one recipe scored 6 of 12 and 0 of 12 on that rule, so it was not used to choose the version.
 
 **Eyes and brain together, 4 seeds**
 
@@ -156,18 +157,18 @@ Same grade as ground truth on all four, with no collision or violation in the ei
 
 **Against v0.7 on City Maneuvers**
 
-Medians per completed drive. The v0.7 figures are from 19 recorded drives on other seeds at low graphics quality, which weakens its cameras, so pass counts are not compared.
+Medians per completed drive. All three columns are different seeds. v0.7 drove from its own cameras, lidar and radar at low graphics quality, which weakens its cameras, so pass counts are not compared. The middle column is the learned driver from its own detector and light reader (four drives). The last is the planner alone on the simulator's list cut to the detector's coverage (the 20 sealed drives). In both learned columns the car's position and the map are given.
 
-| Measure | v0.7 | Learned driver |
-|---|---|---|
-| Time round the course | 363 s | 343 s |
-| Hardest braking | 4.86 m/s² | 3.15 m/s² |
-| Brake applications over 3 m/s² | 9 | 1 |
-| Share of moving time braking over 2 m/s² | 8.0% | 2.2% |
-| Jerk, worst 1% of the drive | 7.24 m/s³ | 3.64 m/s³ |
-| Hardest pull-away | 2.47 m/s² | 3.91 m/s² |
-| Closest to the crossing pedestrian | 4.70 m | 2.83 m |
-| Closest to the cyclist | 5.83 m | 4.40 m |
+| Measure | v0.7, own sensors (19 drives) | Learned, own eyes (4 drives) | Learned, planner alone (20 drives) |
+|---|---|---|---|
+| Time round the course | 363 s | 344 s | 343 s |
+| Hardest braking | 4.86 m/s² | 3.14 m/s² | 3.15 m/s² |
+| Brake applications over 3 m/s² | 9 | 1 | 1 |
+| Share of moving time braking over 2 m/s² | 8.0% | 2.2% | 2.2% |
+| Jerk, worst 1% of the drive | 7.24 m/s³ | 3.79 m/s³ | 3.64 m/s³ |
+| Hardest pull-away | 2.47 m/s² | 4.01 m/s² | 3.91 m/s² |
+| Closest to the crossing pedestrian | 4.70 m | 3.52 m | 2.83 m |
+| Closest to the cyclist | 5.83 m | 4.46 m | 4.40 m |
 
 The learned driver is quicker and far smoother under braking. v0.7 pulls away more gently and leaves more room for the pedestrian and the cyclist.
 
