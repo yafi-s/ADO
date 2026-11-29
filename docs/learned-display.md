@@ -10,7 +10,7 @@ Recordings of the learned driver stay outside the repository, under `A:\ADO-Priv
 .venv-city\Scripts\python.exe -m ado.show serve
 ```
 
-opens the Drive page in the browser on the newest built recording (http://127.0.0.1:8760, this computer only). Other recordings are in the Run list at the top, ahead of the v0.7 drives. Ctrl+C stops it.
+opens the Drive page in the browser on the newest built recording (http://127.0.0.1:8760, this computer only). Other recordings are in the Run list at the top, ahead of the v0.7 drives. Ctrl+C stops it. A recording built while it runs appears in the Run list after reloading the page. If the port is already taken by a server started earlier, it says so instead of starting a second one.
 
 ```
 .venv-city\Scripts\python.exe -m ado.show build A:\ADO-Private-Research\eyes\drives\<drive folder>
@@ -22,7 +22,7 @@ makes a finished paired drive playable. It needs no simulator and takes about ha
 .venv-city\Scripts\python.exe -m ado.show capture --brain <brain.onnx> --eyes <eyes.onnx> --lamps <lamps.onnx> --seed 344 --speed-drag --near-in-bends --stop-where-planned
 ```
 
-drives the course again with the traffic schedule and crossing delay the paired drives of that seed use, and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about 25 minutes, and should only run while the PC is free. It does not watch for a game starting: stop it by hand if the PC is needed. The recording `learned-drive-344` was made with exactly this command (planner v10h-ahead, detector e8-long-grid, lamp reader l7) and passed the course: 13 of 13 encounters, no collision or violation.
+drives the course again with the traffic schedule and crossing delay the paired drives of that seed use, and keeps the five cameras' pictures and a thinned lidar and radar sweep of every tick, then builds the recording. It is `python -m ado.eyes.drive` with the same options, rig and scoring; nothing is added to the car. It needs the simulator with rendering, takes about 25 minutes, and should only run while the PC is free. It does not watch for a game starting: stop it by hand if the PC is needed. The recording `learned-drive-344` was made with exactly this command (planner v10h-ahead, detector e8-long-grid, lamp reader l7) and passed the course: 13 of 13 encounters, no collision or violation. `learned-drive-348` is the same with the frozen planner v10m-third on seed 348, and passed the same way.
 
 ## What is on the screen
 

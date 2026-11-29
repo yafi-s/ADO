@@ -64,7 +64,7 @@ def resolve(path, found):
     return target if target.is_file() else None
 
 
-def handler(found):
+def handler(found, folders=()):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -74,6 +74,7 @@ def handler(found):
         def do_GET(self, body=True):
             path = urlsplit(self.path).path
             if path.lstrip("/") == CATALOGUE:
+                found.update(recordings(folders))        # a recording built since the server started shows up on reload
                 return self.send_bytes(json.dumps(catalogue(found)).encode("utf8"), "application/json", body)
             target = resolve(path, found)
             if target is None:
@@ -131,12 +132,16 @@ def handler(found):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = False      # on Windows a second server could otherwise share the port and answer for the first
+
+
 def start(folders, port=8760):
     found = recordings(folders)
     if not found:
         raise FileNotFoundError(f"No built recording in {[str(folder) for folder in folders]}. "
                                 "Run `python -m ado.show build <drive folder>` first.")
-    return ThreadingHTTPServer(("127.0.0.1", port), handler(found)), found
+    return Server(("127.0.0.1", port), handler(found, folders)), found
 
 
 def main(argv=None):
@@ -145,7 +150,11 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8760)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
-    server, found = start(args.folders or [DEFAULT_OUT], args.port)
+    try:
+        server, found = start(args.folders or [DEFAULT_OUT], args.port)
+    except OSError as problem:
+        parser.error(f"Port {args.port} is taken, probably by a display server that is already running: open "
+                     f"http://127.0.0.1:{args.port} or pass --port. ({problem})")
     first = catalogue(found)[0]["trial_id"]
     url = f"http://127.0.0.1:{server.server_port}/?run={first}"
     print(f"ADO_SHOW_SERVE {url}\nRecordings: {', '.join(found)}\nCtrl+C stops it.", flush=True)

@@ -263,6 +263,33 @@ class Server(unittest.TestCase):
             self.assertEqual(serve.resolve("/", found), ROOT / "web/index.html")
             self.assertEqual(serve.catalogue(found)[0]["trial_id"], "a-drive")
 
+    def test_a_recording_built_while_it_runs_is_listed_and_a_taken_port_is_refused(self):
+        import threading
+        import urllib.request
+
+        def drive(folder, name):
+            (folder / name).mkdir()
+            (folder / name / "replay.json.gz").write_bytes(gzip.compress(b"[]"))
+            (folder / name / "entry.json").write_text(json.dumps(dict(label=name, path=name, trial_id=name)))
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            drive(folder, "first")
+            server, _ = serve.start([folder], 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                drive(folder, "second")
+                with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/{serve.CATALOGUE}") as answer:
+                    listed = [row["trial_id"] for row in json.load(answer)]
+                self.assertIn("second", listed)
+                with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/media/second/entry.json") as answer:
+                    self.assertEqual(json.load(answer)["trial_id"], "second")
+                with self.assertRaises(OSError):
+                    serve.start([folder], server.server_port)
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_recordings_are_not_written_into_the_repository(self):
         with self.assertRaises(ValueError):
             build.build(ROOT / "nowhere", ROOT / "web/media/learned")
