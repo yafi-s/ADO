@@ -35,7 +35,7 @@ import numpy as np
 from . import build
 
 CAMERAS = build.CAMERAS
-RETURNS = 420               # lidar points kept per tick for the screen
+RETURNS = 800               # lidar points kept per tick for the screen
 RADAR_EACH = 24             # radar returns kept per corner radar, as v0.7's display keeps
 MAST = 2.30                 # the lidar's height above the road: returns are stored as height above ground
 
