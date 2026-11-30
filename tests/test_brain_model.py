@@ -143,7 +143,7 @@ class Planner(unittest.TestCase):
         out, target = add_obstacles(inputs, future, on_route=0.5, beside=0.3)
         placed = out["agent_mask"][:, -1]
         obstacle = out["agents"][:, -1]
-        blocked = placed & (obstacle[:, 1].abs() < 1.0)
+        blocked = placed & (obstacle[:, 1].abs() < 1.6)                    # a pedestrian blocks up to 1.5 m off the centre line
         beside = placed & (obstacle[:, 1].abs() > 3.0)
         self.assertGreater(int(blocked.sum()), 100)
         self.assertGreater(int(beside.sum()), 50)

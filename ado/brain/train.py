@@ -154,6 +154,9 @@ def _ease_to(travelled, speed, limit, ease):
     return torch.minimum(torch.stack(out, dim=1), travelled)
 
 
+WALKER_NEAREST, WALKER_IN_PATH = 3.0, 1.5      # m: how near and how far off the centre line a practice pedestrian blocks
+
+
 def _obstacle_limit(distance, half_length, pace, gap, seconds):
     """Farthest the ego centre can go while leaving room behind an obstacle."""
     # 0.8 s behind a crawling one, growing to 1.5 s behind one at town speed: it ran into a lorry that stopped
@@ -268,13 +271,16 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     touched = draw < on_route + beside
     rows = torch.arange(count, device=device)
     route = torch.cat([torch.zeros_like(inputs["route"][:, :1]), inputs["route"]], dim=1)
-    distance = 6.0 + 39.0 * torch.rand(count, device=device)
+    walker = torch.rand(count, device=device) < 0.3
+    # A pedestrian on the route may be as near as 3 m and anywhere the car's side would reach: it crept into
+    # ones who had stopped 3 to 6 m ahead, 0.6 to 1.7 m off the centre line, which nothing here had shown it.
+    nearest = torch.where(walker, WALKER_NEAREST, 6.0)
+    distance = nearest + (45.0 - nearest) * torch.rand(count, device=device)
     point, direction = _along(route, distance)
     normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
     side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
-    lateral = torch.where(blocked, torch.rand(count, device=device) - 0.5,
+    lateral = torch.where(blocked, (torch.rand(count, device=device) - 0.5) * torch.where(walker, 2 * WALKER_IN_PATH, 1.0),
                           side * (3.2 + 1.3 * torch.rand(count, device=device)))
-    walker = torch.rand(count, device=device) < 0.3
     if passable is not None:
         touched = touched & ~(blocked & passable & ~walker)
     touched = _claim_rows(touched, available)
@@ -298,6 +304,9 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
         row[:, 2:4] = torch.where(walking, walk_direction, 1.0)[:, None] * direction
         velocity = torch.where(walking, walk_pace, pace)
     row[:, 4:6] = velocity[:, None] * row[:, 2:4]
+    facing = 2 * math.pi * torch.rand(count, device=device)           # a pedestrian standing in the way faces any way
+    standing = blocked & walker & (pace == 0)
+    row[:, 2:4] = torch.where(standing[:, None], torch.stack([facing.cos(), facing.sin()], dim=-1), row[:, 2:4])
     long = ~walker & (torch.rand(count, device=device) < LONG_LEADS)  # a lorry or a bus
     cone = blocked & ~walker & (pace == 0) & (torch.rand(count, device=device) < CONES_ON_ROUTE)
     length = torch.where(walker, 0.8, torch.where(cone, 0.4, torch.where(long, 8.0, 4.6)))
