@@ -757,12 +757,11 @@ def run(args):
     return results
 
 
-def batch(args):
-    """Several simulators side by side, the seeds dealt round them."""
-    ports = args.ports[:max(1, min(len(args.ports), len(args.seeds)))]
+def _deal(args, todo):
+    ports = args.ports[:max(1, min(len(args.ports), len(todo)))]
     workers = []
     for index, port in enumerate(ports):
-        seeds = args.seeds[index::len(ports)]
+        seeds = todo[index::len(ports)]
         command = [sys.executable, "-m", "ado.brain.roam", "drive", "--model", str(args.model), "--town", args.town,
                    "--out", str(args.out), "--port", str(port), "--length", str(args.length), "--vehicles", str(args.vehicles),
                    "--walkers", str(args.walkers), "--hazards", str(args.hazards), "--light-hold", str(args.light_hold),
@@ -778,6 +777,21 @@ def batch(args):
     for worker, log in workers:
         worker.wait()
         log.close()
+
+
+def batch(args):
+    """Several simulators side by side, the seeds dealt round them.
+
+    A worker that dies (the memory watchdog stops one whose simulator client runs away) takes its remaining seeds
+    with it, so seeds left without a result are dealt out again, twice at most."""
+    for attempt in range(3):
+        left = [seed for seed in args.seeds if not (args.out / f"{seed}" / "summary.json").is_file()]
+        if not left:
+            break
+        if attempt:
+            print(f"round {attempt + 1}: seeds {left} have no result yet", flush=True)
+            time.sleep(10)
+        _deal(args, left)
     results = [json.loads(path.read_text(encoding="utf8")) for seed in args.seeds
                for path in [args.out / f"{seed}" / "summary.json"] if path.is_file()]
     for summary in results:
