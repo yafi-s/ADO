@@ -595,10 +595,14 @@ def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane
         agents[active, slot], mask[active, slot] = row[active], True
 
     forward = torch.ones_like(speed)
-    first_side = -side * torch.where(cones, 1.2, park)
+    # A row of three cones closes the lane from 1.0 to 1.7 m either side of its centre, running across it either
+    # way: in town the row always ran from the right, 1.6 m out, and with the open lane on the right the planner,
+    # shown only rows 1.2 m out that ran towards the open lane, drove at them.
+    taper = (1.0 + 0.7 * torch.rand(count, device=device)) * torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
+    first_side = torch.where(cones, -taper, -side * park)
     place(chosen, -1, distance, first_side, forward, pace, length, width, (~cones).float())
-    for slot, further, lateral in ((-2, 2.5, 0.0), (-3, 5.0, 1.2)):
-        place(chosen & cones, slot, distance + further, lateral * side, forward, pace, cone_long, cone_wide, 0.0)
+    for slot, further, lateral in ((-2, 2.5, 0.0), (-3, 5.0, 1.0)):
+        place(chosen & cones, slot, distance + further, lateral * taper, forward, pace, cone_long, cone_wide, 0.0)
     beside_at = torch.where(same_way, -25.0 + 37.0 * torch.rand(count, device=device),
                            15.0 + 45.0 * torch.rand(count, device=device))
     beside_pace = torch.where(same_way, speed.clamp_min(4.0) + 4.0 * torch.rand(count, device=device),
