@@ -35,6 +35,7 @@ PORTS = (2568, 2608, 2648, 2728, 2768)     # 40 apart: each simulator also takes
 STEP = 2.0                       # m between route points
 HAZARDS = ("stalled", "double-parked", "cones", "slow-lead", "jaywalker", "bystander")
 PASSING = ("stalled", "double-parked", "cones", "slow-lead")        # hazards the car should get past, not wait behind
+RIGHT_TURN_DEG, RIGHT_ON_RED_STOP_WITHIN, RIGHT_ON_RED_PACE = 45.0, 15.0, 2.0   # deg, m before the line, m/s it must have slowed to
 RED_PAST = 3.0                   # m the nose must be past a red light's stop point to count as running it
 PENALTY = dict(pedestrian=0.5, vehicle=0.6, cyclist=0.6, object=0.65, red_light=0.7)      # as CARLA's leaderboard
 
@@ -415,7 +416,7 @@ class Score:
     def __init__(self, world, ego, wps, route):
         carla = _carla()
         self.world, self.ego, self.wps, self.route, self.map = world, ego, wps, route, world.get_map()
-        self.contacts, self.red_lights, self._hit_at = [], [], {}
+        self.contacts, self.red_lights, self.right_on_red, self._hit_at = [], [], [], {}
         self.began = world.get_snapshot().timestamp.elapsed_seconds
         self.sensor = world.spawn_actor(world.get_blueprint_library().find("sensor.other.collision"), carla.Transform(), attach_to=ego)
         self.sensor.listen(self._contact)
@@ -426,7 +427,12 @@ class Score:
                 station = route.station(at.x, at.y)
                 x, y, heading = route.at(station)
                 if math.hypot(x - at.x, y - at.y) < 1.6 and abs((yaw - heading + 180) % 360 - 180) < 35:
-                    self.signals.append(dict(light=light, station=station, last=None))
+                    # The route's turn through the junction: its heading 30 m past the stop point against 10 m
+                    # before it (CARLA yaw grows clockwise, so a right turn is positive).
+                    before, after = (wps[int(np.clip(round((station + d) / STEP), 0, len(wps) - 1))].transform.rotation.yaw
+                                     for d in (-10.0, 30.0))
+                    self.signals.append(dict(light=light, station=station, last=None, slowest=None,
+                                             turn=(after - before + 180) % 360 - 180))
         self.offroad_ticks = self.oncoming_ticks = self.ticks = 0
         self.free_ratio, self.free_speed, self.corners, self.accel = [], [], [], []
         self.stand_ticks = self.stand_free_ticks = 0
@@ -456,9 +462,18 @@ class Score:
             # The nose must be 3 m past the stop point to count. This town gives some approaches two lights whose
             # stop points lie 2 to 3 m apart; the car is told of the one it can read and stops for that one.
             line = signal["station"] + RED_PAST
+            if 0.0 <= line - front < RIGHT_ON_RED_STOP_WITHIN:           # the slowest it went on the last metres up to the line
+                signal["slowest"] = speed if signal["slowest"] is None else min(signal["slowest"], speed)
             if signal["last"] is not None and signal["last"] < line <= front and abs(front - line) < 6.0:
                 if signal["light"].get_state() == carla.TrafficLightState.Red:
-                    self.red_lights.append(dict(t=round(now, 1), station_m=round(signal["station"], 1), mps=round(speed, 2)))
+                    crossing = dict(t=round(now, 1), station_m=round(signal["station"], 1), mps=round(speed, 2),
+                                    turn_deg=round(signal["turn"]), slowest_mps=round(signal["slowest"] or speed, 2))
+                    # A right turn on red after stopping is lawful at nearly every junction in the United States,
+                    # where the planner's recordings come from. The owner of this project takes one rolled through
+                    # at walking pace as fine too (30 November 2026), so neither is counted against the drive.
+                    slowed = signal["slowest"] is not None and signal["slowest"] < RIGHT_ON_RED_PACE
+                    (self.right_on_red if signal["turn"] > RIGHT_TURN_DEG and slowed else self.red_lights).append(crossing)
+                signal["slowest"] = None
             signal["last"] = front
         wp = self.map.get_waypoint(pose.location, project_to_road=False, lane_type=carla.LaneType.Any)
         x, y, _ = self.route.at(station)
@@ -648,7 +663,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
             completion=round(completion, 3), driving_score=round(100 * completion * factor, 1),
             collisions=len(own), struck_while_standing=len(score.contacts) - len(own), contacts=score.contacts,
             red_light_violations=len(score.red_lights),
-            red_lights=score.red_lights, offroad_s=round(score.offroad_ticks * dt, 1),
+            red_lights=score.red_lights, right_turns_on_red=score.right_on_red, offroad_s=round(score.offroad_ticks * dt, 1),
             oncoming_lane_s=round(score.oncoming_ticks * dt, 1),
             mean_speed_kmh=round(3.6 * station / max(now, 1.0), 1),
             mean_moving_speed_kmh=round(3.6 * float(np.mean(moving)), 1) if moving else 0.0,
@@ -701,7 +716,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
 def line(summary):
     return (f"seed {summary['seed']:4d}: {summary['outcome']:14} {summary['progress_m']:6.0f} of {summary['route_length_m']:.0f} m "
             f"in {summary['duration_s']:5.0f} s, score {summary['driving_score']:5.1f}, contacts {summary['collisions']}, "
-            f"red {summary['red_light_violations']}, open road {summary['open_road_speed_over_limit']} of limit, "
+            f"red {summary['red_light_violations']} (+{len(summary.get('right_turns_on_red', []))} right on red), open road {summary['open_road_speed_over_limit']} of limit, "
             f"passed {summary['hazards_passed']}/{summary['hazards_to_pass']}, lost {summary['hazard_lost_s']} s")
 
 
@@ -716,7 +731,8 @@ def table(results):
                 struck_while_standing=sum(r.get("struck_while_standing", 0) for r in results),
                 contact_kinds={k: sum(c["kind"] == k and c.get("moving", True) for r in results for c in r["contacts"])
                                for k in sorted({c["kind"] for r in results for c in r["contacts"] if c.get("moving", True)})},
-                red_light_violations=sum(r["red_light_violations"] for r in results), offroad_s=mean("offroad_s"),
+                red_light_violations=sum(r["red_light_violations"] for r in results),
+                right_turns_on_red=sum(len(r.get("right_turns_on_red", [])) for r in results), offroad_s=mean("offroad_s"),
                 mean_speed_kmh=mean("mean_speed_kmh"), open_road_speed_over_limit=mean("open_road_speed_over_limit"),
                 corner_sideways_mps2=mean("corner_sideways_mps2"), standing_for_nothing_s=mean("standing_for_nothing_s"),
                 hazards_passed=sum(r["hazards_passed"] for r in results), hazards_to_pass=sum(r["hazards_to_pass"] for r in results),
