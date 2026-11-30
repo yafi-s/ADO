@@ -156,8 +156,11 @@ def _ease_to(travelled, speed, limit, ease):
 
 def _obstacle_limit(distance, half_length, pace, gap, seconds):
     """Farthest the ego centre can go while leaving room behind an obstacle."""
+    # 0.8 s behind a crawling one, growing to 1.5 s behind one at town speed: it ran into a lorry that stopped
+    # short while it followed 7 m back at 35 km/h.
+    headway = 0.8 + 0.7 * ((pace - 3.0) / 5.0).clamp(0.0, 1.0)
     return (distance[:, None] + pace[:, None] * seconds[None]
-            - (half_length + EGO_FRONT + gap + 0.8 * pace)[:, None]).clamp_min(0)
+            - (half_length + EGO_FRONT + gap + headway * pace)[:, None]).clamp_min(0)
 
 
 def _claim_rows(chosen, available):
@@ -283,6 +286,10 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     if slow > 0:
         moving = blocked & (torch.rand(count, device=device) < slow)
         pace = torch.where(moving, 0.5 + torch.rand(count, device=device) * torch.where(walker, 1.0, 4.5), pace)
+        # A share of the moving vehicles are leads at town speed (up to 11 m/s), some of them long: the target
+        # keeps the time gap behind them.
+        fast = moving & ~walker & (torch.rand(count, device=device) < FAST_LEADS)
+        pace = torch.where(fast, 5.0 + 6.0 * torch.rand(count, device=device), pace)
     velocity = pace
     if beside > 0:
         walking = touched & ~blocked & walker & (torch.rand(count, device=device) < 0.7)
@@ -291,9 +298,13 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
         row[:, 2:4] = torch.where(walking, walk_direction, 1.0)[:, None] * direction
         velocity = torch.where(walking, walk_pace, pace)
     row[:, 4:6] = velocity[:, None] * row[:, 2:4]
-    row[:, 6] = torch.where(walker, 0.8, 4.6)
-    row[:, 7] = torch.where(walker, 0.8, 2.0)
+    long = ~walker & (torch.rand(count, device=device) < LONG_LEADS)  # a lorry or a bus
+    cone = blocked & ~walker & (pace == 0) & (torch.rand(count, device=device) < CONES_ON_ROUTE)
+    length = torch.where(walker, 0.8, torch.where(cone, 0.4, torch.where(long, 8.0, 4.6)))
+    row[:, 6] = length
+    row[:, 7] = torch.where(walker, 0.8, torch.where(cone, 0.4, torch.where(long, 2.5, 2.0)))
     row[rows, torch.where(walker, 9, 8)] = 1.0
+    row[cone, 8] = 0.0                                                # a cone is a box of no kind
 
     agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
     agents[touched, -1] = row[touched].to(agents.dtype)       # the last slot holds the farthest road user, if any
@@ -302,7 +313,7 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
 
     gap = torch.where(walker, stand_off if walker_stand_off is None else walker_stand_off, stand_off)
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
-    limit = _obstacle_limit(distance, torch.where(walker, 0.4, 2.3), pace, gap, seconds)
+    limit = _obstacle_limit(distance, length / 2, pace, gap, seconds)
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     speed = inputs["ego"][:, 0].float() if ease > 0 else None
@@ -352,6 +363,9 @@ class _BesideLane(NamedTuple):
         return self.same_way & self.clear
 
 
+LONG_LEADS = 0.25          # share of the made-up vehicles on or beside the route that are 8 m long
+FAST_LEADS = 0.4           # share of the made-up moving vehicles on the route that go at town speed
+CONES_ON_ROUTE = 0.2       # share of the made-up standing obstacles on the route that are a cone
 PASS_ROOM = 1.3            # m left between the car's side and a vehicle half in its lane (it scraped a van at 0.75)
 PASS_MISREAD = 0.5         # m either way that a passed vehicle is listed off its true place
 STANDING_PASSES = 0.35     # share of the rows given room for a pass that are shown with the car at rest

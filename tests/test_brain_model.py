@@ -119,6 +119,11 @@ class Planner(unittest.TestCase):
         self.assertGreater(float((moved_future - future).abs().max()), 0.05)
 
     def test_made_up_obstacles_cut_the_target_short_of_the_object(self):
+        from unittest.mock import patch
+        from ado.brain import train as _trainer
+        plain = patch.multiple(_trainer, FAST_LEADS=0.0, CONES_ON_ROUTE=0.0, LONG_LEADS=0.0)   # cars and walkers only
+        plain.start()
+        self.addCleanup(plain.stop)
         from ado.brain.train import EGO_FRONT, STAND_OFF, _along, add_obstacles
         # Arc-length lookup on an L-shaped path.
         path = torch.tensor([[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]])
@@ -307,6 +312,11 @@ class Planner(unittest.TestCase):
         self.assertGreater(float((pace.amin(dim=1) < 6.0).float().mean()), 0.5)     # most reach the bend within 4 s
 
     def test_a_made_up_object_moving_slowly_along_the_route_is_followed_not_driven_into(self):
+        from unittest.mock import patch
+        from ado.brain import train as _trainer
+        plain = patch.multiple(_trainer, FAST_LEADS=0.0, CONES_ON_ROUTE=0.0, LONG_LEADS=0.0)   # cars and walkers only
+        plain.start()
+        self.addCleanup(plain.stop)
         from ado.brain.train import EGO_FRONT, add_obstacles
         count = 800
         route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
