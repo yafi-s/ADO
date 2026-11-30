@@ -117,6 +117,20 @@ class Geometry(unittest.TestCase):
         self.assertFalse(roam.City._their_turn(waiting, 40.0, 0.0))   # far up the road
         self.assertFalse(roam.City._their_turn([], 8.0, 0.0))
 
+    def test_a_vehicle_setting_off_waits_for_one_that_would_reach_its_way_within_seconds(self):
+        path = np.array([[0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [15.0, 0.0]])     # standing at the origin, facing +x
+        # coming from the left across its way at 8 m/s, 20 m off: there in about 2.5 s
+        self.assertAlmostEqual(roam.City._reaches(path, 2.4, 0.9, 8.0, -20.0, 0.0, 8.0, 0.9), 2.25)
+        self.assertIsNone(roam.City._reaches(path, 2.4, 0.9, 8.0, -60.0, 0.0, 8.0, 0.9))    # 7 s away
+        self.assertIsNone(roam.City._reaches(path, 2.4, 0.9, 8.0, -20.0, 0.0, -8.0, 0.9))   # driving away
+        self.assertIsNone(roam.City._reaches(path, 2.4, 0.9, -10.0, 3.5, 8.0, 0.0, 0.9))    # in the lane beside
+
+    def test_one_coming_up_beside_is_given_way_to_but_a_leader_or_a_follower_in_lane_is_not(self):
+        self.assertTrue(roam.City._following(0.0, 0.0, 0.0, 20.0, 0.0, 5.0))      # leader pulling away
+        self.assertTrue(roam.City._following(0.0, 0.0, 0.0, -15.0, 0.3, 0.0))     # follower in its lane
+        self.assertFalse(roam.City._following(0.0, 0.0, 20.0, -15.0, 4.0, 0.0))   # coming up in the lane it joins
+        self.assertFalse(roam.City._following(0.0, 0.0, 0.0, 10.0, 10.0, -90.0))  # crossing
+
     def test_a_walker_led_off_the_road_does_not_step_into_a_car(self):
         car = (None, 3.0, 0.0, 0.0, 0.0, 2.4, 0.9)                     # a car standing 3 m along x
         self.assertTrue(roam.City._step_blocked([car], 0.0, 0.0, 1.0, 0.0))
