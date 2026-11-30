@@ -450,7 +450,7 @@ NO_BALLAST = dict(CITY, name="city-no-ballast", steady_bikes=False)       # the 
 PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES,
                                             "city-no-ballast": NO_BALLAST, "city-bike-ballast": BALLAST})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-11-30 n"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-11-30 o"   # changes with the city's behaviour; the world audit records it
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
 GUARD_DECEL, GUARD_GAP, GUARD_SIDE = 3.0, 3.0, 0.35     # m/s^2, m short, m beside the path: room kept to what stands
@@ -459,7 +459,7 @@ PASS_CLOSE = 2.0                # m/s past someone standing near the edge of the
 SIDE_ROOM = 1.0                 # m a vehicle keeps between its side and a pedestrian it passes
 YIELD_WIDTH = 0.9               # m: half-width a vehicle yields with at least (a motorcycle sways, a rider's knees)
 ROAD_STAND_S = 8.0              # a walker standing this long in the carriageway walks off it
-ESCORT_MAX_S = 20.0             # longest walk to the pavement before the simulator's navigation takes over again
+WALK_OFF_TRIES = 40             # places on the walkable mesh drawn to find the nearest bit of pavement
 STUCK_WALKER_S = 20.0           # a walker who has not moved a metre in this long is given somewhere else to go
 WAVED_ON_S = 6.0                # a pedestrian who has stood this long at the edge of a car's path lets it creep by
 PAUSE_MAX_S, PAUSE_GRACE_S = 8.0, 10.0      # a walker waits at the kerb this long at most, then may go for a while
@@ -786,8 +786,6 @@ class City:
                 self.last_cmd.pop(v.id, None)
         if rules["keep_walking"] and self._tick % 10 == 0:
             self._keep_walking(now)
-        if rules["keep_walking"]:
-            self._escort(now, cars)
 
     def _guard(self, cars, commanded, staged, want):
         """No vehicle drives into anything standing or slower on its path: the car under test wherever it stands
@@ -884,6 +882,8 @@ class City:
                 if o.id == v.id or self._following(x, y, yaw, ox, oy, oyaw):
                     continue                        # a leader pulling away, or one behind in its own lane
                 vel = o.get_velocity()
+                if self._already_across(x, y, yaw, half_len, half_wide, ox, oy, vel.x, vel.y, ohw):
+                    continue                        # already out in its way: finish and clear it, do not stop there
                 when = self._reaches(path, half_len, half_wide, ox, oy, vel.x, vel.y, ohw)
                 if when is not None:
                     want[v.id] = 0.0
@@ -906,6 +906,28 @@ class City:
         cos, sin = _yaw_vectors(yaw)
         ahead, side = (ox - x) * cos + (oy - y) * sin, -(ox - x) * sin + (oy - y) * cos
         return ahead > 0.0 or abs(side) < GAP_OWN_LANE_M
+
+    @staticmethod
+    def _already_across(x, y, yaw, half_len, half_wide, ox, oy, vx, vy, other_wide, horizon=None):
+        """True when part of a vehicle's body already lies in the way a coming vehicle is driving (the strip it will
+        sweep in the next GAP_S): it is out, and stopping would park it across a live lane. (Seed 11 of the round 4
+        drives: a police car part-way out at 1.6 m/s was stopped by this rule with its tail across the lane of the
+        car under test, which ran into it.)"""
+        horizon = GAP_S if horizon is None else horizon
+        speed = math.hypot(vx, vy)
+        if speed < 0.1:
+            return False
+        ux, uy = vx / speed, vy / speed
+        cos, sin = _yaw_vectors(yaw)
+        for fx in (-1.0, 0.0, 1.0):
+            for fy in (-1.0, 1.0):
+                cx = x + fx * half_len * cos - fy * half_wide * sin
+                cy = y + fx * half_len * sin + fy * half_wide * cos
+                along = (cx - ox) * ux + (cy - oy) * uy
+                off = abs(-(cx - ox) * uy + (cy - oy) * ux)
+                if 0.0 < along < speed * horizon + 5.0 and off < other_wide + 0.3:
+                    return True
+        return False
 
     @staticmethod
     def _reaches(path, half_len, half_wide, ox, oy, vx, vy, other_wide, horizon=None):
@@ -1245,56 +1267,30 @@ class City:
                     self.stats["retargets"] += 1
 
     def _walk_off(self, walker, brain, now):
-        """Take a walker who has stood in the carriageway out of the simulator's navigation and walk them, at a
-        walking pace, to the nearest pavement; then hand them back to it with somewhere new to go."""
-        carla = _carla()
+        """Send a walker who has stood in the carriageway to the nearest place on the pavement, through the
+        simulator's own navigation: the walker stays in its hands and on its walkable mesh the whole way.
+
+        (Until 30 November 2026 "n" the walker was taken out of the navigation and walked to a kerb point by hand,
+        and handed back after ESCORT_MAX_S wherever it then stood. Handed back off the walkable mesh, the
+        simulator's client ran away inside world.tick(): seed 1 of the planner's drives stopped on memory every
+        time, and completed once the hand-back was taken out.)"""
         at = walker.get_location()
-        kerb = self.map.get_waypoint(at, project_to_road=True, lane_type=carla.LaneType.Sidewalk)
-        if kerb is None:
+        best = None
+        for _ in range(WALK_OFF_TRIES):
+            place = self.world.get_random_location_from_navigation()
+            if place is None or self.on_road(place):
+                continue
+            far = math.hypot(place.x - at.x, place.y - at.y)
+            if best is None or far < best[0]:
+                best = (far, place)
+        if best is None:
             return
-        brain.stop()
-        self.escorts[walker.id] = (kerb.transform.location, now)
+        _, _, pace = self.goal[walker.id]
+        brain.go_to_location(best[1])
+        brain.set_max_speed(pace)
+        self.goal[walker.id] = (brain, best[1], pace)
         self.on_road_since.pop(walker.id, None)
         self.stats["walked_off_road"] = self.stats.get("walked_off_road", 0) + 1
-
-    def _escort(self, now, cars):
-        """Walk a walker taken out of the navigation to the kerb, a step at a time, never into a vehicle and never
-        in front of one that could not stop (the first try at this walked people into standing cars)."""
-        carla = _carla()
-        for walker in self.walkers:
-            if walker.id not in self.escorts or not walker.is_alive:
-                continue
-            kerb, since = self.escorts[walker.id]
-            at = walker.get_location()
-            dx, dy = kerb.x - at.x, kerb.y - at.y
-            far = math.hypot(dx, dy)
-            if (far < 0.8 or not self.on_road(at)) and far < 3.0 or now - since > ESCORT_MAX_S:
-                walker.apply_control(carla.WalkerControl(carla.Vector3D(), 0.0, False))
-                brain, _, pace = self.goal[walker.id]
-                brain.start()
-                fresh = self._pavement_point()
-                if fresh is not None:
-                    brain.go_to_location(fresh)
-                    self.goal[walker.id] = (brain, fresh, pace)
-                brain.set_max_speed(pace)
-                del self.escorts[walker.id]
-                continue
-            ux, uy = dx / far, dy / far
-            if self._step_blocked(cars, at.x, at.y, ux, uy) or self._danger(cars, at.x + ux * 1.4, at.y + uy * 1.4):
-                walker.apply_control(carla.WalkerControl(carla.Vector3D(), 0.0, False))      # wait for a gap
-                continue
-            walker.apply_control(carla.WalkerControl(carla.Vector3D(ux, uy, 0.0), 1.4, False))
-
-    @staticmethod
-    def _step_blocked(cars, x, y, ux, uy):
-        """True when a vehicle's body is within reach of the next two metres of a walker's way."""
-        for v, cx, cy, yaw, speed, hl, hw in cars:
-            cos, sin = _yaw_vectors(yaw)
-            for d in (0.7, 1.4, 2.0):
-                px, py = x + ux * d - cx, y + uy * d - cy
-                if abs(px * cos + py * sin) < hl + 0.6 and abs(-px * sin + py * cos) < hw + 0.6:
-                    return True
-        return False
 
     # -- lane closures ---------------------------------------------------------------------------------------
     def _closure(self, hazard):

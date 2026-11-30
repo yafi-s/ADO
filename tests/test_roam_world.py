@@ -131,11 +131,13 @@ class Geometry(unittest.TestCase):
         self.assertFalse(roam.City._following(0.0, 0.0, 20.0, -15.0, 4.0, 0.0))   # coming up in the lane it joins
         self.assertFalse(roam.City._following(0.0, 0.0, 0.0, 10.0, 10.0, -90.0))  # crossing
 
-    def test_a_walker_led_off_the_road_does_not_step_into_a_car(self):
-        car = (None, 3.0, 0.0, 0.0, 0.0, 2.4, 0.9)                     # a car standing 3 m along x
-        self.assertTrue(roam.City._step_blocked([car], 0.0, 0.0, 1.0, 0.0))
-        self.assertFalse(roam.City._step_blocked([car], 0.0, 0.0, 0.0, 1.0))    # walking away from it
-        self.assertFalse(roam.City._step_blocked([], 0.0, 0.0, 1.0, 0.0))
+    def test_a_vehicle_already_out_across_a_lane_is_not_stopped_there(self):
+        # coming along y = 0 towards +x at 8 m/s; the other stands 20 m on, turned 40 degrees, tail over the line
+        self.assertTrue(roam.City._already_across(20.0, -2.5, -40.0, 2.4, 0.9, 0.0, 0.0, 8.0, 0.0, 0.9))
+        # the same vehicle waiting clear of the lane, 6 m to the side, is not out yet
+        self.assertFalse(roam.City._already_across(20.0, -6.0, -40.0, 2.4, 0.9, 0.0, 0.0, 8.0, 0.0, 0.9))
+        # nor is one behind the coming vehicle
+        self.assertFalse(roam.City._already_across(-20.0, 0.0, 0.0, 2.4, 0.9, 0.0, 0.0, 8.0, 0.0, 0.9))
 
     def test_a_pedestrian_is_danger_only_to_a_vehicle_that_could_not_stop(self):
         def car(x, speed):
