@@ -485,7 +485,7 @@ class Score:
         astray = math.hypot(pose.location.x - x, pose.location.y - y) > 2.5
         if (wp is None or wp.lane_type in (carla.LaneType.Sidewalk,)) and astray:
             self.offroad_ticks += 1                         # the map has stretches with no lane under the route itself
-        elif wp.lane_type == carla.LaneType.Driving and not wp.is_junction:
+        elif wp is not None and wp.lane_type == carla.LaneType.Driving and not wp.is_junction:
             if abs((wp.transform.rotation.yaw - pose.rotation.yaw + 180) % 360 - 180) > 120:
                 self.oncoming_ticks += 1
         if self._speed is not None:

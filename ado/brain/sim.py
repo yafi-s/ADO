@@ -159,7 +159,7 @@ def within_reach(actors, ego, reach=EYES_REACH):
 STOP_AT_JUNCTION = False   # set by a harness: list each light's stop point at the junction's edge, not where the map has it
 
 
-def stop_location(waypoint, short=1.5):
+def stop_location(waypoint, short=3.0):
     """Where a light's stop point is listed. The map's own point, or with STOP_AT_JUNCTION the place `short`
     metres before the lane runs into its junction: in Town10 the map's points lie 5 to 7 m back from there, and a
     car that leaves its usual gap to them stops a car's length and more short of the line."""
