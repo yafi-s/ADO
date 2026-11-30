@@ -6,8 +6,10 @@ The city course (ado.eyes.record) is one route in Town03. This is for
 everywhere else: a car of the same model with the same sensors is put down at
 a spawn point the seed picks and driven by the Traffic Manager among other
 vehicles of every model, walkers, a few standing vehicles at the kerb and
-cones and barriers at lane edges. Nothing of v0.7's driver or the course is
-used. The folder gets what a course recording gets (the tape, `scenes.jsonl.gz`
+cones and barriers at lane edges. The traffic and the walkers are the free-roam
+city's (ado.brain.roam.City: the same fleet, walkers on the pavement, minded
+tick by tick so that nobody is run down); --world legacy gives the tour's own
+traffic as it was before. Nothing of v0.7's driver or the course is used. The folder gets what a course recording gets (the tape, `scenes.jsonl.gz`
 with the planner's ground truth of the same ticks), so `ado.eyes.label`,
 `ado.eyes.score` and `ado.eyes.train` read it unchanged. The route in the
 scenes header is the path the car actually drove.
@@ -21,6 +23,7 @@ import json
 import math
 import random
 import time
+import types
 from pathlib import Path
 
 from ado.brain import sim
@@ -156,8 +159,12 @@ def stage(world, rng, count, ego_point):
     return made, counts
 
 
-def populate(world, client, manager, rng, vehicles, walkers, standing, props, ego_point, heavy=0.0):
-    """Put the other road users down. Returns (actors to destroy at the end, walker controllers, counts)."""
+def populate(world, client, manager, rng, vehicles, walkers, standing, props, ego_point, heavy=0.0, city=None):
+    """Put the other road users down. Returns (actors to destroy at the end, walker controllers, counts).
+
+    city: an ado.brain.roam.City. When given, the traffic and the walkers are the free-roam city's own (the same
+    fleet, walkers on the pavement, minded tick by tick by city.step), and only the standing vehicles and the
+    props are put down here."""
     import carla
     library = world.get_blueprint_library()
     road_map = world.get_map()
@@ -166,6 +173,13 @@ def populate(world, client, manager, rng, vehicles, walkers, standing, props, eg
     models = sorted(library.filter("vehicle.*"), key=lambda bp: bp.id)
     big = [bp for bp in models if any(name in bp.id for name in HEAVY)] or models
     made, counts = [], dict(vehicles=0, standing=0, props=0, walkers=0)
+    city_made, city_brains = [], []
+    if city is not None:
+        city_made, city_counts = city.populate(vehicles, walkers, [(ego_point.location.x, ego_point.location.y, 8.0)])
+        city_brains = [a for a in city_made if a.type_id.startswith("controller.")]
+        city_made = [a for a in city_made if not a.type_id.startswith("controller.")]
+        counts.update(city_counts)
+        vehicles = 0                        # the city's traffic is down; walkers too (below)
     for point in points[:vehicles]:
         blueprint = rng.choice(big if rng.random() < heavy else models)
         if blueprint.has_attribute("color"):
@@ -211,6 +225,8 @@ def populate(world, client, manager, rng, vehicles, walkers, standing, props, eg
         if actor is not None:
             made.append(actor)
             counts["props"] += 1
+    if city is not None:
+        return made + city_made, city_brains, counts
     walker_models = sorted(library.filter("walker.pedestrian.*"), key=lambda bp: bp.id)
     people = []
     for _ in range(walkers * 3):
@@ -261,10 +277,15 @@ def run(world, manager, args):
     rng = random.Random(args.seed)
     client = None
     world.set_weather(getattr(carla.WeatherParameters, live.WEATHER))
-    manager.set_random_device_seed(args.seed)
-    manager.set_global_distance_to_leading_vehicle(2.0)
-    world.set_pedestrians_seed(args.seed)
-    world.set_pedestrians_cross_factor(args.crossing)
+    city = None
+    if args.world == "legacy":
+        manager.set_random_device_seed(args.seed)
+        manager.set_global_distance_to_leading_vehicle(2.0)
+        world.set_pedestrians_seed(args.seed)
+        world.set_pedestrians_cross_factor(args.crossing)
+    else:
+        from ado.brain import roam                    # the free-roam city: same fleet, walkers and minding
+        city = roam.City(world, manager, random.Random(rng.random()), args.seed, roam.PRESETS[args.world])
     library = world.get_blueprint_library()
     points = world.get_map().get_spawn_points()
     start = points[rng.randrange(len(points))]
@@ -275,7 +296,8 @@ def run(world, manager, args):
     try:
         staged, staged_counts = stage(world, rng, args.hazards, start)
         others, controllers, counts = populate(world, client, manager, rng, args.vehicles, args.walkers, args.standing,
-                                               args.props, start, args.heavy)
+                                               args.props, start, args.heavy, city=city)
+        minded = types.SimpleNamespace(kind="staged", actors=staged)     # the city keeps clear of these
         others, counts = staged + others, dict(counts, staged=staged_counts)
         ego.set_autopilot(True, manager.get_port())
         manager.vehicle_percentage_speed_difference(ego, 0.0)
@@ -293,6 +315,8 @@ def run(world, manager, args):
         path, stood, started, ended, moved_at, driven = [], 0, time.time(), "complete", [], 0.0
         for tick in range(args.ticks):
             frame = world.tick()
+            if city is not None:
+                city.step(tick * 0.1, hero=ego, staged=[minded], command_hero=True)   # the car drives as traffic does
             record.Tap.latest, record.Tap.frame = rig.read(frame), frame
             raw = reader.raw()
             recorder.rows.append(raw)
@@ -320,6 +344,7 @@ def run(world, manager, args):
         recorder.save(args.out / "scenes.jsonl.gz", seed=args.seed, town=args.town, driver="traffic manager autopilot")
         fix(args.out)                                     # walkers get the velocity their positions show
         return dict(town=args.town, seed=args.seed, ticks=len(recorder.rows), ended=ended, driven_m=round(driven),
+                    world=args.world, city=None if city is None else dict(city.stats),
                     put_elsewhere_at_ticks=moved_at,
                     cameras=not args.no_cameras, weather=live.WEATHER, spawned=counts, collisions=rig.collisions(),
                     wall_seconds=round(time.time() - started, 1))
@@ -349,7 +374,11 @@ def main(argv=None):
                         help="things staged in a lane: stalled cars, double-parked vans, cone tapers, people at the kerb")
     parser.add_argument("--heavy", type=float, default=0.0,
                         help="share of the traffic and of the standing vehicles drawn from vans, lorries and buses only")
-    parser.add_argument("--crossing", type=float, default=0.15, help="share of walkers that may cross the road anywhere")
+    parser.add_argument("--crossing", type=float, default=0.15,
+                        help="legacy world only: share of walkers that may cross the road anywhere")
+    parser.add_argument("--world", default="city",
+                        help="'city' (default): traffic and walkers as ado.brain.roam.City builds and minds them, or "
+                             "another of its presets; 'legacy': the tour's own traffic as before 30 November 2026")
     parser.add_argument("--unstick", type=int, default=300,
                         help="ticks the car may stand without a red light before it is put down elsewhere")
     parser.add_argument("--no-cameras", action="store_true")

@@ -127,11 +127,15 @@ def light_table(world):
 
 
 def static_boxes(world):
-    """Vehicle-shaped parts of the map itself. They are not actors, so the planner's ground truth leaves them out."""
+    """Vehicle-shaped parts of the map itself. They are not actors, so the planner's ground truth leaves them out.
+    Parked cars the free-roam city has taken away (ado.brain.roam.HIDDEN_PARKED) are not in the world, so not here."""
     import carla
+    from ado.brain.roam import HIDDEN_PARKED
     found = []
     for label in STATIC_LABELS:
         for thing in world.get_environment_objects(getattr(carla.CityObjectLabel, label)):
+            if thing.id in HIDDEN_PARKED:
+                continue
             box = thing.bounding_box
             found.append([label, thing.name, *(round(v, 3) for v in (
                 box.location.x, box.location.y, box.location.z, box.extent.x, box.extent.y, box.extent.z,

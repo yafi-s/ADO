@@ -359,17 +359,32 @@ MIX = dict(car=1.0, van=1.5, truck=0.8, bus=0.8, motorcycle=0.35, bicycle=0.25)
 LEGACY = dict(name="legacy", fleet="all", follow_m=2.0, speed_spread=(-15.0, 20.0), cross_factor=0.05,
               auto_lane_change=None, wide_turns=None, walkers_on_pavement=False, keep_walking=False,
               yield_to_walkers=False, walkers_look=False, merge_at_closures=False, clear_parked=False, curve_speed=False)
+# The Traffic Manager's own lane changes are off: they check too little before they swing over. Over the audits they
+# were the cause of most traffic-on-traffic contacts left (round 2, seeds 1-6, 1 h each: 1 contact with them on,
+# 0 with them off, at the same gridlock and 0.5 km/h less mean speed). Merges out of a closed lane are still made.
 CITY = dict(name="city", fleet="city", follow_m=2.5, speed_spread=(-10.0, 15.0), cross_factor=0.0,
-            auto_lane_change=None, wide_turns=None, walkers_on_pavement=True, keep_walking=True,
-            yield_to_walkers=True, walkers_look=True, merge_at_closures=True, clear_parked=True, curve_speed=True)
+            auto_lane_change=False, wide_turns=None, walkers_on_pavement=True, keep_walking=True,
+            yield_to_walkers=True, walkers_look=True, merge_at_closures=True, clear_parked=True, curve_speed=True,
+            keep_clear=True, steady_bikes=True)
 # The same city with the Traffic Manager's own lane changes off (merges at a closure are still made): for the
 # audit to weigh, since its lane changes check too little before they swing over.
-CALM = dict(CITY, name="city-calm", auto_lane_change=False)
-PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM})
+CALM = dict(CITY, name="city-calm", auto_lane_change=False)      # the default since round 2; kept by name
+LANE_CHANGES = dict(CITY, name="city-lane-changes", auto_lane_change=None)      # the Traffic Manager's own lane changes on
+# The city with some of the simulator's oversize lorries and bus (2.9-3.2 m wide) back in, at a small share and a
+# slower pace, for the owner to weigh against the plain city: see the world audit for what they cost.
+LARGE = dict(CITY, name="city-large", oversize=0.4)
+OVERSIZE_PACE = 20.0            # % under the limit at least, for an oversize vehicle
+# The simulator's motorcycles and bicycles fall over: the round 2 audit found stalled jam-heads lying at 80-90 degrees
+# of roll with the Traffic Manager still giving throttle, and nearly all contacts with the road surface were theirs.
+# Their centre of mass is set this much lower, so a hard stop or a kerb no longer tips them.
+BIKE_BALLAST_M = 0.6            # alone in town with hard stops every 15 s: 1 of 7 fell without; 0 of 7 at 0.3 or 0.6
+PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-11-30 d"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-11-30 h"   # changes with the city's behaviour; the world audit records it
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
+GUARD_DECEL, GUARD_GAP, GUARD_SIDE = 3.0, 3.0, 0.35     # m/s^2, m short, m beside the path: room kept to what stands
+MERGE_ROOM_M = 8.0              # a forced merge needs this much clear road ahead in the vehicle's own lane
 PASS_CLOSE = 2.0                # m/s past someone standing near the edge of the vehicle's path
 SIDE_ROOM = 1.0                 # m a vehicle keeps between its side and a pedestrian it passes
 YIELD_WIDTH = 0.9               # m: half-width a vehicle yields with at least (a motorcycle sways, a rider's knees)
@@ -484,6 +499,7 @@ class City:
         self.stats = dict(yield_ticks=0, walker_holds=0, merges=0, closure_holds=0, retargets=0)
         self.crossings = crossing_polygons(self.map)
         self.dt = world.get_settings().fixed_delta_seconds or 0.1
+        self._paths, self._guarded = {}, {}
         self._tick, self.now = 0, 0.0
 
     # -- placing ---------------------------------------------------------------------------------------------
@@ -493,10 +509,10 @@ class City:
             return models, None
         kept, weights = [], []
         for bp in models:
-            if bp.id in TOO_WIDE:
-                continue
             kind = bp.get_attribute("base_type").as_str() if bp.has_attribute("base_type") else "car"
             weight = MIX.get(kind, 1.0)
+            if bp.id in TOO_WIDE:
+                weight = self.rules.get("oversize", 0.0)        # wider than road-legal: only where a preset asks
             if weight > 0:
                 kept.append(bp)
                 weights.append(weight)
@@ -559,8 +575,15 @@ class City:
             actor = world.try_spawn_actor(bp, spot)
             if actor is None:
                 continue
+            if rules.get("steady_bikes") and bp.has_attribute("number_of_wheels") and bp.get_attribute("number_of_wheels").as_int() == 2:
+                physics = actor.get_physics_control()             # see BIKE_BALLAST_M
+                low = physics.center_of_mass
+                physics.center_of_mass = carla.Vector3D(low.x, low.y, low.z - BIKE_BALLAST_M)
+                actor.apply_physics_control(physics)
             actor.set_autopilot(True, tm.get_port())
             self.pace[actor.id] = rng.uniform(*rules["speed_spread"])
+            if bp.id in TOO_WIDE:
+                self.pace[actor.id] = max(self.pace[actor.id], OVERSIZE_PACE)     # a lorry or bus goes slower
             tm.vehicle_percentage_speed_difference(actor, self.pace[actor.id])
             if rules["auto_lane_change"] is not None:
                 tm.auto_lane_change(actor, rules["auto_lane_change"])
@@ -621,15 +644,21 @@ class City:
         rules = self.rules
         self._tick += 1
         self.now = now
-        if not any(rules.get(k) for k in ("yield_to_walkers", "walkers_look", "merge_at_closures", "keep_walking", "curve_speed")):
+        self._paths = {}
+        self._hero = None if hero is None else hero.id
+        if not any(rules.get(k) for k in ("yield_to_walkers", "walkers_look", "merge_at_closures", "keep_walking", "curve_speed",
+                                          "keep_clear")):
             return
         staged_ids = {actor.id for hazard in staged for actor in hazard.actors}
         fleet = [v for v in self.vehicles if v.is_alive and v.id not in staged_ids]
         if hero is not None and command_hero:
             self.pace.setdefault(hero.id, 0.0)
             fleet.append(hero)
-        everyone = fleet + ([hero] if hero is not None and not command_hero else []) + [
-            a for hazard in staged for a in hazard.actors if a.is_alive and a.type_id.startswith("vehicle.")]
+        # Everything on wheels is an obstacle to every rule (the car under test, staged vehicles, vehicles someone
+        # else put down); only the City's own traffic is commanded.
+        mine = {v.id for v in fleet}
+        everyone = fleet + sorted((v for v in self.world.get_actors().filter("vehicle.*") if v.id not in mine),
+                                  key=lambda v: v.id)
         cars = []
         for v in everyone:
             tf, vel = v.get_transform(), v.get_velocity()
@@ -646,6 +675,8 @@ class City:
             self._closures(cars, commanded, staged, want, now)
         if rules.get("curve_speed"):
             self._bends(cars, commanded, want)
+        if rules.get("keep_clear"):
+            self._guard(cars, commanded, staged, want)
         self._nudge(cars, commanded, want, now)
         for v, *_ in cars:
             if v.id not in commanded:
@@ -663,6 +694,85 @@ class City:
                 self.last_cmd.pop(v.id, None)
         if rules["keep_walking"] and self._tick % 10 == 0:
             self._keep_walking(now)
+
+    def _guard(self, cars, commanded, staged, want):
+        """No vehicle drives into anything standing or slower on its path: the car under test wherever it stands
+        (centred, angled, half over a line), a staged car or van, a cone, another vehicle. The Traffic Manager's own
+        following misses some of these (it crept into a car standing centred in its lane at 2 m/s, seed 9 of the
+        planner's city drives), so each vehicle is held to a speed from which it can stop GUARD_GAP short.
+        Vehicles crossing its path on the move are left to the Traffic Manager's junction rules."""
+        if self._tick % 2 == 0:                     # every other tick (0.2 s); the last answer holds between
+            for vid, (target, why) in self._guarded.items():
+                if vid in commanded and target < want.get(vid, float("inf")):
+                    want[vid], self.why[vid] = target, why
+            return
+        things = list(cars)
+        for hazard in staged:
+            for a in hazard.actors:
+                if a.is_alive and a.type_id.startswith("static.prop."):
+                    at = a.get_transform()
+                    things.append((a, at.location.x, at.location.y, at.rotation.yaw, 0.0, 0.3, 0.3))
+        where = np.array([[t[1], t[2]] for t in things])
+        self._guarded = {}
+        for v, x, y, yaw, speed, half_len, half_wide in cars:
+            if v.id not in commanded:
+                continue
+            reach = half_len + speed ** 2 / (2 * GUARD_DECEL) + speed + 12.0
+            cos, sin = _yaw_vectors(yaw)
+            dx, dy = where[:, 0] - x, where[:, 1] - y
+            ahead, side = dx * cos + dy * sin, -dx * sin + dy * cos
+            near = np.flatnonzero((ahead > -6.0) & (ahead < reach + 6.0) & (np.abs(side) < 9.0))
+            near = [i for i in near if things[i][0].id != v.id]
+            if not near:
+                continue
+            corners, owners = [], []
+            for i in near:
+                o, ox, oy, oyaw, ospeed, ohl, ohw = things[i]
+                if ospeed > 0.5 and abs((oyaw - yaw + 180.0) % 360.0 - 180.0) > 60.0 and o.id != self._hero:
+                    continue                    # crossing traffic on the move: the Traffic Manager's junction rules
+                    # (but never the car under test, which the Traffic Manager does not let go first: seed 11)
+                ocos, osin = _yaw_vectors(oyaw)
+                for fx in (-1.0, 0.0, 1.0):
+                    for fy in (-1.0, 1.0):
+                        corners.append((ox + fx * ohl * ocos - fy * ohw * osin, oy + fx * ohl * osin + fy * ohw * ocos))
+                        owners.append(i)
+            if not corners:
+                continue
+            corners, owners = np.asarray(corners), np.asarray(owners)
+            first = {}
+            for path in (self._path(v, x, y, yaw, reach), self._arc(v, x, y, yaw, speed, reach)):
+                along, off = self._along_many(path, corners)
+                hit = (along > half_len * 0.5) & (off < half_wide + GUARD_SIDE)
+                for i, a in zip(owners[hit], along[hit]):
+                    first[i] = min(first.get(i, float("inf")), a)
+            best = None
+            for i, a in first.items():
+                o, _, _, oyaw, ospeed, _, _ = things[i]
+                turn = abs((oyaw - yaw + 180.0) % 360.0 - 180.0)
+                ahead_speed = max(ospeed * math.cos(math.radians(turn)), 0.0) if ospeed > 0.5 else 0.0
+                target = math.sqrt(ahead_speed ** 2 + 2.0 * GUARD_DECEL * max(a - half_len - GUARD_GAP, 0.0))
+                if target < 1.0 and ahead_speed < 0.5:
+                    target = 0.0
+                if best is None or target < best[0]:
+                    best = (target, f"keeping clear of {o.type_id}")
+            if best is not None and best[0] < speed + 0.5:
+                self._guarded[v.id] = best
+                if best[0] < want.get(v.id, float("inf")):
+                    want[v.id], self.why[v.id] = best
+                self.stats["guard_ticks"] = self.stats.get("guard_ticks", 0) + 1
+
+    @staticmethod
+    def _along_many(path, points):
+        """_along for many points at once: arrays of (distance along the path, distance off it)."""
+        a, ab = path[:-1], np.diff(path, axis=0)
+        lengths = np.hypot(ab[:, 0], ab[:, 1])
+        rel = points[:, None, :] - a[None, :, :]
+        t = np.clip((rel * ab[None]).sum(-1) / np.maximum(lengths ** 2, 1e-9)[None], 0.0, 1.0)
+        gap = np.hypot(*(rel - t[..., None] * ab[None]).transpose(2, 0, 1))
+        best = gap.argmin(axis=1)
+        rows = np.arange(len(points))
+        start = np.concatenate([[0.0], np.cumsum(lengths)])[best]
+        return start + t[rows, best] * lengths[best], gap[rows, best]
 
     def _bends(self, cars, commanded, want):
         """A vehicle slows before a bend, and through it, to keep the sideways pull to an ordinary turn's."""
@@ -733,7 +843,15 @@ class City:
 
     def _path(self, vehicle, x, y, yaw, reach):
         """The vehicle's path ahead as points: its lane, and through a junction the way the Traffic Manager means to
-        take (its next action: left, right or straight on)."""
+        take (its next action: left, right or straight on). Kept for the rest of the tick."""
+        known = self._paths.get(vehicle.id)
+        if known is not None and known[0] >= reach:
+            return known[1]
+        path = self._lane_path(vehicle, x, y, yaw, reach)
+        self._paths[vehicle.id] = (reach, path)
+        return path
+
+    def _lane_path(self, vehicle, x, y, yaw, reach):
         try:
             option = str(self.tm.get_next_action(vehicle)[0]).rsplit(".", 1)[-1]
         except (RuntimeError, IndexError):     # no plan yet (just handed to the Traffic Manager), or none now
@@ -987,7 +1105,8 @@ class City:
                     continue                    # merging now, into a gap there was: let it finish, never stop it across
                 if closure["side"] is not None and beside_of(closure, back):
                     self.tm.auto_lane_change(v, False)
-                    if gap > CLOSURE_MERGE_M and self._room(cars, v, closure, back, speed, half_len):
+                    if (gap > CLOSURE_MERGE_M and not self._boxed_in(cars, v, x, y, yaw, half_len)
+                            and self._room(cars, v, closure, back, speed, half_len)):
                         self.tm.force_lane_change(v, closure["side"] == "right")
                         self.merging[v.id] = ("merge", now)
                         self.stats["merges"] += 1
@@ -1009,6 +1128,20 @@ class City:
                     self.tm.auto_lane_change(actor, True if self.rules["auto_lane_change"] is None else self.rules["auto_lane_change"])
                 del self.merging[vid]
 
+    @staticmethod
+    def _boxed_in(cars, me, x, y, yaw, half_len):
+        """True when something stands close ahead in this vehicle's own lane: a lane change begun from there swings
+        its nose into it (seed 1 of the planner's city drives: a car forced out from 6 m behind the standing car
+        under test ran into its back)."""
+        cos, sin = _yaw_vectors(yaw)
+        for o, ox, oy, _, _, ohl, _ in cars:
+            if o.id == me.id:
+                continue
+            ahead, side = (ox - x) * cos + (oy - y) * sin, -(ox - x) * sin + (oy - y) * cos
+            if 0.0 < ahead < half_len + ohl + MERGE_ROOM_M and abs(side) < 2.5:
+                return True
+        return False
+
     def _room(self, cars, me, closure, back, speed, half_len):
         """True when the open lane beside has a gap for this vehicle: nothing alongside, nothing close behind."""
         if closure["open"] is None:
@@ -1016,7 +1149,7 @@ class City:
         for v, x, y, yaw, other_speed, other_len, _ in cars:
             if v.id == me.id:
                 continue
-            there = self._on_line(closure["open"], x, y)
+            there = self._on_line(closure["open"], x, y, width=2.6)      # anything with part of itself in that lane
             if there is None:
                 continue
             ahead = back - there              # > 0: the other is further on than me

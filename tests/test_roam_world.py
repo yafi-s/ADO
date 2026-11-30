@@ -49,6 +49,17 @@ class Fleet(unittest.TestCase):
         self.assertGreater(share["vehicle.lincoln.mkz"], share["vehicle.yamaha.yzf"])
         self.assertTrue(all(width > roam.WIDEST_VEHICLE_M for width in roam.TOO_WIDE.values()))
 
+    def test_the_large_preset_brings_the_oversize_models_back_at_a_small_share(self):
+        models, weights = city(roam.LARGE)._fleet(self.LIBRARY)
+        share = dict(zip([bp.id for bp in models], weights))
+        self.assertEqual(share["vehicle.fuso.mitsubishi"], roam.LARGE["oversize"])
+        self.assertLess(share["vehicle.carlacola.actors"], share["vehicle.lincoln.mkz"])
+
+    def test_the_city_keeps_the_traffic_managers_own_lane_changes_off(self):
+        self.assertIs(roam.CITY["auto_lane_change"], False)
+        self.assertIsNone(roam.PRESETS["city-lane-changes"]["auto_lane_change"])
+        self.assertTrue(roam.CITY["keep_clear"] and roam.CITY["steady_bikes"])
+
     def test_the_legacy_city_draws_every_model_alike(self):
         models, weights = city(roam.LEGACY)._fleet(self.LIBRARY)
         self.assertEqual(len(models), 6)
@@ -83,6 +94,14 @@ class Geometry(unittest.TestCase):
         self.assertAlmostEqual(along, 16.0)
         self.assertAlmostEqual(off, 1.0)
 
+    def test_many_points_are_placed_along_a_path_as_one_is(self):
+        path = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]])
+        points = np.array([[4.0, 1.5], [11.0, 6.0], [-3.0, 0.5]])
+        along, off = roam.City._along_many(path, points)
+        for (x, y), a, o in zip(points, along, off):
+            self.assertAlmostEqual(a, roam.City._along(path, x, y)[0])
+            self.assertAlmostEqual(o, roam.City._along(path, x, y)[1])
+
     def test_a_vehicle_is_on_a_closed_lane_only_near_its_centre_line(self):
         line = np.array([[0.0, -float(b), float(b)] for b in range(0, 62, 2)])
         self.assertEqual(roam.City._on_line(line, 0.3, -20.0), 20.0)
@@ -96,6 +115,16 @@ class Geometry(unittest.TestCase):
         self.assertFalse(roam.City._danger([car(-40.0, 3.0)], 0.0, 0.5))           # far and slow
         self.assertFalse(roam.City._danger([car(10.0, 8.0)], 0.0, 0.5))            # already past
         self.assertFalse(roam.City._danger([car(-12.0, 0.0)], 0.0, 0.5))           # standing
+
+
+class Merging(unittest.TestCase):
+    def test_no_lane_change_is_forced_from_close_behind_something_standing(self):
+        me = SimpleNamespace(id=1)
+        standing = (SimpleNamespace(id=2), 8.0, 0.0, 0.0, 0.0, 2.4, 0.9)      # 8 m ahead in the same lane
+        beside = (SimpleNamespace(id=3), 8.0, 3.5, 0.0, 0.0, 2.4, 0.9)        # in the next lane
+        far = (SimpleNamespace(id=4), 30.0, 0.0, 0.0, 0.0, 2.4, 0.9)
+        self.assertTrue(roam.City._boxed_in([standing], me, 0.0, 0.0, 0.0, 2.4))
+        self.assertFalse(roam.City._boxed_in([beside, far], me, 0.0, 0.0, 0.0, 2.4))
 
 
 class Audit(unittest.TestCase):

@@ -337,7 +337,11 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
                                                      y=round(at.y, 1), behind_hazard=near_hazard, longest_s=0.0,
                                                      junction=bool(road_map.get_waypoint(at).is_junction),
                                                      ahead=_ahead(world, vehicle),
-                                                     held=None if city is None or vehicle.id not in city.held else city.why.get(vehicle.id))
+                                                     held=None if city is None or vehicle.id not in city.held else city.why.get(vehicle.id),
+                                                     roll=round(vehicle.get_transform().rotation.roll, 1),
+                                                     pitch=round(vehicle.get_transform().rotation.pitch, 1),
+                                                     control=[round(c, 2) for c in (vehicle.get_control().throttle,
+                                                                                    vehicle.get_control().brake)])
                         row = stuck[vehicle.id]
                         row["longest_s"] = round(max(row["longest_s"], now - standing_since[vehicle.id]), 1)
                         row["behind_hazard"] |= near_hazard
