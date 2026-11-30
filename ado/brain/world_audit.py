@@ -125,22 +125,7 @@ class Contacts:
         self.sensors = []
 
 
-def route_turns(wps):
-    """The turn the route takes at each junction it crosses: 'Left', 'Right' or 'Straight' (CARLA yaw grows
-    clockwise, so a right turn is positive)."""
-    turns, i = [], 0
-    while i < len(wps):
-        if not wps[i].is_junction:
-            i += 1
-            continue
-        j = i
-        while j < len(wps) and wps[j].is_junction:
-            j += 1
-        before, after = wps[max(i - 1, 0)].transform.rotation.yaw, wps[min(j, len(wps) - 1)].transform.rotation.yaw
-        turn = (after - before + 180.0) % 360.0 - 180.0
-        turns.append("Right" if turn > 35.0 else "Left" if turn < -35.0 else "Straight")
-        i = j
-    return turns
+route_turns = roam.route_turns
 
 
 def lane_pose(road_map, location, yaw):
@@ -244,7 +229,7 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         ticks = int(minutes * 60.0 / dt)
         began = world.get_snapshot().timestamp.elapsed_seconds
         jay_every = 45.0
-        deaths, last_seen = [], {}
+        deaths, last_seen, fallen = [], {}, set()
         stopped_at, stops, next_stop = None, [], STOP_FIRST_S
         for tick in range(ticks):
             world.tick()
@@ -320,6 +305,8 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
                     continue
                 here = vehicle.get_location()
                 last_seen[vehicle.id] = (round(here.x, 1), round(here.y, 1), round(here.z, 1))
+                if vehicle.attributes.get("number_of_wheels") == "2" and abs(vehicle.get_transform().rotation.roll) > 45.0:
+                    fallen.add(vehicle.id)              # a motorcycle or bicycle lying on its side
                 v = speed_of(vehicle)
                 speeds.append(v)
                 moving += v > 0.5
@@ -380,7 +367,7 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
             samples["walkers_standing_on_road"].append(sum(walker_road.get(p.id, False) and walker_last[p.id][2] <= 0.3
                                                            for p in people if p.id in walker_last))
         duration = ticks * dt
-        record_extra = dict(stand_in_mode=stand_in, stops=stops, vehicles_gone=deaths)
+        record_extra = dict(stand_in_mode=stand_in, stops=stops, vehicles_gone=deaths, fallen_two_wheelers=len(fallen))
         record = _record(city, seed, minutes, soak, preset, counts, duration, incidents, samples, stuck, stuck_seconds,
                          lane_stats, crossing_events, hero_track, staged, finish, station)
         record.update(record_extra)
@@ -608,7 +595,7 @@ def _record(city, seed, minutes, soak, preset, counts, duration, incidents, samp
                       cross_track_median_m=_mean([float(np.median(hero_track))]) if hero_track else None,
                       cross_track_p95_m=round(float(np.percentile(hero_track, 95)), 2) if hero_track else None),
         hazards=[dict(kind=h.kind, station_m=round(h.station, 1), placed=bool(h.ready), towed=h.towed,
-                      actors=len(h.actors)) for h in staged],
+                      actors=len(h.actors), lead_top_kmh=round(3.6 * getattr(h, "lead_top", 0.0), 1)) for h in staged],
         incidents=incidents)
 
 

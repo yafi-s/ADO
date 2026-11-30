@@ -58,7 +58,9 @@ class Fleet(unittest.TestCase):
     def test_the_city_keeps_the_traffic_managers_own_lane_changes_off(self):
         self.assertIs(roam.CITY["auto_lane_change"], False)
         self.assertIsNone(roam.PRESETS["city-lane-changes"]["auto_lane_change"])
-        self.assertTrue(roam.CITY["keep_clear"] and roam.CITY["steady_bikes"])
+        self.assertTrue(roam.CITY["keep_clear"])
+        self.assertFalse(roam.CITY["steady_bikes"])                  # see BIKE_BALLAST_M
+        self.assertTrue(roam.PRESETS["city-bike-ballast"]["steady_bikes"])
 
     def test_the_legacy_city_draws_every_model_alike(self):
         models, weights = city(roam.LEGACY)._fleet(self.LIBRARY)
@@ -107,6 +109,19 @@ class Geometry(unittest.TestCase):
         self.assertEqual(roam.City._on_line(line, 0.3, -20.0), 20.0)
         self.assertIsNone(roam.City._on_line(line, 3.5, -20.0))        # the lane beside
         self.assertIsNone(roam.City._on_line(None, 0.0, 0.0))
+
+    def test_a_vehicle_that_has_waited_long_gets_its_turn_at_the_crossing_just_ahead_of_it(self):
+        waiting = [(0.0, 0.0, 0.0)]                                     # facing +x
+        self.assertTrue(roam.City._their_turn(waiting, 8.0, 3.0))
+        self.assertFalse(roam.City._their_turn(waiting, -5.0, 0.0))   # behind it
+        self.assertFalse(roam.City._their_turn(waiting, 40.0, 0.0))   # far up the road
+        self.assertFalse(roam.City._their_turn([], 8.0, 0.0))
+
+    def test_a_walker_led_off_the_road_does_not_step_into_a_car(self):
+        car = (None, 3.0, 0.0, 0.0, 0.0, 2.4, 0.9)                     # a car standing 3 m along x
+        self.assertTrue(roam.City._step_blocked([car], 0.0, 0.0, 1.0, 0.0))
+        self.assertFalse(roam.City._step_blocked([car], 0.0, 0.0, 0.0, 1.0))    # walking away from it
+        self.assertFalse(roam.City._step_blocked([], 0.0, 0.0, 1.0, 0.0))
 
     def test_a_pedestrian_is_danger_only_to_a_vehicle_that_could_not_stop(self):
         def car(x, speed):

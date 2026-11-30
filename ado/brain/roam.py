@@ -89,6 +89,28 @@ def lane_beside(wp):
     return None
 
 
+def route_turns(wps):
+    """The turn a route takes at each junction it crosses, as the Traffic Manager's set_route takes them: 'Left',
+    'Right' or 'Straight' (CARLA yaw grows clockwise, so a right turn is positive)."""
+    turns, i = [], 0
+    while i < len(wps):
+        if not wps[i].is_junction:
+            i += 1
+            continue
+        j = i
+        while j < len(wps) and wps[j].is_junction:
+            j += 1
+        before, after = wps[max(i - 1, 0)].transform.rotation.yaw, wps[min(j, len(wps) - 1)].transform.rotation.yaw
+        turn = (after - before + 180.0) % 360.0 - 180.0
+        turns.append("Right" if turn > 35.0 else "Left" if turn < -35.0 else "Straight")
+        i = j
+    return turns
+
+
+SLOW_SET_DOWN_M = 150.0         # the slow van is set down this far ahead of the car: beyond what it can see
+SLOW_LEAD_KMH = 18.0            # a delivery van or street sweeper's pace
+
+
 def hazard_sites(wps, rng, count, kinds=HAZARDS, first=120.0, spacing=110.0):
     """Seeded stations along the route for hazards: off junctions, apart from each other, kind suited to the lanes."""
     stations = [i * STEP for i in range(len(wps))]
@@ -166,6 +188,40 @@ class Hazard:
                     actor.destroy()
         self.ready = bool(self.actors)                      # the passing kinds become ready when they are set down
         self.wps, self.index, self.gone = wps, index, False
+
+    def _slow_lead(self, now, station, ahead):
+        """A slow delivery van on the route, already rolling when the car first has it in view: it is set down
+        SLOW_SET_DOWN_M ahead of the car (out of sight), at SLOW_LEAD_KMH, told to follow the route's own turns,
+        and the hazard's place moves on with it. It stops only for what the Traffic Manager stops for.
+
+        Until 30 November 2026 it was set down standing 90 m ahead, in view, at 9 km/h, which the Traffic Manager
+        never got the van moving at: the car came up on a parked van (fixed=False keeps that)."""
+        carla = _carla()
+        if self.triggered is None and ahead < 90.0:
+            self.triggered, self.ready = now, False         # never a free spot out of sight: not staged on this drive
+        if self.triggered is None and ahead < SLOW_SET_DOWN_M:
+            pose = self.wp.transform                        # wait for its spot to be free of traffic
+            busy = any(v.get_location().distance(pose.location) < 20.0 for v in self.world.get_actors().filter("vehicle.*"))
+            actor = None if busy else self._spawn(self.world.get_blueprint_library(), ("vehicle.sprinter.mercedes",),
+                                                  carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation))
+            if actor is not None:
+                self.triggered, self.ready = now, True
+                actor.set_autopilot(True, self.tm.get_port())
+                self.tm.auto_lane_change(actor, False)
+                self.tm.set_desired_speed(actor, SLOW_LEAD_KMH)
+                self.tm.ignore_lights_percentage(actor, 0.0)
+                self.tm.set_route(actor, route_turns(self.wps[self.index:]))
+                self.along = self.index
+        if self.actors and self.actors[0].is_alive:
+            v = self.actors[0].get_velocity()
+            self.lead_top = max(getattr(self, "lead_top", 0.0), math.hypot(v.x, v.y))
+            at = self.actors[0].get_location()       # the hazard is where the van is now, along the route
+            window = self.wps[self.along:self.along + 60]
+            if window:
+                best = min(range(len(window)), key=lambda k: window[k].transform.location.distance(at))
+                if window[best].transform.location.distance(at) < 4.0:
+                    self.along += best
+                    self.station = self.along * STEP
 
     def _far_pavement(self):
         """The pavement on the far side of the road from the car's lane, or None (a lane's left is its own left,
@@ -269,9 +325,11 @@ class Hazard:
                 self.triggered, self.ready = now, False     # never a clear moment: not staged on this drive
             if self.actors and ahead < -60.0:
                 self.destroy()
-        if self.kind == "slow-lead" and self.triggered is None and ahead < 90.0 and not self._clear(ego, station):
+        if self.kind == "slow-lead" and self.fixed:
+            self._slow_lead(now, station, ahead)
+        elif self.kind == "slow-lead" and self.triggered is None and ahead < 90.0 and not self._clear(ego, station):
             self.triggered, self.ready = now, False
-        if self.kind == "slow-lead" and self.triggered is None and ahead < 90.0:
+        elif self.kind == "slow-lead" and self.triggered is None and ahead < 90.0:
             self.triggered = now                            # a slow vehicle sets off when the car is 90 m behind it
             self.ready = True
             library = self.world.get_blueprint_library()
@@ -306,7 +364,11 @@ class Hazard:
             self.entered, self.approach = now, speed
         if self.entered is not None and self.passed is None:
             self.slowest = min(self.slowest, speed)
-            self.stopped_s += dt if speed < 0.3 else 0.0
+            standing = speed < 0.3
+            if self.kind == "slow-lead" and self.fixed and self.actors and self.actors[0].is_alive:
+                van = self.actors[0].get_velocity()
+                standing &= math.hypot(van.x, van.y) > 1.0         # held up while the van itself rolls on
+            self.stopped_s += dt if standing else 0.0
             if self.kind == "slow-lead" and self.actors:
                 here = self.actors[0].get_transform()
                 forward = here.get_forward_vector()
@@ -330,6 +392,8 @@ class Hazard:
                    stopped_s=round(self.stopped_s, 1), towed=self.towed, broke_down=self.broke_down,
                    entered_s=None if self.entered is None else round(self.entered, 1),
                    passed_s=None if self.passed is None else round(self.passed, 1))
+        if self.kind == "slow-lead" and self.fixed:
+            row["lead_top_kmh"] = round(3.6 * getattr(self, "lead_top", 0.0), 1)
         if took is not None and self.kind != "slow-lead":
             row["lost_s"] = round(took - 52.0 / max(free_speed, 1.0), 1)      # against 52 m at the car's open-road pace
         return row
@@ -365,7 +429,7 @@ LEGACY = dict(name="legacy", fleet="all", follow_m=2.0, speed_spread=(-15.0, 20.
 CITY = dict(name="city", fleet="city", follow_m=2.5, speed_spread=(-10.0, 15.0), cross_factor=0.0,
             auto_lane_change=False, wide_turns=None, walkers_on_pavement=True, keep_walking=True,
             yield_to_walkers=True, walkers_look=True, merge_at_closures=True, clear_parked=True, curve_speed=True,
-            keep_clear=True, steady_bikes=True)
+            keep_clear=True, steady_bikes=False)
 # The same city with the Traffic Manager's own lane changes off (merges at a closure are still made): for the
 # audit to weigh, since its lane changes check too little before they swing over.
 CALM = dict(CITY, name="city-calm", auto_lane_change=False)      # the default since round 2; kept by name
@@ -378,9 +442,15 @@ OVERSIZE_PACE = 20.0            # % under the limit at least, for an oversize ve
 # of roll with the Traffic Manager still giving throttle, and nearly all contacts with the road surface were theirs.
 # Their centre of mass is set this much lower, so a hard stop or a kerb no longer tips them.
 BIKE_BALLAST_M = 0.6            # alone in town with hard stops every 15 s: 1 of 7 fell without; 0 of 7 at 0.3 or 0.6
-PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES})
+# Off by default since 30 November 2026: in traffic (audit, seeds 1-6, 1 h in all) the ballasted bikes no longer fell
+# (0 against 6) but stood upright and braked in junctions for up to 3 minutes at the head of a jam, and gridlock
+# more than doubled (44 vehicles against 19). A fallen bike is cleared by the Traffic Manager after 90 s.
+BALLAST = dict(CITY, name="city-bike-ballast", steady_bikes=True)
+NO_BALLAST = dict(CITY, name="city-no-ballast", steady_bikes=False)       # the default; the name the audit used
+PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES,
+                                            "city-no-ballast": NO_BALLAST, "city-bike-ballast": BALLAST})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-11-30 h"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-11-30 k"   # changes with the city's behaviour; the world audit records it
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
 GUARD_DECEL, GUARD_GAP, GUARD_SIDE = 3.0, 3.0, 0.35     # m/s^2, m short, m beside the path: room kept to what stands
@@ -388,9 +458,12 @@ MERGE_ROOM_M = 8.0              # a forced merge needs this much clear road ahea
 PASS_CLOSE = 2.0                # m/s past someone standing near the edge of the vehicle's path
 SIDE_ROOM = 1.0                 # m a vehicle keeps between its side and a pedestrian it passes
 YIELD_WIDTH = 0.9               # m: half-width a vehicle yields with at least (a motorcycle sways, a rider's knees)
+ROAD_STAND_S = 8.0              # a walker standing this long in the carriageway walks off it
+ESCORT_MAX_S = 20.0             # longest walk to the pavement before the simulator's navigation takes over again
 STUCK_WALKER_S = 20.0           # a walker who has not moved a metre in this long is given somewhere else to go
 WAVED_ON_S = 6.0                # a pedestrian who has stood this long at the edge of a car's path lets it creep by
 PAUSE_MAX_S, PAUSE_GRACE_S = 8.0, 10.0      # a walker waits at the kerb this long at most, then may go for a while
+TURN_S = 10.0                   # a vehicle that has waited this long for pedestrians gets its turn at the crossing
 NUDGE_S = 10.0                  # a car stood this long for a pedestrian who does not move: the pedestrian is sent on
 # Through a bend no faster than this sideways pull. The Traffic Manager takes junction turns at up to 8 m/s and
 # runs wide out of them: a lone car on Town10HD strayed over its lane line on 24% of samples (a Tesla), 8% (the
@@ -494,12 +567,12 @@ class City:
         self.pace, self.held, self.last_cmd, self.merging = {}, {}, {}, {}
         self.goal, self.paused, self.trail, self.still = {}, {}, {}, {}
         self.why = {}                   # vehicle id -> what it was last slowed or held for
-        self.released, self.waiting = {}, {}
+        self.released, self.waiting, self.waited = {}, {}, {}
         self.closures = {}
         self.stats = dict(yield_ticks=0, walker_holds=0, merges=0, closure_holds=0, retargets=0)
         self.crossings = crossing_polygons(self.map)
         self.dt = world.get_settings().fixed_delta_seconds or 0.1
-        self._paths, self._guarded = {}, {}
+        self._paths, self._guarded, self._giving_way, self.escorts, self.on_road_since = {}, {}, {}, {}, {}
         self._tick, self.now = 0, 0.0
 
     # -- placing ---------------------------------------------------------------------------------------------
@@ -694,6 +767,8 @@ class City:
                 self.last_cmd.pop(v.id, None)
         if rules["keep_walking"] and self._tick % 10 == 0:
             self._keep_walking(now)
+        if rules["keep_walking"]:
+            self._escort(now, cars)
 
     def _guard(self, cars, commanded, staged, want):
         """No vehicle drives into anything standing or slower on its path: the car under test wherever it stands
@@ -754,12 +829,25 @@ class City:
                 if target < 1.0 and ahead_speed < 0.5:
                     target = 0.0
                 if best is None or target < best[0]:
-                    best = (target, f"keeping clear of {o.type_id}")
+                    crossing = o.id == self._hero and ospeed > 0.5 and turn > 60.0
+                    best = (target, "giving way to the car under test" if crossing else f"keeping clear of {o.type_id}")
             if best is not None and best[0] < speed + 0.5:
+                self._gave_way(v.id, best[1], speed)
                 self._guarded[v.id] = best
                 if best[0] < want.get(v.id, float("inf")):
                     want[v.id], self.why[v.id] = best
                 self.stats["guard_ticks"] = self.stats.get("guard_ticks", 0) + 1
+
+    def _gave_way(self, vid, why, speed):
+        """Count the occasions on which a vehicle on the move was slowed for the car under test crossing its path:
+        the one case the guard does not leave to the Traffic Manager's right of way, so a car that pulls out in
+        front of traffic shows in stats["gave_way_to_car"] instead of being silently forgiven. One occasion per
+        vehicle until it has gone 2 s without."""
+        if why == "giving way to the car under test" and speed > 0.5:
+            last = self._giving_way.get(vid)
+            if last is None or self.now - last > 2.0:
+                self.stats["gave_way_to_car"] = self.stats.get("gave_way_to_car", 0) + 1
+            self._giving_way[vid] = self.now
 
     @staticmethod
     def _along_many(path, points):
@@ -813,7 +901,7 @@ class City:
                 since = self.waiting.get(v.id, (now, walker_id))
                 since = since if since[1] == walker_id else (now, walker_id)
                 waiting[v.id] = since
-                if now - since[0] > NUDGE_S and walker_id in self.goal:
+                if now - since[0] > NUDGE_S and walker_id in self.goal and walker_id not in self.escorts:
                     brain, _, pace = self.goal[walker_id]
                     fresh = self._pavement_point()
                     if fresh is not None:
@@ -825,6 +913,7 @@ class City:
                     waiting[v.id] = (now, walker_id)
                     self.stats["nudges"] = self.stats.get("nudges", 0) + 1
         self.waiting = waiting
+        self.waited = {vid: self.waited.get(vid, now) for vid in waiting}     # how long it has waited for anyone
 
     def _people(self, staged):
         """Every pedestrian as (actor, x, y, vx, vy, in the carriageway). Walkers report no velocity: it is taken
@@ -958,16 +1047,22 @@ class City:
         return None
 
     def _look(self, cars, people, now):
-        """A pedestrian about to step into the carriageway waits at the kerb while a vehicle is too near to stop."""
+        """A pedestrian about to step into the carriageway waits at the kerb while a vehicle is too near to stop,
+        and also lets a vehicle go that has been waiting at that crossing for TURN_S: people take turns with traffic.
+        (Seed 8 of the planner's drives: a van turning right waited 150 s while one walker after another, eight
+        in all, stepped onto the crossing in front of it, and the car under test waited behind the van.)"""
+        waiting = [(x, y, yaw) for v, x, y, yaw, *_ in cars
+                   if v.id in self.waited and now - self.waited[v.id] > TURN_S]
         for walker, px, py, vx, vy, in_road in people:
-            if walker.id not in self.goal:
-                continue                        # staged walkers do as they are staged
+            if walker.id not in self.goal or walker.id in self.escorts:
+                continue                        # staged walkers do as they are staged; one walking off is going
             brain, target, pace = self.goal[walker.id]
             if walker.id in self.paused:
                 since, ux, uy = self.paused[walker.id]
                 if now - since > 0.5 and math.hypot(vx, vy) > 0.5:
                     self.stats["pause_ignored_ticks"] = self.stats.get("pause_ignored_ticks", 0) + 1
-                if not self._danger(cars, px + ux * 1.2, py + uy * 1.2) or now - since > PAUSE_MAX_S:
+                clear = not self._danger(cars, px + ux * 1.2, py + uy * 1.2) and not self._their_turn(waiting, px, py)
+                if clear or now - since > PAUSE_MAX_S:
                     brain.set_max_speed(pace)
                     del self.paused[walker.id]
                     self.released[walker.id] = now
@@ -977,10 +1072,20 @@ class City:
             ahead = _carla().Location(px + vx * 1.2, py + vy * 1.2, walker.get_location().z)
             if not self.on_road(ahead):
                 continue                        # not about to step off the kerb
-            if self._danger(cars, px + vx * 1.2, py + vy * 1.2):
+            if self._danger(cars, px + vx * 1.2, py + vy * 1.2) or self._their_turn(waiting, px + vx * 1.2, py + vy * 1.2):
                 brain.set_max_speed(0.0)
                 self.paused[walker.id] = (now, vx, vy)
                 self.stats["walker_holds"] += 1
+
+    @staticmethod
+    def _their_turn(waiting, px, py):
+        """True when a vehicle that has waited long for pedestrians has this point just ahead of it."""
+        for x, y, yaw in waiting:
+            cos, sin = _yaw_vectors(yaw)
+            ahead, side = (px - x) * cos + (py - y) * sin, -(px - x) * sin + (py - y) * cos
+            if 0.0 < ahead < 18.0 and abs(side) < 8.0:
+                return True
+        return False
 
     @staticmethod
     def _danger(cars, px, py):
@@ -1003,8 +1108,24 @@ class City:
         for walker in self.walkers:
             if not walker.is_alive or walker.id not in self.goal or walker.id in self.paused:
                 continue
+            if walker.id in self.escorts:
+                continue
             brain, target, pace = self.goal[walker.id]
             at = walker.get_location()
+            # Standing in the carriageway: the simulator's walkers wait at a crossing while a vehicle is near, and a
+            # vehicle that stopped for them stays near, so neither goes (seed 8: a van waited 150 s behind people
+            # who stood in the road through 20 nudges). After ROAD_STAND_S the walker walks off to the pavement.
+            last = self.on_road_since.get(walker.id)
+            moved = last is not None and math.hypot(at.x - last[1], at.y - last[2]) > 0.5
+            if not self.on_road(at) or moved:
+                self.on_road_since.pop(walker.id, None)
+                if self.on_road(at):
+                    self.on_road_since[walker.id] = (now, at.x, at.y)
+            elif last is None:
+                self.on_road_since[walker.id] = (now, at.x, at.y)
+            elif now - last[0] > ROAD_STAND_S:
+                self._walk_off(walker, brain, now)
+                continue
             since, x0, y0 = self.still.get(walker.id, (now, at.x, at.y))
             if math.hypot(at.x - x0, at.y - y0) > 1.0:
                 since, x0, y0 = now, at.x, at.y
@@ -1020,6 +1141,58 @@ class City:
                     brain.set_max_speed(pace)
                     self.goal[walker.id] = (brain, fresh, pace)
                     self.stats["retargets"] += 1
+
+    def _walk_off(self, walker, brain, now):
+        """Take a walker who has stood in the carriageway out of the simulator's navigation and walk them, at a
+        walking pace, to the nearest pavement; then hand them back to it with somewhere new to go."""
+        carla = _carla()
+        at = walker.get_location()
+        kerb = self.map.get_waypoint(at, project_to_road=True, lane_type=carla.LaneType.Sidewalk)
+        if kerb is None:
+            return
+        brain.stop()
+        self.escorts[walker.id] = (kerb.transform.location, now)
+        self.on_road_since.pop(walker.id, None)
+        self.stats["walked_off_road"] = self.stats.get("walked_off_road", 0) + 1
+
+    def _escort(self, now, cars):
+        """Walk a walker taken out of the navigation to the kerb, a step at a time, never into a vehicle and never
+        in front of one that could not stop (the first try at this walked people into standing cars)."""
+        carla = _carla()
+        for walker in self.walkers:
+            if walker.id not in self.escorts or not walker.is_alive:
+                continue
+            kerb, since = self.escorts[walker.id]
+            at = walker.get_location()
+            dx, dy = kerb.x - at.x, kerb.y - at.y
+            far = math.hypot(dx, dy)
+            if (far < 0.8 or not self.on_road(at)) and far < 3.0 or now - since > ESCORT_MAX_S:
+                walker.apply_control(carla.WalkerControl(carla.Vector3D(), 0.0, False))
+                brain, _, pace = self.goal[walker.id]
+                brain.start()
+                fresh = self._pavement_point()
+                if fresh is not None:
+                    brain.go_to_location(fresh)
+                    self.goal[walker.id] = (brain, fresh, pace)
+                brain.set_max_speed(pace)
+                del self.escorts[walker.id]
+                continue
+            ux, uy = dx / far, dy / far
+            if self._step_blocked(cars, at.x, at.y, ux, uy) or self._danger(cars, at.x + ux * 1.4, at.y + uy * 1.4):
+                walker.apply_control(carla.WalkerControl(carla.Vector3D(), 0.0, False))      # wait for a gap
+                continue
+            walker.apply_control(carla.WalkerControl(carla.Vector3D(ux, uy, 0.0), 1.4, False))
+
+    @staticmethod
+    def _step_blocked(cars, x, y, ux, uy):
+        """True when a vehicle's body is within reach of the next two metres of a walker's way."""
+        for v, cx, cy, yaw, speed, hl, hw in cars:
+            cos, sin = _yaw_vectors(yaw)
+            for d in (0.7, 1.4, 2.0):
+                px, py = x + ux * d - cx, y + uy * d - cy
+                if abs(px * cos + py * sin) < hl + 0.6 and abs(-px * sin + py * cos) < hw + 0.6:
+                    return True
+        return False
 
     # -- lane closures ---------------------------------------------------------------------------------------
     def _closure(self, hazard):
