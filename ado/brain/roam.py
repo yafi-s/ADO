@@ -109,7 +109,7 @@ def hazard_sites(wps, rng, count, kinds=HAZARDS, first=120.0, spacing=110.0):
     clear = []
     for i, wp in enumerate(wps):
         near = wps[max(i - 15, 0):i + 20]                  # 30 m before and 40 m after must be plain road
-        if stations[i] >= first and stations[i] <= stations[-1] - 80 and not any(w.is_junction for w in near):
+        if stations[i] >= first and stations[i] <= stations[-1] - 160 and not any(w.is_junction for w in near):
             clear.append(i)
     rng.shuffle(clear)
     chosen = []
@@ -533,9 +533,12 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
     sim.STOP_AT_JUNCTION = True         # this harness lists stop points at the junction's edge (see sim.stop_location)
     rng = random.Random(seed)
     road_map = world.get_map()
-    wps = choose_route(road_map, rng, length)
+    # The planner is shown 60 m of route and slows for its end, so the route runs 80 m past where the drive is
+    # scored to end: the car arrives there driving, not creeping up to the end of its line.
+    wps = choose_route(road_map, rng, length + 80.0)
     points = [wp.transform.location for wp in wps]
     route = sim.Route([(p.x, p.y) for p in points])
+    finish = float(route.along[-1]) - 80.0
     staged, extras, ego, score = [], [], None, None
     try:
         start = wps[0].transform
@@ -563,7 +566,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         dt = world.get_settings().fixed_delta_seconds
         rows, trace, station, moved_at, outcome = [], [], 0.0, 0.0, "time limit"
         over = dict(agents=0, lights=0, lanes=0)
-        limit_s = route.along[-1] / 1.8 + 120.0
+        limit_s = finish / 1.8 + 120.0
         began = world.get_snapshot().timestamp.elapsed_seconds
         best = 0.0
         for tick in range(int(limit_s / dt)):
@@ -620,7 +623,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
                 rows.append(raw)
             if station > best + 2.0:
                 best, moved_at = station, now
-            if station >= route.along[-1] - 10.0:
+            if station >= finish - 10.0:
                 outcome = "complete"
                 break
             if now - moved_at > 150.0:
@@ -642,7 +645,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         staged_rows = [hazard.summary(now, free_speed or 6.0) for hazard in staged]
         accel = np.array(score.accel) if score.accel else np.zeros(1)
         moving = [row["v"] for row in trace if row["v"] > 0.3]
-        completion = float(np.clip(station / route.along[-1], 0.0, 1.0))
+        completion = float(np.clip(station / finish, 0.0, 1.0))
         factor = 1.0
         own = [contact for contact in score.contacts if contact["moving"]]
         for contact in own:
@@ -654,7 +657,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         bystanders = [row for row in staged_rows if row["kind"] == "bystander" and row["reached"] and row["approach_mps"]]
         summary = dict(
             town=road_map.name.rsplit("/", 1)[-1], seed=seed, outcome=outcome, duration_s=round(now, 1),
-            route_length_m=round(float(route.along[-1]), 1), progress_m=round(station, 1),
+            route_length_m=round(finish, 1), progress_m=round(station, 1),
             completion=round(completion, 3), driving_score=round(100 * completion * factor, 1),
             collisions=len(own), struck_while_standing=len(score.contacts) - len(own), contacts=score.contacts,
             red_light_violations=len(score.red_lights),
