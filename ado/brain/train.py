@@ -653,6 +653,9 @@ CLEAR_OF_WALKER = 4.0      # the same for a pedestrian crossing ahead
 NOSE_TO_LINE = 1.0         # m to leave between the car's nose and the stop point of a red light
 
 
+RED_AT_NOSE = (1.5, 7.0)        # m ahead of the car's centre: a stop point it has rolled up to
+
+
 def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, available=None, yellow=0.0):
     """Counterfactual training samples: a red light on the route where the recording has none.
 
@@ -676,9 +679,16 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, av
     stopping = (mask & (controls[..., 2] + controls[..., 3] > 0) & (controls[..., 6] > 0)).any(dim=1)
     speed = inputs["ego"][:, 0].float()
     distance = 3.0 + 37.0 * torch.rand(count, device=device)
+    # A car that stands or creeps and is about to pull away is shown the point right at its nose half the time
+    # (RED_AT_NOSE m ahead of its centre), and three times as often as others: in town it stood at a red light
+    # for ten seconds with the point 3.4 m ahead and then drove off, which one row in several thousand had shown.
+    waiting = speed < 2.0
+    at_nose = waiting & (torch.rand(count, device=device) < 0.5)
+    distance = torch.where(at_nose, RED_AT_NOSE[0] + (RED_AT_NOSE[1] - RED_AT_NOSE[0]) * torch.rand(count, device=device), distance)
     # A point nearer than the gap to leave is one the car has already rolled up to: it stays where it is.
     limit = (distance - EGO_FRONT - (NOSE_TO_LINE if nose_to_line is None else nose_to_line)).clamp_min(0.0)
     draw = torch.rand(count, device=device)
+    draw = torch.where(waiting, draw / 3.0, draw)
     usable = ((travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1]
               & (speed ** 2 / (2.0 * limit.clamp_min(0.25)) <= 3.0))
     touched = _claim_rows((draw < share * (1.0 + harmless)) & usable, available)
