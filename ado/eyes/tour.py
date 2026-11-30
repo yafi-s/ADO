@@ -221,7 +221,7 @@ def populate(world, client, manager, rng, vehicles, walkers, standing, props, eg
             break                           # this town has no walker navigation
         blueprint = rng.choice(walker_models)
         if blueprint.has_attribute("is_invincible"):
-            blueprint.set_attribute("is_invincible", "true")      # see sim.watch_memory
+            blueprint.set_attribute("is_invincible", "true")
         actor = world.try_spawn_actor(blueprint, carla.Transform(place + carla.Location(z=0.3)))
         if actor is not None:
             people.append(actor)

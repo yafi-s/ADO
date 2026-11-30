@@ -126,7 +126,7 @@ class Hazard:
             walkers = sorted(library.filter("walker.pedestrian.*"), key=lambda bp: bp.id)
             bp = rng.choice(walkers)
             if bp.has_attribute("is_invincible"):
-                bp.set_attribute("is_invincible", "true")     # see sim.watch_memory
+                bp.set_attribute("is_invincible", "true")
             # The walker starts on the pavement itself: the lane of that type to the right of the car's, whatever
             # lies between (more lanes, a parking strip, a verge). No pavement there, no walker.
             lane, pavement = self.wp.get_right_lane(), None
@@ -345,7 +345,7 @@ def populate(world, tm, rng, vehicles, walkers, keep_clear, seed):
             continue
         bp = rng.choice(figures)
         if bp.has_attribute("is_invincible"):
-            bp.set_attribute("is_invincible", "true")     # see sim.watch_memory
+            bp.set_attribute("is_invincible", "true")
         actor = world.try_spawn_actor(bp, carla.Transform(at + carla.Location(z=0.9)))
         if actor is None:
             continue

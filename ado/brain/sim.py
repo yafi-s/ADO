@@ -185,10 +185,11 @@ def watch_memory(limit_gb=6.0, every=2.0):
     The simulator's client steers walkers itself, inside `world.tick()`. Three times on 29 November 2026 one tick
     never came back and the process committed 42 to 85 GB in a few minutes (each time just after the client said
     a walker "could not be found in the registry"), which took other programs on the PC down with it. A check
-    between ticks cannot see that, so a thread does it. Walkers are also spawned unable to die, which is what
-    takes one out of the registry while its controller still steers it.
+    between ticks cannot see that, so a thread does it. The cause is not known: Town10HD tour seed 411 does it
+    every time a little after tick 250, also with walkers that cannot die.
     """
     import os
+    import subprocess
     import threading
     import time
 
@@ -198,6 +199,9 @@ def watch_memory(limit_gb=6.0, every=2.0):
             used = committed_gb()
             if used > limit_gb:
                 print(f"ADO_MEMORY_STOP this process committed {used:.1f} GB (limit {limit_gb:.0f}): stopped", flush=True)
+                if os.name == "nt":             # the simulator this process started goes with it, or it keeps its port
+                    subprocess.call(["taskkill", "/F", "/T", "/PID", str(os.getpid())],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 os._exit(86)
 
     for thread in threading.enumerate():
