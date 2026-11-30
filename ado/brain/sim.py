@@ -156,6 +156,58 @@ def within_reach(actors, ego, reach=EYES_REACH):
     return kept
 
 
+def committed_gb():
+    """Memory this process has committed, in GB (Windows; 0 elsewhere)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                                     "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                                     "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        ctypes.windll.psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return counters.PagefileUsage / 2 ** 30
+    except Exception:
+        pass
+    return 0.0
+
+
+def watch_memory(limit_gb=6.0, every=2.0):
+    """Stop this process outright once it has committed more than `limit_gb`. Returns the watching thread.
+
+    The simulator's client steers walkers itself, inside `world.tick()`. Three times on 29 November 2026 one tick
+    never came back and the process committed 42 to 85 GB in a few minutes (each time just after the client said
+    a walker "could not be found in the registry"), which took other programs on the PC down with it. A check
+    between ticks cannot see that, so a thread does it. Walkers are also spawned unable to die, which is what
+    takes one out of the registry while its controller still steers it.
+    """
+    import os
+    import threading
+    import time
+
+    def watch():
+        while True:
+            time.sleep(every)
+            used = committed_gb()
+            if used > limit_gb:
+                print(f"ADO_MEMORY_STOP this process committed {used:.1f} GB (limit {limit_gb:.0f}): stopped", flush=True)
+                os._exit(86)
+
+    for thread in threading.enumerate():
+        if thread.name == "memory-watch":
+            return thread
+    thread = threading.Thread(target=watch, daemon=True, name="memory-watch")
+    thread.start()
+    return thread
+
+
 STOP_AT_JUNCTION = False   # set by a harness: list each light's stop point at the junction's edge, not where the map has it
 
 

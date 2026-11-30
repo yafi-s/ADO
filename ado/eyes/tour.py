@@ -221,7 +221,7 @@ def populate(world, client, manager, rng, vehicles, walkers, standing, props, eg
             break                           # this town has no walker navigation
         blueprint = rng.choice(walker_models)
         if blueprint.has_attribute("is_invincible"):
-            blueprint.set_attribute("is_invincible", "false")
+            blueprint.set_attribute("is_invincible", "true")      # see sim.watch_memory
         actor = world.try_spawn_actor(blueprint, carla.Transform(place + carla.Location(z=0.3)))
         if actor is not None:
             people.append(actor)
@@ -289,6 +289,7 @@ def run(world, manager, args):
         for _ in range(20):                               # let everything settle and the sensors start
             rig.read(world.tick())
         record.Tap.rig = rig
+        sim.watch_memory()
         path, stood, started, ended, moved_at, driven = [], 0, time.time(), "complete", [], 0.0
         for tick in range(args.ticks):
             frame = world.tick()

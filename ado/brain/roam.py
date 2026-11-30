@@ -42,27 +42,7 @@ PENALTY = dict(pedestrian=0.5, vehicle=0.6, cyclist=0.6, object=0.65, red_light=
 MEMORY_LIMIT_GB = 6.0            # a drive whose process has committed more than this is stopped: one ran away to 85 GB
 
 
-def committed_gb():
-    """Memory this process has committed, in GB (Windows; 0 elsewhere)."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class Counters(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
-                (name, ctypes.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
-                                                     "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
-                                                     "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
-        counters = Counters()
-        counters.cb = ctypes.sizeof(Counters)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        ctypes.windll.psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
-            return counters.PagefileUsage / 2 ** 30
-    except Exception:
-        pass
-    return 0.0
+committed_gb = sim.committed_gb
 
 
 def _carla():
@@ -146,7 +126,7 @@ class Hazard:
             walkers = sorted(library.filter("walker.pedestrian.*"), key=lambda bp: bp.id)
             bp = rng.choice(walkers)
             if bp.has_attribute("is_invincible"):
-                bp.set_attribute("is_invincible", "false")
+                bp.set_attribute("is_invincible", "true")     # see sim.watch_memory
             # The walker starts on the pavement itself: the lane of that type to the right of the car's, whatever
             # lies between (more lanes, a parking strip, a verge). No pavement there, no walker.
             lane, pavement = self.wp.get_right_lane(), None
@@ -365,7 +345,7 @@ def populate(world, tm, rng, vehicles, walkers, keep_clear, seed):
             continue
         bp = rng.choice(figures)
         if bp.has_attribute("is_invincible"):
-            bp.set_attribute("is_invincible", "false")
+            bp.set_attribute("is_invincible", "true")     # see sim.watch_memory
         actor = world.try_spawn_actor(bp, carla.Transform(at + carla.Location(z=0.9)))
         if actor is None:
             continue
@@ -530,6 +510,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
     tow: a hazard the car has stood at for this many seconds is taken away and counted as not passed, so one
     blocked lane does not hide how the rest of the route is driven. 0 leaves it there."""
     carla = _carla()
+    sim.watch_memory(MEMORY_LIMIT_GB)
     sim.STOP_AT_JUNCTION = True         # this harness lists stop points at the junction's edge (see sim.stop_location)
     rng = random.Random(seed)
     road_map = world.get_map()
