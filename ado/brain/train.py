@@ -724,6 +724,11 @@ def add_red_lights(inputs, future, share, harmless=0.5, nose_to_line=None, *, av
     draw = torch.where(waiting, draw / 3.0, draw)
     usable = ((travelled[:, -1] >= 6.0) & ~stopping & ~mask[:, -1]
               & (speed ** 2 / (2.0 * limit.clamp_min(0.25)) <= 3.0))
+    # A car waiting at the line of a right turn is left as recorded: it may turn on red once it has slowed or
+    # stopped, as the recorded drivers do, and holding it there would teach that out of it.
+    here, there = _along(route, distance)[1], _along(route, distance + 25.0)[1]
+    right_turn = here[:, 0] * there[:, 1] - here[:, 1] * there[:, 0] < -math.sin(math.radians(40.0))
+    usable = usable & ~(at_nose & right_turn)
     touched = _claim_rows((draw < share * (1.0 + harmless)) & usable, available)
     red = (draw < share) & touched
     green = touched & ~red & (torch.rand(count, device=device) < 0.5)
