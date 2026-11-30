@@ -1020,7 +1020,7 @@ def add_limits(inputs, future, share, *, available=None):
 
     Recorded drivers sit at or above the limit, and limits under 40 km/h are rare in the recordings, so in a
     30 km/h town the planner drove at 40 to 45. For a share of the samples with the car
-    moving, the limit shown is set between 20 and 50 km/h and the target keeps its path but never goes
+    moving, a limit is shown, below its speed for half of them, and the target keeps its path but never goes
     faster than that limit, easing down to it at 1.2 m/s2 when the car is above it. A target already slower (for
     a light, a car ahead) is left as it is. This part of the target is designed, not recorded.
     """
@@ -1030,7 +1030,12 @@ def add_limits(inputs, future, share, *, available=None):
     speed = inputs["ego"][:, 0].float()
     chosen = (torch.rand(count, device=device) < share) & (speed >= 2.0) & (travelled[:, -1] >= 6.0)
     chosen = _claim_rows(chosen, available)
-    cap = (20.0 + 30.0 * torch.rand(count, device=device)) / 3.6
+    # Half the limits shown are below the car's speed (0.45 to 0.95 of it) and half above (1 to 1.6 of it), never
+    # under 15 km/h. Drawn between 20 and 50 km/h whatever the speed, few were below it: most recorded rows are
+    # slower than that, so the limit almost never changed a target and was not learnt.
+    binding = torch.rand(count, device=device) < 0.5
+    cap = speed * torch.where(binding, 0.45 + 0.5 * torch.rand(count, device=device), 1.0 + 0.6 * torch.rand(count, device=device))
+    cap = cap.clamp_min(15.0 / 3.6)
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
     # distance covered when slowing from the current speed to the limit at 1.2 m/s2 and then holding it
     slowing = ((speed - cap).clamp_min(0.0) / 1.2)[:, None]
@@ -1406,6 +1411,9 @@ def main(argv=None):
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
+    parser.add_argument("--ego-lr-scale", type=float, default=1.0,
+                        help="learning rate of the first layer that reads the car's speed and the posted limit, "
+                             "as a multiple of the rate of the rest")
     parser.add_argument("--obeyed-limits", action="store_true",
                         help="show a posted limit only where the recorded driver keeps to it (see hide_exceeded_limits)")
     parser.add_argument("--limit-dropout", type=float, default=0.15,
@@ -1477,7 +1485,12 @@ def main(argv=None):
     if args.init:
         model.load_state_dict(torch.load(args.init, map_location=device)["state"])
     step_model = torch.compile(model) if args.compile else model
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    # The posted limit entered a trained network through weights that start at zero, and at the rate that suits
+    # the rest they grew too slowly to matter in thousands of steps. They can be given their own, faster rate.
+    first = model.ego[0].weight
+    optimizer = torch.optim.AdamW([dict(params=[p for p in model.parameters() if p is not first], scale=1.0),
+                                   dict(params=[first], scale=args.ego_lr_scale, weight_decay=0.0)],
+                                  lr=args.lr, weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     steps_per_epoch = math.ceil(count / args.batch)
     total_steps = args.epochs * steps_per_epoch
@@ -1533,7 +1546,7 @@ def main(argv=None):
                 break
             rate = args.lr * min(1.0, progress / 0.05 + 1e-3) * (0.05 + 0.475 * (1 + math.cos(math.pi * progress)))
             for group in optimizer.param_groups:
-                group["lr"] = rate
+                group["lr"] = rate * group["scale"]
             index = order[start:start + args.batch]
             inputs, future = inputs_at(train, index), train["future"][index]
             if args.obeyed_limits:

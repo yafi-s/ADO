@@ -62,7 +62,8 @@ class Training(unittest.TestCase):
         inputs, future = passing_road(300, speed=12.0)
         out, target = train.add_limits(inputs, future, 1.0)
         cap = out["ego"][:, 1]
-        self.assertTrue((out["ego"][:, 2] == 1).all() and (cap >= 20 / 3.6 - 1e-4).all() and (cap <= 50 / 3.6 + 1e-4).all())
+        self.assertTrue((out["ego"][:, 2] == 1).all() and (cap >= 0.45 * 12.0 - 1e-4).all() and (cap <= 1.6 * 12.0 + 1e-4).all())
+        self.assertTrue(100 < int((cap < 12.0).sum()) < 200, "about half the limits shown are below the car's speed")
         steps = torch.cat([target[:, :1], target[:, 1:] - target[:, :-1]], dim=1).norm(dim=-1) / scene.FUTURE_DT
         over = cap < 12.0
         easing = torch.maximum(cap[over], torch.full_like(cap[over], 12.0 - 1.2 * 3.75))
