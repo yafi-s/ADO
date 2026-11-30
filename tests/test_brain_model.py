@@ -135,6 +135,7 @@ class Planner(unittest.TestCase):
         count = 400
         route = torch.stack([3.0 * torch.arange(1, scene.ROUTE_POINTS + 1), torch.zeros(scene.ROUTE_POINTS)], dim=-1)
         inputs = {"route": route.expand(count, -1, -1).clone(),
+                  "ego": torch.tensor([[10.0, 0.0, 0.0]]).expand(count, -1).clone(),
                   "agents": torch.zeros(count, scene.AGENTS, scene.AGENT_FEATURES),
                   "agent_mask": torch.zeros(count, scene.AGENTS, dtype=torch.bool)}
         times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)

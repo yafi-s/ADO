@@ -172,6 +172,7 @@ def _ease_to(travelled, speed, limit, ease):
     return torch.minimum(torch.stack(out, dim=1), travelled)
 
 
+CREEP_SPEED = 3.0              # m/s: below this a car is creeping or about to pull away
 CONE_BOX = (0.3, 1.3)          # m: the range of a practice cone's listed length and width
 WALKER_NEAREST, WALKER_IN_PATH = 3.0, 1.5      # m: how near and how far off the centre line a practice pedestrian blocks
 
@@ -286,6 +287,11 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     """
     count, device = future.shape[0], future.device
     draw = torch.rand(count, device=device)
+    # A car that creeps or is about to pull away gets an obstacle three times as often, and half of those within
+    # 10 m: in town its choice flipped between stopping and going round from tick to tick 2 to 8 m behind a cone,
+    # a pedestrian or a car, and it lurched into them. About one row in a thousand had shown it that place.
+    creeping = inputs["ego"][:, 0].float() < CREEP_SPEED
+    draw = torch.where(creeping, draw / 3.0, draw)
     blocked = draw < on_route
     touched = draw < on_route + beside
     rows = torch.arange(count, device=device)
@@ -294,7 +300,8 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     # A pedestrian on the route may be as near as 3 m and anywhere the car's side would reach: it crept into
     # ones who had stopped 3 to 6 m ahead, 0.6 to 1.7 m off the centre line, which nothing here had shown it.
     nearest = torch.where(walker, WALKER_NEAREST, 6.0)
-    distance = nearest + (45.0 - nearest) * torch.rand(count, device=device)
+    furthest = torch.where(creeping & (torch.rand(count, device=device) < 0.5), 10.0, 45.0)
+    distance = nearest + (furthest - nearest) * torch.rand(count, device=device)
     point, direction = _along(route, distance)
     normal = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
     side = torch.where(torch.rand(count, device=device) < 0.5, -1.0, 1.0)
