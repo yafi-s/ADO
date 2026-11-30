@@ -364,3 +364,21 @@ class Training(unittest.TestCase):
         same = (tight["route"] == wide["route"]).all(dim=(1, 2)) & (tight["route"] != inputs["route"]).any(dim=(1, 2))
         self.assertTrue(same.any())
         self.assertTrue((fast[same, -1].norm(dim=1) > slow[same, -1].norm(dim=1) + 1.0).any())
+
+
+class ObeyedLimits(unittest.TestCase):
+    def test_a_limit_the_recorded_driver_breaks_is_hidden(self):
+        from ado.brain import scene
+        from ado.brain.train import hide_exceeded_limits
+        times = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1)
+        speeds = torch.tensor([8.0, 12.0, 12.0, 5.0])
+        future = torch.stack([speeds[:, None] * times[None], torch.zeros(4, len(times))], dim=-1)
+        ego = torch.tensor([[8.0, 8.33, 1.0],        # at the limit: shown
+                            [12.0, 8.33, 1.0],       # well over it: hidden
+                            [12.0, 0.0, 0.0],        # no limit known: nothing to hide
+                            [5.0, 8.33, 1.0]])       # under it: shown
+        out, hidden = hide_exceeded_limits({"ego": ego}, future)
+        self.assertEqual(hidden.tolist(), [False, True, False, False])
+        self.assertEqual(out["ego"][1].tolist(), [12.0, 0.0, 0.0])
+        torch.testing.assert_close(out["ego"][[0, 3]], ego[[0, 3]])
+        self.assertEqual(float(ego[1, 2]), 1.0)                                # the batch it was given is not changed

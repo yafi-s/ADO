@@ -62,6 +62,24 @@ def drop_limits(inputs, share):
     return dict(inputs, ego=ego)
 
 
+def hide_exceeded_limits(inputs, future, over=1.1):
+    """Hide the posted limit wherever the recorded driver goes faster than it. Returns (inputs, rows hidden).
+
+    Recorded drivers are over the limit much of the time, so a planner shown every limit learns that a limit says
+    nothing: with 8% of rows made to obey a made-up limit it still planned 45 m in 4 s at 30 km/h posted, and the
+    weights on the limit stayed a fortieth of those on its own speed. With this, a limit that is shown is one the
+    target keeps to (within `over` times it plus 0.5 m/s), and the rest are rows where no limit is known.
+    """
+    ego = inputs["ego"]
+    logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
+    fastest = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).amax(dim=1) / scene.FUTURE_DT
+    fastest = torch.maximum(fastest.float(), ego[:, 0].float())
+    hidden = (ego[:, 2] > 0) & (fastest > over * ego[:, 1].float() + 0.5)
+    ego = ego.clone()
+    ego[hidden, 1:] = 0.0
+    return dict(inputs, ego=ego), hidden
+
+
 def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
     """Move the ego frame sideways and rotate it for a share of samples.
 
@@ -154,6 +172,7 @@ def _ease_to(travelled, speed, limit, ease):
     return torch.minimum(torch.stack(out, dim=1), travelled)
 
 
+CONE_BOX = (0.3, 1.3)          # m: the range of a practice cone's listed length and width
 WALKER_NEAREST, WALKER_IN_PATH = 3.0, 1.5      # m: how near and how far off the centre line a practice pedestrian blocks
 
 
@@ -309,9 +328,11 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     row[:, 2:4] = torch.where(standing[:, None], torch.stack([facing.cos(), facing.sin()], dim=-1), row[:, 2:4])
     long = ~walker & (torch.rand(count, device=device) < LONG_LEADS)  # a lorry or a bus
     cone = blocked & ~walker & (pace == 0) & (torch.rand(count, device=device) < CONES_ON_ROUTE)
-    length = torch.where(walker, 0.8, torch.where(cone, 0.4, torch.where(long, 8.0, 4.6)))
+    # A cone's box is listed 0.3 to 1.3 m long and wide by the simulator, and whatever the detector makes of it.
+    cone_long, cone_wide = (CONE_BOX[0] + (CONE_BOX[1] - CONE_BOX[0]) * torch.rand(count, device=device) for _ in range(2))
+    length = torch.where(walker, 0.8, torch.where(cone, cone_long, torch.where(long, 8.0, 4.6)))
     row[:, 6] = length
-    row[:, 7] = torch.where(walker, 0.8, torch.where(cone, 0.4, torch.where(long, 2.5, 2.0)))
+    row[:, 7] = torch.where(walker, 0.8, torch.where(cone, cone_wide, torch.where(long, 2.5, 2.0)))
     row[rows, torch.where(walker, 9, 8)] = 1.0
     row[cone, 8] = 0.0                                                # a cone is a box of no kind
 
@@ -541,8 +562,9 @@ def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane
     passing, waiting = chosen & ~blocked, chosen & blocked
 
     distance = 8.0 + 20.0 * torch.rand(count, device=device)       # the pass is over within PASS_STRETCH
-    length = torch.where(cones, 0.4, torch.where(van, 5.5, 4.6))
-    width = torch.where(cones, 0.4, torch.where(van, 2.1, 2.0))
+    cone_long, cone_wide = (CONE_BOX[0] + (CONE_BOX[1] - CONE_BOX[0]) * torch.rand(count, device=device) for _ in range(2))
+    length = torch.where(cones, cone_long, torch.where(van, 5.5, 4.6))
+    width = torch.where(cones, cone_wide, torch.where(van, 2.1, 2.0))
     side = offset.sign()
     park = torch.where(van, 1.0 + 0.5 * torch.rand(count, device=device), 0.0)
     moving = ~cones & (torch.rand(count, device=device) < crawling)
@@ -569,7 +591,7 @@ def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane
     first_side = -side * torch.where(cones, 1.2, park)
     place(chosen, -1, distance, first_side, forward, pace, length, width, (~cones).float())
     for slot, further, lateral in ((-2, 2.5, 0.0), (-3, 5.0, 1.2)):
-        place(chosen & cones, slot, distance + further, lateral * side, forward, pace, 0.4, 0.4, 0.0)
+        place(chosen & cones, slot, distance + further, lateral * side, forward, pace, cone_long, cone_wide, 0.0)
     beside_at = torch.where(same_way, -25.0 + 37.0 * torch.rand(count, device=device),
                            15.0 + 45.0 * torch.rand(count, device=device))
     beside_pace = torch.where(same_way, speed.clamp_min(4.0) + 4.0 * torch.rand(count, device=device),
@@ -1374,6 +1396,8 @@ def main(argv=None):
     parser.add_argument("--modes", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--limit", type=int, help="use only the first N samples of each split")
+    parser.add_argument("--obeyed-limits", action="store_true",
+                        help="show a posted limit only where the recorded driver keeps to it (see hide_exceeded_limits)")
     parser.add_argument("--limit-dropout", type=float, default=0.15,
                         help="share of each training batch with its posted limit hidden")
     parser.add_argument("--no-augment", action="store_true")
@@ -1502,6 +1526,8 @@ def main(argv=None):
                 group["lr"] = rate
             index = order[start:start + args.batch]
             inputs, future = inputs_at(train, index), train["future"][index]
+            if args.obeyed_limits:
+                inputs, _ = hide_exceeded_limits(inputs, future)
             available, passable = None, None
             if args.passes > 0:
                 available = torch.ones(len(future), device=device, dtype=torch.bool)
