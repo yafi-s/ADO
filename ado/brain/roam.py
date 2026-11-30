@@ -519,6 +519,11 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
     wps = choose_route(road_map, rng, length + 80.0)
     points = [wp.transform.location for wp in wps]
     route = sim.Route([(p.x, p.y) for p in points])
+    # One measure of distance along the route everywhere: STEP per route point, the map's own lane coordinate.
+    # (Points are up to 15% nearer or further apart on the ground. Until 29 November the scorer placed stop lines
+    # by ground distance and the car by this one, up to 55 m apart on a 1.2 km route, so red lights were judged
+    # at the wrong place and the red-light counts before that date mean nothing.)
+    route.along = np.arange(len(route.points)) * STEP
     finish = float(route.along[-1]) - 80.0
     staged, extras, ego, score = [], [], None, None
     try:
@@ -560,6 +565,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
             # and the planner is shown only the stretch from 40 m behind to 200 m ahead.
             low, high = max(int((station - 40) / STEP), 0), min(int((station + 200) / STEP) + 2, len(wps))
             near = sim.Route(route.points[low:high])
+            near.along = np.arange(len(near.points)) * STEP
             station = low * STEP + near.station(pose.location.x, pose.location.y)
             reader.path = whole[low:high]
             raw = reader.raw()
