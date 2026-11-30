@@ -1015,8 +1015,8 @@ def add_limits(inputs, future, share, *, available=None):
     """Counterfactual training samples: a posted limit below what the recorded driver is doing.
 
     Recorded drivers sit at or above the limit, and limits under 40 km/h are rare in the recordings, so in a
-    30 km/h town the planner drove at 40 to 45. For a share of the samples that follow the route with the car
-    moving, the limit shown is set between 20 and 50 km/h and the target keeps the recorded path but never goes
+    30 km/h town the planner drove at 40 to 45. For a share of the samples with the car
+    moving, the limit shown is set between 20 and 50 km/h and the target keeps its path but never goes
     faster than that limit, easing down to it at 1.2 m/s2 when the car is above it. A target already slower (for
     a light, a car ahead) is left as it is. This part of the target is designed, not recorded.
     """
@@ -1024,8 +1024,7 @@ def add_limits(inputs, future, share, *, available=None):
     logged = torch.cat([torch.zeros_like(future[:, :1]), future], dim=1)
     travelled = (logged[:, 1:] - logged[:, :-1]).norm(dim=-1).cumsum(dim=1)
     speed = inputs["ego"][:, 0].float()
-    chosen = ((torch.rand(count, device=device) < share) & (speed >= 2.0) & (travelled[:, -1] >= 6.0)
-              & (_on_route(future, inputs["route"]).amax(dim=1) <= 1.0))
+    chosen = (torch.rand(count, device=device) < share) & (speed >= 2.0) & (travelled[:, -1] >= 6.0)
     chosen = _claim_rows(chosen, available)
     cap = (20.0 + 30.0 * torch.rand(count, device=device)) / 3.6
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
@@ -1580,7 +1579,10 @@ def main(argv=None):
                                                args.stand_off, args.walker_stand_off, ease=args.ease,
                                                slow=args.slow_leads, passable=passable, available=available)
             if args.limits > 0:
-                inputs, future = add_limits(inputs, future, args.limits, available=available)
+                # On top of whatever else a row was given: a limit only ever slows the target along its own path.
+                # Taking only rows no other practice had claimed left about one row in a hundred that showed a
+                # limit mattering, and the planner went on ignoring it.
+                inputs, future = add_limits(inputs, future, args.limits)
             if args.company > 0:
                 inputs, future = add_company(inputs, future, args.company)
             if args.limit_view > 0:
