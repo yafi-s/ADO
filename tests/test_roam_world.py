@@ -1,0 +1,124 @@
+"""The free-roam city's own rules (ado.brain.roam.City): no simulator runs here."""
+import math
+import unittest
+from types import SimpleNamespace
+
+import numpy as np
+
+from ado.brain import roam
+
+
+class Blueprint:
+    def __init__(self, name, base_type):
+        self.id, self._base = name, base_type
+
+    def has_attribute(self, key):
+        return key == "base_type"
+
+    def get_attribute(self, key):
+        return SimpleNamespace(as_str=lambda: self._base)
+
+
+class Library:
+    def __init__(self, blueprints):
+        self.blueprints = blueprints
+
+    def filter(self, pattern):
+        return list(self.blueprints)
+
+
+def city(rules):
+    made = roam.City.__new__(roam.City)
+    made.rules = dict(rules)
+    return made
+
+
+class Fleet(unittest.TestCase):
+    LIBRARY = Library([Blueprint("vehicle.fuso.mitsubishi", "bus"), Blueprint("vehicle.lincoln.mkz", "car"),
+                       Blueprint("vehicle.sprinter.mercedes", "van"), Blueprint("vehicle.yamaha.yzf", "motorcycle"),
+                       Blueprint("vehicle.carlacola.actors", "truck"), Blueprint("vehicle.ambulance.ford", "truck")])
+
+    def test_the_city_leaves_out_vehicles_wider_than_road_legal_and_keeps_the_rest_of_the_mix(self):
+        models, weights = city(roam.CITY)._fleet(self.LIBRARY)
+        names = [bp.id for bp in models]
+        self.assertNotIn("vehicle.fuso.mitsubishi", names)
+        self.assertNotIn("vehicle.carlacola.actors", names)
+        self.assertEqual(set(names), {"vehicle.lincoln.mkz", "vehicle.sprinter.mercedes", "vehicle.yamaha.yzf",
+                                      "vehicle.ambulance.ford"})
+        share = dict(zip(names, weights))
+        self.assertGreater(share["vehicle.lincoln.mkz"], share["vehicle.yamaha.yzf"])
+        self.assertTrue(all(width > roam.WIDEST_VEHICLE_M for width in roam.TOO_WIDE.values()))
+
+    def test_the_legacy_city_draws_every_model_alike(self):
+        models, weights = city(roam.LEGACY)._fleet(self.LIBRARY)
+        self.assertEqual(len(models), 6)
+        self.assertIsNone(weights)
+
+    def test_the_legacy_preset_minds_nothing(self):
+        for key in ("walkers_on_pavement", "keep_walking", "yield_to_walkers", "walkers_look", "merge_at_closures"):
+            self.assertFalse(roam.LEGACY[key])
+            self.assertTrue(roam.CITY[key])
+        self.assertEqual(roam.CITY["cross_factor"], 0.0)
+        self.assertEqual(roam.PRESETS[roam.DEFAULT_PRESET], roam.CITY)
+
+
+class Geometry(unittest.TestCase):
+    def test_crossings_are_read_as_closed_polygons(self):
+        square = [(0, 0), (4, 0), (4, 3), (0, 3), (0, 0)]
+        other = [(10, 0), (12, 0), (12, 2), (10, 0)]
+        points = [SimpleNamespace(x=float(x), y=float(y)) for x, y in square + other]
+        polygons = roam.crossing_polygons(SimpleNamespace(get_crosswalks=lambda: points))
+        self.assertEqual(len(polygons), 2)
+        self.assertEqual(len(polygons[0]), 4)
+        self.assertTrue(roam._inside(polygons[0], 2.0, 1.5))
+        self.assertFalse(roam._inside(polygons[0], 5.0, 1.5))
+        self.assertFalse(roam._inside(polygons[1], 10.5, 1.5))
+
+    def test_a_point_is_placed_along_and_off_a_path(self):
+        path = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]])
+        along, off = roam.City._along(path, 4.0, 1.5)
+        self.assertAlmostEqual(along, 4.0)
+        self.assertAlmostEqual(off, 1.5)
+        along, off = roam.City._along(path, 11.0, 6.0)      # round the corner of a turning path
+        self.assertAlmostEqual(along, 16.0)
+        self.assertAlmostEqual(off, 1.0)
+
+    def test_a_vehicle_is_on_a_closed_lane_only_near_its_centre_line(self):
+        line = np.array([[0.0, -float(b), float(b)] for b in range(0, 62, 2)])
+        self.assertEqual(roam.City._on_line(line, 0.3, -20.0), 20.0)
+        self.assertIsNone(roam.City._on_line(line, 3.5, -20.0))        # the lane beside
+        self.assertIsNone(roam.City._on_line(None, 0.0, 0.0))
+
+    def test_a_pedestrian_is_danger_only_to_a_vehicle_that_could_not_stop(self):
+        def car(x, speed):
+            return (None, x, 0.0, 0.0, speed, 2.4, 0.9)
+        self.assertTrue(roam.City._danger([car(-12.0, 8.0)], 0.0, 0.5))            # 12 m off at 8 m/s
+        self.assertFalse(roam.City._danger([car(-40.0, 3.0)], 0.0, 0.5))           # far and slow
+        self.assertFalse(roam.City._danger([car(10.0, 8.0)], 0.0, 0.5))            # already past
+        self.assertFalse(roam.City._danger([car(-12.0, 0.0)], 0.0, 0.5))           # standing
+
+
+class Audit(unittest.TestCase):
+    def test_the_stand_in_is_told_the_route_s_own_turn_at_each_junction(self):
+        from ado.brain import world_audit
+
+        def wp(yaw, junction):
+            return SimpleNamespace(is_junction=junction, transform=SimpleNamespace(rotation=SimpleNamespace(yaw=yaw)))
+        route = ([wp(0.0, False)] * 3 + [wp(45.0, True)] * 2 + [wp(90.0, False)] * 3       # a right turn
+                 + [wp(90.0, True)] * 2 + [wp(92.0, False)] * 2                           # straight on
+                 + [wp(170.0, True)] + [wp(-2.0, False)])                                 # a left turn (wrapping)
+        self.assertEqual(world_audit.route_turns(route), ["Right", "Straight", "Left"])
+
+    def test_contacts_are_counted_once_per_pair_per_scrape(self):
+        from ado.brain import world_audit
+        heard = world_audit.Contacts.__new__(world_audit.Contacts)
+        heard.queue, heard.last = [(1, 10, 20, "vehicle.a", 5.0), (1, 20, 10, "vehicle.b", 5.0)], {}
+        self.assertEqual(len(heard.take(0.0)), 1)
+        heard.queue = [(2, 10, 20, "vehicle.a", 5.0)]
+        self.assertEqual(len(heard.take(1.0)), 0)          # the same scrape
+        heard.queue = [(3, 10, 20, "vehicle.a", 5.0)]
+        self.assertEqual(len(heard.take(5.0)), 1)          # a new contact
+
+
+if __name__ == "__main__":
+    unittest.main()
