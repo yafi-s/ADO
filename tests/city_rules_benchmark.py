@@ -98,6 +98,9 @@ class Actor:
     def is_at_traffic_light(self):
         return self._read("actor.is_at_traffic_light", self.red)
 
+    def get_traffic_light(self):
+        return self._read("actor.get_traffic_light", None)
+
     def get_traffic_light_state(self):
         return self._read("actor.get_traffic_light_state", carla.TrafficLightState.Red)
 

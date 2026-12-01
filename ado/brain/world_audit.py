@@ -17,6 +17,7 @@ was one of the two. Counts are given per simulated hour.
 So that a quiet city cannot pass for a safe one, the audit also measures how alive it is: vehicles moving and
 standing, the mean speed of traffic, vehicles standing more than 60 s away from a red light (gridlock),
 pedestrians walking, and pedestrians stepping into the carriageway, at a crossing or mid-block.
+City traffic entering junctions on red is measured after contact warm-up, with rates per measured hour.
 
 `--soak` tries to place lane hazards from the start, waiting for a clear footprint until the stand-in is within
 45 m of the site. It leaves placed hazards standing for the rest of the run. The jaywalker crosses again every 45 s.
@@ -212,6 +213,8 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         fallen = set() if city is None or city.rules["fleet"] == "all" else None
         stopped_at, stops, next_stop = None, [], STOP_FIRST_S
         ended = {}
+        red_entries = getattr(city, "red_entries", None)
+        red_entry_start = red_entry_end = red_entry_ticks = 0
         for tick in range(ticks):
             world.tick()
             now = world.get_snapshot().timestamp.elapsed_seconds - began
@@ -276,6 +279,12 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
                 except getattr(roam, "KerbRecoveryError", ()) as error:
                     ended = dict(outcome="city safety fault", error=str(error))
                     break
+                if red_entries is not None:
+                    red_entry_end = len(red_entries)
+                    if tick < WARMUP_TICKS:
+                        red_entry_start = red_entry_end
+                    else:
+                        red_entry_ticks += 1
             # The placed walker remains visible to City while waiting; its staged encounter starts at step-off.
             scored_hazards = [h for h in staged if h.kind != "jaywalker" or not hasattr(h, "jaywalk_result")
                               or h.triggered is not None]
@@ -371,6 +380,14 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
             record_extra["fallen_two_wheelers"] = len(fallen)
         record = _record(city, seed, minutes, soak, preset, counts, duration, incidents, samples, stuck, stuck_seconds,
                          lane_stats, crossing_events, hero_track, staged, finish, station)
+        if red_entries is not None:
+            entries = red_entries[red_entry_start:red_entry_end]
+            count = len(entries)
+            observed_s = red_entry_ticks * dt
+            record["red_entries"] = entries
+            record["red_entries_observed_s"] = observed_s
+            record["counts"]["red_entries"] = count
+            record["per_hour"]["red_entries"] = round(count * 3600.0 / observed_s, 2) if observed_s else None
         record.update(record_extra)
         return record
     finally:
@@ -636,9 +653,11 @@ def run(args):
 
 def line(record):
     r, life = record["per_hour"], record["life"]
+    red_rate = r.get("red_entries")
+    red = f" red entries {red_rate:4.1f}" if red_rate is not None else ""
     return (f"seed {record['seed']:3d}{' soak' if record['soak'] else ''} {record['preset']}: per hour ped {r['vehicle_pedestrian']:5.1f} "
             f"veh {r['vehicle_vehicle']:5.1f} hero-by-traffic {r['hero_struck_by_traffic']:4.1f} prop {r['vehicle_prop']:4.1f} "
-            f"staged-hit {r['staged_hit_by_traffic']:4.1f} | moving {life['vehicles_moving']}/{life['vehicles_listed']} "
+            f"staged-hit {r['staged_hit_by_traffic']:4.1f}{red} | moving {life['vehicles_moving']}/{life['vehicles_listed']} "
             f"{life['mean_traffic_kmh']} km/h, gridlock {life['gridlocked_unstaged']}, walking {life['walkers_walking']}")
 
 
@@ -646,20 +665,26 @@ def table(folder, pattern="seed-*.json"):
     """A markdown table over the runs in a folder, and the totals."""
     records = [json.loads(p.read_text(encoding="utf8")) for p in sorted(folder.glob(pattern))]
     head = ("| run | sim min | ped/h | ped struck by moving/h | veh-veh/h | hero struck by traffic/h | hero all/h | prop/h | "
-            "staged hit by traffic | moving/listed | traffic km/h | moving km/h | gridlocked (unstaged) | walking | "
-            "road entries/h (crossing, junction, mid-block) |")
+            "parked/h | staged hit by traffic | moving/listed | traffic km/h | moving km/h | gridlocked (unstaged) | walking | "
+            "road entries/h (crossing, junction, mid-block) | red entries/h |")
     rows = [head, "|" + "---|" * (head.count("|") - 1)]
     total = Counter()
     seconds = 0.0
+    red_count, red_seconds = 0, 0.0
     for rec in records:
         r, life, c = rec["per_hour"], rec["life"], rec["counts"]
         entries = life["road_entries_per_hour"]
+        red_rate = r.get("red_entries")
+        if red_rate is not None:
+            red_count += c["red_entries"]
+            red_seconds += rec["red_entries_observed_s"]
         rows.append(f"| {rec['seed']}{' soak' if rec['soak'] else ''} {rec['preset']} | {rec['simulated_s'] / 60:.0f} | "
                     f"{r['vehicle_pedestrian']} | {r['vehicle_pedestrian_struck_moving']} | {r['vehicle_vehicle']} | "
                     f"{r['hero_struck_by_traffic']} | {r['hero_contacts_all']} | {r['vehicle_prop']} | {r.get('vehicle_parked')} | "
                     f"{sum(c['staged_hits'].values())} {dict(c['staged_hits']) or ''} | {life['vehicles_moving']}/{life['vehicles_listed']} | "
                     f"{life['mean_traffic_kmh']} | {life['mean_moving_traffic_kmh']} | {life['gridlocked_vehicles']} ({life['gridlocked_unstaged']}) | "
-                    f"{life['walkers_walking']} | {entries.get('crossing', 0)}, {entries.get('junction', 0)}, {entries.get('mid-block', 0)} |")
+                    f"{life['walkers_walking']} | {entries.get('crossing', 0)}, {entries.get('junction', 0)}, "
+                    f"{entries.get('mid-block', 0)} | {'–' if red_rate is None else red_rate} |")
         seconds += rec["simulated_s"]
         for key in ("vehicle_pedestrian", "vehicle_vehicle", "hero_vehicle", "hero_struck_by_traffic", "vehicle_prop",
                     "vehicle_parked"):
@@ -669,13 +694,17 @@ def table(folder, pattern="seed-*.json"):
         total["staged"] += sum(c["staged_hits"].values())
         total["gridlocked_unstaged"] += life["gridlocked_unstaged"]
     if records:
+        red_rate = round(red_count * 3600.0 / red_seconds, 2) if red_seconds else "–"
         rows.append(f"| **all {len(records)}** | {seconds / 60:.0f} | {per_hour(total['vehicle_pedestrian'], seconds)} | "
                     f"{per_hour(total['ped_moving'], seconds)} | {per_hour(total['vehicle_vehicle'], seconds)} | "
                     f"{per_hour(total['hero_struck_by_traffic'], seconds)} | {per_hour(total['hero_vehicle'], seconds)} (veh) | "
-                    f"{per_hour(total['vehicle_prop'], seconds)} | {per_hour(total['vehicle_parked'], seconds)} | {total['staged']} | | | | {total['gridlocked_unstaged']} | | |")
+                    f"{per_hour(total['vehicle_prop'], seconds)} | {per_hour(total['vehicle_parked'], seconds)} | "
+                    f"{total['staged']} | | | | {total['gridlocked_unstaged']} | | | {red_rate} |")
         rows.append("")
         rows.append(f"Counts over {seconds / 3600:.2f} simulated hours: " + ", ".join(f"{k} {v}" for k, v in sorted(total.items())) +
                     f". A count of zero bounds the rate below {3.0 * 3600 / max(seconds, 1):.1f} per hour (95%).")
+        if red_seconds:
+            rows.append(f"Red entry count was {red_count} over {red_seconds:.1f} measured simulated seconds.")
     return "\n".join(rows)
 
 

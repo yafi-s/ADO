@@ -163,16 +163,19 @@ class Vehicle:
     def is_at_traffic_light(self):
         return self.red
 
+    def get_traffic_light(self):
+        return None
+
     def get_traffic_light_state(self):
         return roam._carla().TrafficLightState.Red if self.red else None
 
 
-def make_city(engine, road_map, vehicles, seed, overrides=None):
+def make_city(engine, road_map, vehicles, seed, overrides=None, *, preset=roam.CITY):
     from tests.city_rules_benchmark import TrafficManager, World
     commands = []
     world = World(road_map, reads=None)
     world.actors = {v.id: v for v in vehicles}
-    rules = dict(roam.CITY, rules_engine=engine, **(overrides or {}))
+    rules = dict(preset, rules_engine=engine, **(overrides or {}))
     city = roam.City(world, TrafficManager(commands, profiler=None), random.Random(seed), seed, rules)
     assert (city._native is not None) == (engine == "native")
     city.vehicles = list(vehicles)
@@ -200,6 +203,178 @@ def fixed_gap(engine, road_map, scene, coming):
 def waypoint_pose(wp):
     at, yaw = wp.transform.location, wp.transform.rotation.yaw
     return at.x, at.y, yaw
+
+
+class LightReplay:
+    """City.step with real Town10 waypoints and boxes; actors expose the recorded light association locally."""
+
+    def __init__(self, test, road, engine, preset=roam.CITY):
+        from tests.city_rules_benchmark import Actor
+        self.test, self.carla = test, roam._carla()
+        self.stop = road.get_waypoint(self.carla.Location(77.68, 24.90))
+        test.assertEqual((self.stop.road_id, self.stop.lane_id), (21, -1))
+        self.lamp = self.light(11, self.stop)
+        self.car = Actor(778, "vehicle.ambulance.ford", [], reads=None)
+        # The trace gives the physical front 3.18 m ahead of the origin. Its split between
+        # half length and box offset was not logged. Exercise a nonzero offset with this same front.
+        self.car.bounding_box = self.carla.BoundingBox(self.carla.Location(x=0.23, z=1.0),
+                                                      self.carla.Vector3D(2.95, 1.0, 1.0))
+        self.pose(76.57, 24.90, 1.18)
+        self.city, self.commands = make_city(engine, road, [self.car], 22, dict(
+            yield_to_walkers=False, walkers_look=False, merge_at_closures=False,
+            keep_walking=False, curve_speed=False, keep_clear=False, gap_acceptance=False), preset=preset)
+        self.city.pace[self.car.id] = 13.0   # observable restoration of this car's own cruising pace
+
+    def light(self, ident, stop):
+        # Put a parallel lane's stop first, upstream enough to give the opposite clearance decision.
+        wrong, = stop.get_right_lane().previous(8.0)
+        return SimpleNamespace(id=ident, is_alive=True, get_stop_waypoints=lambda: [wrong, stop],
+                               get_state=Mock(return_value=self.carla.TrafficLightState.Red))
+
+    @staticmethod
+    def associate(car, lamp):
+        car.is_at_traffic_light = lambda: lamp is not None
+        car.get_traffic_light = lambda: lamp
+        car.get_traffic_light_state = lambda: lamp.get_state() if lamp is not None else None
+
+    def pose(self, x, y, speed):
+        rotation = self.carla.Rotation(yaw=0.1)
+        self.car.transform = self.carla.Transform(self.carla.Location(x, y), rotation)
+        self.car.velocity = rotation.get_forward_vector() * speed
+
+    def tick(self, now, lamp=None, hero=None):
+        self.associate(self.car, lamp)
+        self.commands.clear()
+        self.city.step(now, hero=hero)
+        self.test.assertEqual(self.city.stats.get("lost_commands", 0), 0)
+        return list(self.commands)
+
+
+def seed22_light(test, road, engine, entry_phase):
+    replay = LightReplay(test, road, engine)
+    # Prescribed positions and speeds at 10 Hz from 66.8 to 70.2. The original ambulance
+    # followed this trajectory without a City hold. Positions stay fixed across both command replays.
+    track = [(74.29, 5.23), (74.79, 4.83), (75.24, 4.21), (75.62, 3.60), (75.95, 2.99),
+             (76.21, 2.38), (76.42, 1.78), (76.57, 1.18), (76.65, .59), (76.71, .59),
+             (76.77, .62), (76.84, .68), (76.91, .79), (77.00, .97), (77.11, 1.14),
+             (77.23, 1.31), (77.37, 1.49), (77.53, 1.66), (77.71, 1.83), (77.90, 2.00),
+             (78.11, 2.18), (78.34, 2.35), (78.58, 2.52), (78.84, 2.70), (79.13, 2.91),
+             (79.43, 3.16), (79.76, 3.45), (80.13, 3.77), (80.52, 4.14), (80.95, 4.41),
+             (81.39, 4.40), (81.83, 4.30), (82.25, 4.28), (82.68, 4.20), (83.10, 4.21)]
+    result = []
+    for tenth, (x, speed) in enumerate(track, start=668):
+        y = 24.89 if tenth == 668 else 24.90 if tenth <= 694 else 24.91
+        replay.pose(x, y, speed)
+        # The logged red entry is the origin's first outside-to-inside junction transition.
+        wp = road.get_waypoint(replay.car.get_location())
+        test.assertEqual(wp.is_junction, tenth == 702)
+        if tenth == 702:
+            replay.lamp.get_state.return_value = getattr(replay.carla.TrafficLightState, entry_phase)
+        commands = replay.tick(tenth / 10, replay.lamp if tenth <= 675 else None)
+        expected = []
+        if tenth == 676:
+            expected = [("set_desired_speed", 778, 0.0)]
+        elif tenth == 694:    # logged nose goes from +4.93 m to +5.26 m
+            expected = [("vehicle_percentage_speed_difference", 778, 13.0)]
+        test.assertEqual(commands, expected, (engine, tenth))
+        reason = replay.city.why.get(778)
+        test.assertEqual(reason, "traffic light 11" if 676 <= tenth < 694 else None, (engine, tenth))
+        test.assertEqual(len(replay.city.red_entries), int(tenth == 702 and entry_phase == "Red"))
+        result.append((commands, reason))
+    test.assertEqual(replay.tick(70.3), [])
+    expected = [dict(t=70.2, vehicle_id=778, vehicle_type="vehicle.ambulance.ford",
+                     vehicle_mps=4.21, light_id=11)] if entry_phase == "Red" else []
+    test.assertEqual(replay.city.red_entries, expected)  # no repeat inside the junction
+    return result, replay.city.red_entries.copy()
+
+
+def light_associations(test, road, engine):
+    from tests.city_rules_benchmark import Actor
+    replay = LightReplay(test, road, engine)
+    carla = replay.carla
+    other = Actor(779, "vehicle.test", [], reads=None)
+    other.transform = replay.car.get_transform()
+    second_lamp = replay.light(12, replay.stop)
+    replay.associate(other, second_lamp)
+    hero = Actor(780, "vehicle.test", [], reads=None)
+    hero.transform = replay.car.get_transform()
+    hero.get_traffic_light = hero.is_at_traffic_light = Mock(side_effect=AssertionError("read light from hero"))
+    replay.city.vehicles.append(other)
+    replay.city.world.actors.update({other.id: other, hero.id: hero})
+    replay.city.pace[other.id] = 7.0
+    result = []
+
+    def tick(now, lamp, expected):
+        commands = replay.tick(now, lamp, hero=hero)
+        test.assertEqual(commands, expected, (engine, now))
+        test.assertNotIn(hero.id, replay.city.why)
+        result.append((commands, dict(replay.city.why)))
+
+    red, yellow, green = (carla.TrafficLightState.Red, carla.TrafficLightState.Yellow, carla.TrafficLightState.Green)
+    # Acquire from far enough back that the adjacent lane's upstream stop is closer.
+    replay.pose(70.0, 24.88, 0.0)
+    tick(1.0, replay.lamp, [])
+    replay.pose(76.65, 24.90, 0.0)
+    replay.associate(other, None)
+    second_lamp.get_state.return_value = yellow
+    tick(1.1, None, [("set_desired_speed", 778, 0.0), ("set_desired_speed", 779, 0.0)])
+    replay.lamp.get_state.return_value = green
+    tick(1.2, None, [("vehicle_percentage_speed_difference", 778, 13.0)])
+    test.assertEqual(replay.city.why[779], "traffic light 12")
+    # A new association replaces 779's yellow light. TM takes over on the association tick.
+    replay.lamp.get_state.return_value = red
+    replay.pose(80.52, 24.91, 0.0)
+    replay.associate(other, replay.lamp)
+    tick(1.3, None, [("vehicle_percentage_speed_difference", 779, 7.0)])
+    second_lamp.get_state.return_value = green
+    replay.associate(other, None)
+    replay.pose(83.10, 24.91, 4.21)  # 778 last saw green before the light returned to red
+    tick(1.4, None, [("set_desired_speed", 779, 0.0)])
+    test.assertEqual(replay.city.red_entries, [])
+    replay.lamp.get_state.return_value = green
+    tick(1.5, None, [("vehicle_percentage_speed_difference", 779, 7.0)])
+    return result
+
+
+def stationary_light(test, road, engine):
+    replay = LightReplay(test, road, engine)
+    # At the 67.6 association loss the original nose was +2.15 m. Stop after
+    # another 25 cm in this fixture to exercise a stationary car at +2.40 m.
+    test.assertEqual(replay.tick(67.5, replay.lamp), [])
+    replay.pose(76.65, 24.90, 0.59)
+    hold = [("set_desired_speed", 778, 0.0)]
+    release = [("vehicle_percentage_speed_difference", 778, 13.0)]
+    test.assertEqual(replay.tick(67.6), hold)
+    replay.pose(76.90, 24.90, 0.0)
+    for now in (68.0, 70.2, 73.8):
+        test.assertEqual(replay.tick(now), [])
+        test.assertEqual(replay.city.why.get(778), "traffic light 11")
+    replay.lamp.get_state.return_value = replay.carla.TrafficLightState.Green   # first green sample for light 11
+    test.assertEqual(replay.tick(73.9), release)
+    test.assertEqual(replay.city.red_entries, [])
+
+    # A separate red cycle lasts longer than the memory. Losing the association never renews it.
+    replay.lamp.get_state.return_value = replay.carla.TrafficLightState.Red
+    test.assertEqual(replay.tick(80.0, replay.lamp), [])
+    test.assertEqual(replay.tick(80.1), hold)
+    test.assertEqual(replay.tick(199.9), [])
+    test.assertEqual(replay.city.why.get(778), "traffic light 11")
+    test.assertEqual(replay.tick(200.0), release)
+    test.assertNotIn(778, replay.city.why)
+    replay.pose(83.10, 24.91, 4.21)
+    test.assertEqual(replay.tick(200.1), [])
+    test.assertEqual(replay.city.red_entries, [])
+
+    # Bracket 5 m tightly enough that dropping the box's +0.23 m offset gives
+    # the wrong answer. The lane direction and physical front determine the crossing.
+    replay.pose(76.57, 24.90, 0.0)
+    test.assertEqual(replay.tick(210.0, replay.lamp), [])
+    replay.pose(79.48, 24.90, 0.0)
+    test.assertEqual(replay.tick(210.1), hold)
+    replay.pose(79.52, 24.90, 0.0)
+    test.assertEqual(replay.tick(210.2), release)
+    replay.pose(76.90, 24.90, 0.0)
+    test.assertEqual(replay.tick(210.3), [])  # reversing behind the cutoff cannot re-arm a cleared stop
 
 
 def stop_corner_clearance(car, path, stop, edge):
@@ -858,6 +1033,15 @@ class CityNativeParity(unittest.TestCase):
         cls.road = load_map(path)
         cls.fixed = fixed_scenes(cls.road)
         cls.closure_sites = closure_sites(cls.road)
+
+    def test_remembered_light_commands_and_release_ticks(self):
+        for phase in ("Red", "Yellow"):
+            with self.subTest(phase=phase), patch.object(roam.sim, "STOP_AT_JUNCTION", True):
+                expected = seed22_light(self, self.road, "python", phase)
+                self.assertEqual(seed22_light(self, self.road, "native", phase), expected)
+        expected = light_associations(self, self.road, "python")
+        self.assertEqual(light_associations(self, self.road, "native"), expected)
+        stationary_light(self, self.road, "native")
 
     def test_every_fixed_mapbar_placement(self):
         counts = {}

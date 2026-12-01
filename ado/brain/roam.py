@@ -30,6 +30,7 @@ import random
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
@@ -137,6 +138,7 @@ SLOW_SET_DOWN_M = 150.0         # the slow van is set down this far ahead of the
 SLOW_LEAD_KMH = 18.0            # a delivery van or street sweeper's pace
 JAY_KERB_EXTENSION_M, JAY_CLEARANCE_M, JAY_MOVING_MPS = 2.0, 3.0, 0.5
 JAY_OCCUPIED_M, JAY_STEP_CLEARANCE_M = 0.5, 0.4
+JAY_DEPART_LOOK_S, JAY_WALK_LOOK_S, JAY_TRAFFIC_CLEAR_M = 4.0, 1.0, 1.0
 SET_DOWN_CLEAR_M, SET_DOWN_LOOK_S = 1.0, 3.0
 # Fallback half-spans about the actor origin when no live copy supplies its blueprint's box.
 # These include the recorded Sprinter's (-0.011, 0.004) m and the Mini's (-0.034, 0) m box offsets.
@@ -199,17 +201,19 @@ def _footprint_on_segment(vehicle, segment):
     return bool(np.all((body.max(axis=0) >= crossing.min(axis=0)) & (crossing.max(axis=0) >= body.min(axis=0))))
 
 
-def _footprints_close(spot, body, travel):
-    """True if the observed box, translated anywhere along travel, comes within 1 m of the spot."""
+def _footprint_gap(spot, body, travel):
+    """Plan-view distance from a finite segment or box to the convex sweep of a translated box."""
     swept = np.vstack((body, body + travel)) if np.any(travel) else body
     # The swept footprint is the convex hull of the start and end corners. A closest pair lies
     # across a face normal or between two vertices. Project onto both kinds of axis so the
     # metre is measured around corners as well as across faces.
-    edges = np.vstack((spot[[1, 2, 4]] - spot[0], body[[1, 2, 4]] - body[0], travel))
+    spot_edges = spot[1:] - spot[0] if len(spot) == 2 else spot[[1, 2, 4]] - spot[0]
+    edges = np.vstack((spot_edges, body[[1, 2, 4]] - body[0], travel))
     axes = np.vstack((_side(edges), (spot[:, None] - swept).reshape(-1, 2)))
     a, b = spot @ axes.T, swept @ axes.T
     gap = np.maximum(a.min(axis=0) - b.max(axis=0), b.min(axis=0) - a.max(axis=0))
-    return bool(np.all(gap <= SET_DOWN_CLEAR_M * np.linalg.norm(axes, axis=1) + 1e-9))
+    length = np.linalg.norm(axes, axis=1)
+    return max(0.0, np.divide(gap, length, out=np.zeros_like(length), where=length > 0.0).max())
 
 
 def hazard_sites(wps, rng, count, kinds=HAZARDS, first=120.0, spacing=110.0):
@@ -368,26 +372,38 @@ class Hazard:
             lane = lane.get_right_lane() if lane.lane_id * self.wp.lane_id < 0 else lane.get_left_lane()
         return edge, None
 
-    def _jay_blocked(self, vehicles, line, *, departing=False, ego=None):
+    def _jay_blocked(self, vehicles, line, *, ego, step=None):
+        departing = step is None
+        horizon = JAY_DEPART_LOOK_S if departing else JAY_WALK_LOOK_S
         midpoint = (line[0] + line[1]) * 0.5
-        reach = math.dist(line[0], midpoint) + (JAY_CLEARANCE_M if departing else JAY_STEP_CLEARANCE_M)
+        reach = math.dist(line[0], midpoint) + (JAY_CLEARANCE_M if departing else JAY_TRAFFIC_CLEAR_M)
         for vehicle in _live_actors(vehicles):
             if departing and vehicle.id == ego:
                 continue
             try:
                 pose, box = vehicle.get_transform(), vehicle.bounding_box
-                at = pose.location
-                # Either rotation preserves this bound, including a box offset from the vehicle origin.
-                if math.dist(midpoint, (at.x, at.y, at.z)) > reach + box.location.length() + box.extent.length():
+                if vehicle.id == ego:
+                    if _box_near_segment(vehicle, step, JAY_STEP_CLEARANCE_M, pose=pose):
+                        return True
                     continue
-                clearance = JAY_STEP_CLEARANCE_M
+                at, v = pose.location, vehicle.get_velocity()
+                radius = box.location.length() + box.extent.length()
+                speed = math.hypot(v.x, v.y, v.z)
+                if math.dist(midpoint, (at.x, at.y, at.z)) > reach + radius + speed * horizon:
+                    continue
                 if departing:
-                    v = vehicle.get_velocity()
-                    if math.hypot(v.x, v.y, v.z) > JAY_MOVING_MPS:
-                        clearance = JAY_CLEARANCE_M
-                    else:
-                        clearance = JAY_OCCUPIED_M
-                if _box_near_segment(vehicle, line, clearance, pose=pose):
+                    clearance = JAY_CLEARANCE_M if speed > JAY_MOVING_MPS else JAY_OCCUPIED_M
+                    if _box_near_segment(vehicle, line, clearance, pose=pose):
+                        return True
+                travel = np.array((v.x, v.y, v.z)) * horizon
+                body = np.array([(p.x, p.y, p.z) for p in box.get_world_vertices(pose)])
+                # Separate road levels using the full vertical range of the translated box.
+                low, high = body[:, 2].min() + min(0., travel[2]), body[:, 2].max() + max(0., travel[2])
+                dz = max(0., low - line[:, 2].max(), line[:, 2].min() - high)
+                if dz > JAY_TRAFFIC_CLEAR_M:
+                    continue
+                gap = _footprint_gap(line[:, :2], body[:, :2], travel[:2])
+                if math.hypot(gap, dz) <= JAY_TRAFFIC_CLEAR_M:
                     return True
             except RuntimeError as error:
                 if not _destroyed_actor_error(error):
@@ -400,7 +416,7 @@ class Hazard:
         at = self.actors[0].get_location()
         normal = np.array((-self.across[1], self.across[0]))
         line[:, :2] += normal * ((np.array((at.x, at.y)) - line[0, :2]) @ normal) / (normal @ normal)
-        blocked = self._jay_blocked(vehicles, line, departing=True, ego=ego)
+        blocked = self._jay_blocked(vehicles, line, ego=ego)
         if not blocked and self._gate_wait is None:
             return True                         # the usual trigger, on exactly the usual tick
         if self._gate_wait is None:
@@ -476,7 +492,7 @@ class Hazard:
                         continue
                     if body is None:
                         body = np.array([(p.x, p.y) for p in box.get_world_vertices(pose)])
-                    if _footprints_close(site, body, (dx, dy)):
+                    if _footprint_gap(site, body, (dx, dy)) <= SET_DOWN_CLEAR_M + 1e-9:
                         return False
             except RuntimeError as error:
                 if not _destroyed_actor_error(error):
@@ -639,18 +655,31 @@ class Hazard:
                 self.slowest, self.stopped_s = float("inf"), 0.0
                 return
             if self.triggered is not None and self.walked < self.cross + onward + back:
-                sign = 1.0 if self.walked < self.cross + onward else -1.0
+                turn = self.cross + onward
+                sign = 1.0 if self.walked < turn else -1.0
                 direction = carla.Vector3D(sign * self.across[0], sign * self.across[1], 0.0)
                 pace = 1.5
+                stride = pace * dt
                 at = walker.get_location()
                 start = np.array((at.x, at.y, at.z))
-                end = start + pace * dt * np.array((direction.x, direction.y, direction.z))
-                if self._jay_blocked(vehicles, np.stack((start, end))):
+                axis = np.array((direction.x, direction.y, direction.z))
+                step = np.stack((start, start + stride * axis))
+                ahead_m = pace * JAY_WALK_LOOK_S
+                # The walker finishes each leg at its normal pace, on the first tick past its end.
+                leg_end = turn if sign > 0.0 else turn + back
+                far = min(ahead_m, math.ceil((leg_end - self.walked) / stride) * stride)
+                # Both legs are collinear. Include any return past the present point within the horizon.
+                returning = 0.0
+                if sign > 0.0 and back and far < ahead_m:
+                    to_finish = math.ceil((turn + back - self.walked) / stride) * stride
+                    returning = min(ahead_m, to_finish) - far
+                near = min(0., far - returning)
+                line = start + np.outer((near, far), axis)
+                if self._jay_blocked(vehicles, line, ego=ego, step=step):
                     pace = 0.0
+                    self.walk_held_s += dt
                 walker.apply_control(carla.WalkerControl(direction, pace, False))
                 self.walked += pace * dt
-                if pace == 0.0:
-                    self.walk_held_s += dt
             elif self.triggered is not None:
                 walker.apply_control(carla.WalkerControl(carla.Vector3D(), 0.0, False))
         poses = [actor.get_transform() for actor in _live_actors(self.actors)]
@@ -723,14 +752,15 @@ TOO_WIDE = {"vehicle.fuso.mitsubishi": 3.16, "vehicle.carlacola.actors": 2.91, "
 MIX = dict(car=1.0, van=1.5, truck=0.8, bus=0.8, motorcycle=0.35, bicycle=0.25)
 LEGACY = dict(name="legacy", fleet="all", rules_engine="python", follow_m=2.0, speed_spread=(-15.0, 20.0), cross_factor=0.05,
               auto_lane_change=None, wide_turns=None, walkers_on_pavement=False, keep_walking=False,
-              yield_to_walkers=False, walkers_look=False, merge_at_closures=False, clear_parked=False, curve_speed=False)
+              yield_to_walkers=False, walkers_look=False, merge_at_closures=False, clear_parked=False, curve_speed=False,
+              remember_lights=False)
 # The Traffic Manager's own lane changes are off: they check too little before they swing over. Over the audits they
 # were the cause of most traffic-on-traffic contacts left (round 2, seeds 1-6, 1 h each: 1 contact with them on,
 # 0 with them off, at the same gridlock and 0.5 km/h less mean speed). Merges out of a closed lane are still made.
 CITY = dict(name="city", fleet="city", rules_engine="python", follow_m=2.5, speed_spread=(-10.0, 15.0), cross_factor=0.0,
             auto_lane_change=False, wide_turns=None, walkers_on_pavement=True, keep_walking=True,
             yield_to_walkers=True, walkers_look=True, merge_at_closures=True, clear_parked=True, curve_speed=True,
-            keep_clear=True, gap_acceptance=True)
+            keep_clear=True, gap_acceptance=True, remember_lights=True)
 # The same city with the Traffic Manager's own lane changes off (merges at a closure are still made): for the
 # audit to weigh, since its lane changes check too little before they swing over.
 CALM = dict(CITY, name="city-calm", auto_lane_change=False)      # the default since round 2; kept by name
@@ -741,7 +771,8 @@ LARGE = dict(CITY, name="city-large", oversize=0.4)
 OVERSIZE_PACE = 20.0            # % under the limit at least, for an oversize vehicle
 PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-12-01 x"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-12-01 y"   # changes with the city's behaviour; the world audit records it
+LIGHT_CLEAR_M, LIGHT_MEMORY_S = 5.0, 120.0
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
 CROSSING_SHORT_M = 3.0          # planned box-to-paint clearance, including a metre for stopping late
@@ -1017,6 +1048,131 @@ class KerbRecoveryError(Exception):
     """The simulator could not remove a physically blocking walker by the safety deadline."""
 
 
+@dataclass
+class _ReadLight:
+    light: object
+    seen: float
+    stop: object = None
+    lane_key: tuple | None = None
+    cleared: bool = False
+    awaiting_entry: bool | None = None   # None until we have seen a mapped approach or junction
+
+
+class _CityLights:
+    """Keep the last associated signal through the short gap between its trigger and the junction."""
+
+    def __init__(self, road_map):
+        self.map = road_map
+        self.reads, self.stops, self.previous_poses = {}, {}, {}
+        self.unavailable_stops = set()
+        self.entries = []
+
+    def _stop(self, light, lane_key, pose, previous):
+        stops = self.stops.get(light.id)
+        if stops is None:
+            if light.id in self.unavailable_stops:
+                return previous
+            try:
+                stops = light.get_stop_waypoints()
+            except RuntimeError:
+                stops = ()
+            if not stops:
+                self.unavailable_stops.add(light.id)  # retry next tick, once per signal
+                return previous
+            self.stops[light.id] = stops
+        options = [wp for wp in stops if (wp.road_id, wp.lane_id) == lane_key]
+        if not options:
+            if previous is not None:
+                return previous                     # a connector past the stop can have another road ID
+            options = [wp for wp in stops if abs(
+                (wp.transform.rotation.yaw - pose.rotation.yaw + 180.0) % 360.0 - 180.0) < 90.0]
+        if options:
+            # Use the light's actual stop line. The planner display can move its own stop target.
+            return min(options, key=lambda wp: wp.transform.location.distance(pose.location)).transform
+        return None
+
+    def _entered(self, read, lane, associated, previous_pose):
+        if lane is None:
+            return False
+        if not lane.is_junction:
+            if associated or read.awaiting_entry is None:
+                read.awaiting_entry = True
+            return False
+        outside = read.awaiting_entry
+        read.awaiting_entry = False                 # consume the first entry for this approach
+        if outside is None and previous_pose is not None:
+            previous = self.map.get_waypoint(previous_pose.location, project_to_road=False,
+                                             lane_type=_carla().LaneType.Driving)
+            return previous is not None and not previous.is_junction
+        return bool(outside)
+
+    def _hold(self, read, associated, phase, lane, v, pose):
+        if read.cleared and not associated:
+            return False                            # only a new reading can arm a cleared stop
+        key = (lane.road_id, lane.lane_id) if lane is not None else None
+        if not associated and read.lane_key is not None:
+            key = read.lane_key                     # retry missing stop geometry on the last observed approach
+        if read.stop is None or (associated and key is not None and read.lane_key != key):
+            read.stop = self._stop(read.light, key, pose, read.stop)
+            read.lane_key = key
+        if read.stop is None:
+            return False
+        at = read.stop.location
+        fx, fy = _yaw_vectors(read.stop.rotation.yaw)
+        past = max((p.x - at.x) * fx + (p.y - at.y) * fy for p in v.bounding_box.get_world_vertices(pose))
+        read.cleared = past > LIGHT_CLEAR_M
+        states = _carla().TrafficLightState
+        return not associated and past < LIGHT_CLEAR_M and phase in (states.Red, states.Yellow)
+
+    def update(self, cars, poses, lanes, now, hero, control):
+        previous, self.reads = self.reads, {}
+        before, self.previous_poses = self.previous_poses, poses
+        self.unavailable_stops.clear()
+        phases, holds = {}, {}
+        carla = _carla()
+        for v, _, _, _, speed, _, _ in cars:
+            if v.id not in poses or not v.is_alive:
+                continue
+            try:
+                current = v.get_traffic_light()
+                read = previous.get(v.id)
+                if read is not None and now - read.seen >= LIGHT_MEMORY_S:
+                    read = None
+                if current is None and read is None:
+                    continue
+                light = current if current is not None else read.light
+                if not light.is_alive:
+                    continue
+                if light.id not in phases:
+                    phases[light.id] = light.get_state()
+                phase = phases[light.id]
+                if phase == carla.TrafficLightState.Green:
+                    continue
+                pose = poses[v.id]
+                lane = lanes[v.id] if v.id in lanes else self.map.get_waypoint(
+                    pose.location, project_to_road=False, lane_type=carla.LaneType.Driving)
+                if read is None or light.id != read.light.id:
+                    read = _ReadLight(light, now)
+                associated = current is not None
+                if associated:
+                    read.seen = now
+                if self._entered(read, lane, associated, before.get(v.id)):
+                    if phase == carla.TrafficLightState.Red and v.id != hero:
+                        self.entries.append(dict(t=round(now, 2), vehicle_id=v.id, vehicle_type=v.type_id,
+                                                 vehicle_mps=round(speed, 2), light_id=light.id))
+                if control and self._hold(read, associated, phase, lane, v, pose):
+                    holds[v.id] = light.id
+                # Past the control cutoff only the pending junction observation needs this light.
+                if read.cleared and not associated:
+                    read.stop = read.lane_key = None
+                if associated or read.awaiting_entry is not False or (control and not read.cleared):
+                    self.reads[v.id] = read
+            except RuntimeError as error:
+                if not _destroyed_actor_error(error):
+                    raise
+        return holds
+
+
 class City:
     """The Traffic Manager's vehicles and the walkers, placed and then minded tick by tick.
 
@@ -1031,6 +1187,7 @@ class City:
 
     _native = None
     _native_frame = None
+    _lights = None                       # standalone rule probes can construct City without a world
 
     def __init__(self, world, tm, rng, seed, rules=None, *, rules_engine=None):
         self.world, self.tm, self.rng, self.seed = world, tm, rng, seed
@@ -1038,6 +1195,8 @@ class City:
         rules_engine, self._native = _preflight_rules_engine(rules_engine, self.rules)
         self.rules["rules_engine"] = rules_engine
         self.map = world.get_map()
+        self._lights = _CityLights(self.map)
+        self.red_entries = self._lights.entries
         self.vehicles, self.walkers, self.brains, self.pairs = [], [], [], []
         self.pace, self.held, self.last_cmd, self.merging = {}, {}, {}, {}
         self.goal, self.paused, self.trail, self.still = {}, {}, {}, {}
@@ -1286,8 +1445,9 @@ class City:
         self.now = now
         self._paths = {}
         self._hero = None if hero is None else hero.id
-        if not any(rules.get(k) for k in ("yield_to_walkers", "walkers_look", "merge_at_closures", "keep_walking", "curve_speed",
-                                          "keep_clear", "gap_acceptance")):
+        active = any(rules.get(k) for k in ("yield_to_walkers", "walkers_look", "merge_at_closures", "keep_walking",
+                                            "curve_speed", "keep_clear", "gap_acceptance", "remember_lights"))
+        if not active and self._lights is None:
             return
         staged_ids = {actor.id for hazard in staged for actor in _live_actors(hazard.actors)}
         fleet = [v for v in _live_actors(self.vehicles) if v.id not in staged_ids]
@@ -1303,7 +1463,9 @@ class City:
         # Everything on wheels is an obstacle to every rule (the car under test, staged vehicles, vehicles someone
         # else put down); only the City's own traffic is commanded.
         mine = {v.id for v in fleet}
-        everyone = fleet + sorted(_live_actors(self.world.get_actors().filter("vehicle.*")), key=lambda v: v.id)
+        everyone = fleet
+        if active:
+            everyone = fleet + sorted(_live_actors(self.world.get_actors().filter("vehicle.*")), key=lambda v: v.id)
         cars, poses = [], {}
         for v in _live_actors(everyone):
             try:
@@ -1317,16 +1479,20 @@ class City:
             cars.append((v, tf.location.x, tf.location.y, tf.rotation.yaw, math.hypot(vel.x, vel.y),
                          extent.x, extent.y))
         commanded = mine.intersection(row[0].id for row in cars)
+        if not active:
+            self._lights.update(cars, poses, {}, now, self._hero, control=False)
+            return
         want = {}
+        previous_stops = {vid for vid in commanded if self.why.get(vid, "").startswith("traffic light ")}
+        immediate_stops = set()
         self._forget_gone(now)
         people = self._people(staged)
         if self._native is not None:
             self._native_frame = self._native.frame(cars, people, now=now, still=self.still)
-        previous_body_stops = body_changes = ()
         if rules["yield_to_walkers"]:
-            previous_body_stops = self._body_stops
+            previous_stops.update(self._body_stops)
             self._yield(cars, commanded, people, want, poses=poses)
-            body_changes = previous_body_stops | self._body_stops
+            immediate_stops.update(self._body_stops)
         priority = self._crossing_waits(cars, commanded, want, now)
         if rules["walkers_look"] and (people or self.kerb_waits):
             self._look(cars, people, now, priority)
@@ -1337,8 +1503,15 @@ class City:
         if rules.get("keep_clear"):
             self._guard(cars, commanded, staged, want)
         self._out_now = set()
+        lanes = {}
         if rules.get("gap_acceptance"):
-            self._gaps(cars, commanded, want)
+            self._gaps(cars, commanded, want, lane_cache=lanes)
+        if self._lights is not None:
+            holds = self._lights.update(cars, poses, lanes, now, self._hero, rules.get("remember_lights", False))
+            for vid, light_id in holds.items():
+                if want.get(vid, math.inf) > 0.0:
+                    want[vid], self.why[vid] = 0.0, f"traffic light {light_id}"
+                    immediate_stops.add(vid)
         self._nudge(cars, now, priority)
         for v, *_ in cars:
             if v.id not in commanded or not v.is_alive:
@@ -1347,12 +1520,12 @@ class City:
             if target is not None:
                 last = self.last_cmd.get(v.id)
                 gap_change = v.id in self._out_now or self.why.get(v.id, "").startswith("waiting for a gap")
-                stop_change = gap_change or v.id in body_changes
+                stop_change = gap_change or v.id in previous_stops or v.id in immediate_stops
                 if last is None or abs(last - target) > 0.25 or (stop_change and (last == 0.0) != (target == 0.0)):
                     self.tm.set_desired_speed(v, 3.6 * target)
                     self.last_cmd[v.id] = target
                 self.held[v.id] = self._tick
-            elif v.id in self.held and (v.id in previous_body_stops or self._tick - self.held[v.id] > 5 or (
+            elif v.id in self.held and (v.id in previous_stops or self._tick - self.held[v.id] > 5 or (
                     v.id in self._out_now and self.why.get(v.id, "").startswith("waiting for a gap"))):
                 # (a hold that was the gap rule's alone lapses at once when the vehicle is out: it is not left
                 # standing there for the half second a hold otherwise lingers)
@@ -1516,10 +1689,12 @@ class City:
             ways.append((metres, np.column_stack([np.interp(metres, along, axis) for axis in path.T])))
         return ways
 
-    def _gaps(self, cars, commanded, want):
+    def _gaps(self, cars, commanded, want, *, lane_cache=None):
         """Look before setting off. A car already in a moving vehicle's way is left to clear."""
         junctions = {}
         lanes = self._entry_lanes(cars, junctions)
+        if lane_cache is not None:
+            lane_cache.update(lanes)
         movers = [i for i, car in enumerate(cars) if car[4] > GAP_MOVING]
         if not movers:
             return
@@ -3220,12 +3395,14 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
             row["passed"] = row["passed"] and not row["towed"]
         passing = _scored_passing_hazards(staged_rows)
         bystanders = [row for row in staged_rows if row["kind"] == "bystander" and row["reached"] and row["approach_mps"]]
+        city_contact_summary = city_contacts.finish(final_snapshot, city.stats.get("kerb_retirements", ()))
+        city_contact_summary["red_entries"] = list(city.red_entries)
         summary = dict(
             town=road_map.name.rsplit("/", 1)[-1], seed=seed, outcome=outcome, duration_s=round(now, 1),
             route_length_m=round(finish, 1), progress_m=round(station, 1),
             completion=round(completion, 3), driving_score=round(100 * completion * factor, 1),
             collisions=len(own), struck_while_standing=len(score.contacts) - len(own), contacts=score.contacts,
-            city_contacts=city_contacts.finish(final_snapshot, city.stats.get("kerb_retirements", ())),
+            city_contacts=city_contact_summary,
             red_light_violations=len(score.red_lights),
             red_lights=score.red_lights, right_turns_on_red=score.right_on_red, offroad_s=round(score.offroad_ticks * dt, 1),
             oncoming_lane_s=round(score.oncoming_ticks * dt, 1),
