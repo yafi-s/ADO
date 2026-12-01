@@ -9,3 +9,8 @@ out/
 *.log
 
 results/**/writer.lock
+
+/ado/brain/city_rules/city_rules.dll
+/ado/brain/city_rules/*.lib
+/ado/brain/city_rules/*.exp
+/ado/brain/city_rules/*.obj

@@ -1,0 +1,1176 @@
+"""Differential checks on Town10HD OpenDRIVE geometry without a simulator.
+
+Run with ADO_MAP_XODR pointing to Town10HD_Opt.xodr and the city-rules library built.
+Each randomized case has its own seed and starts with fresh City state.
+"""
+import math
+import os
+import random
+import unittest
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from ado.brain import roam
+
+HL, HW = 2.3, 0.95
+MOVER_HL, MOVER_HW = 2.4, 0.95
+MOVER_MPS, MOVER_S = 7.3, 3.0
+SCENES = 2048
+FIRST_SEED = 72301
+CAP_TOLERANCE = 1e-9
+
+# Fixed geometry from the round-six mapbar. Kept here so the complete fixture
+# runs directly from the checkout with a local Town10HD OpenDRIVE file.
+def _outline(x, y, yaw, half_len, half_wide, step=0.5):
+    """Points round a vehicle's box no more than `step` apart (the bar's own: it leans on nothing in the rule)."""
+    along = np.linspace(-half_len, half_len, int(math.ceil(2 * half_len / step)) + 1)
+    across = np.linspace(-half_wide, half_wide, int(math.ceil(2 * half_wide / step)) + 1)
+    local = np.concatenate([np.column_stack([along, np.full_like(along, -half_wide)]),
+                            np.column_stack([along, np.full_like(along, half_wide)]),
+                            np.column_stack([np.full_like(across, -half_len), across]),
+                            np.column_stack([np.full_like(across, half_len), across])])
+    cos, sin = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    return np.column_stack([x + local[:, 0] * cos - local[:, 1] * sin, y + local[:, 0] * sin + local[:, 1] * cos])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Scenes (fixed)
+def connectors(road_map):
+    """Every way through every junction: dict(junction, key, entry, turn, xy (n, 2) every metre, yaw (n,), half,
+    start waypoint)."""
+    seen, ways = set(), []
+    carla = roam._carla()
+    for wp in road_map.generate_waypoints(2.0):
+        if not wp.is_junction or wp.junction_id in seen:
+            continue
+        seen.add(wp.junction_id)
+        for start, end in wp.get_junction().get_waypoints(carla.LaneType.Driving):
+            walk = [start] + list(start.next_until_lane_end(1.0))
+            before = start.previous(1.0)
+            if len(walk) < 6 or len(before) != 1:
+                continue
+            xy = np.array([(w.transform.location.x, w.transform.location.y) for w in walk])
+            yaw = np.array([w.transform.rotation.yaw for w in walk])
+            turned = (yaw[-1] - yaw[0] + 180.0) % 360.0 - 180.0
+            ways.append(dict(junction=wp.junction_id, key=(start.road_id, start.lane_id),
+                             entry=(before[0].road_id, before[0].lane_id), xy=xy, yaw=yaw,
+                             half=0.5 * start.lane_width, start=start,
+                             turn="Left" if turned < -30.0 else "Right" if turned > 30.0 else "Straight"))
+    return ways
+
+
+def crossing(a, b):
+    """(index on a, index on b, angle) where way b crosses way a, or None."""
+    d = np.hypot(a["xy"][:, None, 0] - b["xy"][None, :, 0], a["xy"][:, None, 1] - b["xy"][None, :, 1])
+    i, j = np.unravel_index(np.argmin(d), d.shape)
+    if d[i, j] > 0.8:
+        return None
+    angle = abs((a["yaw"][i] - b["yaw"][j] + 180.0) % 360.0 - 180.0)
+    return (int(i), int(j), float(angle)) if 30.0 <= angle <= 150.0 else None
+
+
+def upstream(way, j, metres):
+    """Pose (x, y, yaw) `metres` back along a way from its point j, running back into the lane it comes from."""
+    if j - metres >= 0:
+        k = int(round(j - metres))
+        return float(way["xy"][k, 0]), float(way["xy"][k, 1]), float(way["yaw"][k])
+    back = way["start"].previous(metres - j)
+    if not back:
+        return None
+    t = back[0].transform
+    return t.location.x, t.location.y, t.rotation.yaw
+
+
+def clear_of(points, way):
+    return float(np.min(np.hypot(points[:, None, 0] - way["xy"][None, :, 0],
+                                 points[:, None, 1] - way["xy"][None, :, 1]))) > way["half"]
+
+
+def fixed_scenes(road_map):
+    ways = connectors(road_map)
+    out = dict(H=[], O=[], O2=[])
+    for a in ways:
+        for b in ways:
+            if b["junction"] != a["junction"] or b is a or b["entry"] == a["entry"]:
+                continue
+            hit = crossing(a, b)
+            if hit is None:
+                continue
+            i, j, angle = hit
+            mover_b = upstream(b, j, MOVER_MPS * MOVER_S)
+            if mover_b is None:
+                continue
+            back = HL + b["half"] / max(math.sin(math.radians(angle)), 0.5) + 1.0     # nose 1 m short of b's edge
+            k = i - int(round(back))
+            if k >= 0:
+                pose = (float(a["xy"][k, 0]), float(a["xy"][k, 1]), float(a["yaw"][k]))
+                if clear_of(_outline(*pose, HL, HW), b):
+                    out["H"].append(dict(a=a, b=b, pose=pose, movers=[(b, mover_b)]))
+            pose = (float(a["xy"][i, 0]), float(a["xy"][i, 1]), float(a["yaw"][i]))        # standing across b
+            out["O"].append(dict(a=a, b=b, pose=pose, movers=[(b, mover_b)]))
+            for c in ways:
+                if c["junction"] != a["junction"] or c is a or c is b or c["entry"] in (a["entry"], b["entry"]):
+                    continue
+                further = crossing(a, c)
+                if further is None or further[0] < i + HL + c["half"] + 1.0:
+                    continue                                    # c must cross a beyond the vehicle's nose
+                mover_c = upstream(c, further[1], MOVER_MPS * MOVER_S)
+                if mover_c is None:
+                    continue
+                if not clear_of(_outline(*pose, HL, HW), c):
+                    continue
+                out["O2"].append(dict(a=a, b=b, c=c, pose=pose, movers=[(b, mover_b), (c, mover_c)]))
+                break
+    return out
+
+
+def offset(pose, along, side):
+    x, y, yaw = pose
+    cos, sin = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    return x + along * cos - side * sin, y + along * sin + side * cos, yaw
+
+
+class Vehicle:
+    is_alive = True
+
+    def __init__(self, vid, pose, speed, half_length=HL, half_width=HW, turn="LaneFollow",
+                 rate=0.0, red=False):
+        x, y, yaw = pose
+        self.id, self.type_id, self.action = vid, f"vehicle.test{vid}", (turn, None)
+        self.transform = SimpleNamespace(location=SimpleNamespace(x=x, y=y), rotation=SimpleNamespace(yaw=yaw))
+        angle = math.radians(yaw)
+        self.velocity = SimpleNamespace(x=speed * math.cos(angle), y=speed * math.sin(angle), z=0.0)
+        self.bounding_box = SimpleNamespace(extent=SimpleNamespace(x=half_length, y=half_width))
+        self.rate, self.red = rate, red
+        self.row = (self, x, y, yaw, speed, half_length, half_width)
+
+    def get_transform(self):
+        return self.transform
+
+    def get_location(self):
+        return roam._carla().Location(self.row[1], self.row[2], 0.0)
+
+    def get_velocity(self):
+        return self.velocity
+
+    def get_angular_velocity(self):
+        return SimpleNamespace(z=self.rate)
+
+    def is_at_traffic_light(self):
+        return self.red
+
+    def get_traffic_light_state(self):
+        return roam._carla().TrafficLightState.Red if self.red else None
+
+
+def make_city(engine, road_map, vehicles, seed, overrides=None):
+    from tests.city_rules_benchmark import TrafficManager, World
+    commands = []
+    world = World(road_map, reads=None)
+    world.actors = {v.id: v for v in vehicles}
+    rules = dict(roam.CITY, rules_engine=engine, **(overrides or {}))
+    city = roam.City(world, TrafficManager(commands, profiler=None), random.Random(seed), seed, rules)
+    assert (city._native is not None) == (engine == "native")
+    city.vehicles = list(vehicles)
+    return city, commands
+
+
+def fixed_vehicles(scene, coming):
+    vehicles = [Vehicle(1, scene["pose"], 0.0, turn=scene["a"]["turn"])]
+    if coming:
+        for vid, (way, pose) in enumerate(scene["movers"], start=2):
+            vehicles.append(Vehicle(vid, pose, MOVER_MPS, MOVER_HL, MOVER_HW, way["turn"]))
+    return vehicles
+
+
+def fixed_gap(engine, road_map, scene, coming):
+    vehicles = fixed_vehicles(scene, coming)
+    city, _ = make_city(engine, road_map, vehicles, 0)
+    city._hero = None
+    city._junction_entry[1] = scene["a"]["entry"]
+    want = {}
+    city._gaps([v.row for v in vehicles], {1}, want)
+    return (want, city.why, city._out_now, city.stats, city._waiting_gap, city._junction_entry)
+
+
+def waypoint_pose(wp):
+    at, yaw = wp.transform.location, wp.transform.rotation.yaw
+    return at.x, at.y, yaw
+
+
+def impala_approach(test, road, engine):
+    """Check the stop station against both bumper corners on road 268's turning approach."""
+    carla = roam._carla()
+    contact = road.get_waypoint(carla.Location(-52.69, 34.48), lane_type=carla.LaneType.Driving)
+    test.assertEqual((contact.road_id, contact.lane_id), (268, -1))
+    walker = (SimpleNamespace(id=2), -49.2, 37.8, -1.2, 0.0, True)
+    results = []
+    for upstream_m, speed in ((6.0, 3.4), (8.0, 4.75), (10.0, 5.85)):
+        wp, = contact.previous(upstream_m)
+        test.assertEqual((wp.road_id, wp.lane_id), (268, -1))
+        x, y, yaw = waypoint_pose(wp)
+        car = Vehicle(1, (x, y, yaw), speed, half_length=2.42, half_width=0.96)
+        car.transform = carla.Transform(carla.Location(x, y), carla.Rotation(yaw=yaw))
+        car.bounding_box = carla.BoundingBox(carla.Location(z=0.75), carla.Vector3D(*car.row[5:], 0.75))
+        city, _ = make_city(engine, road, [car], 0)
+        poly = np.array(city.crossings[4])
+        # The recorded walker is just outside the painted far edge; its body still overlaps it.
+        far = poly[2] - poly[1]
+        normal = np.array([-far[1], far[0]]) / np.linalg.norm(far)
+        test.assertAlmostEqual((np.array(walker[1:3]) - poly[1]) @ normal, 0.168, delta=0.003)
+        near = poly[3] - poly[0]
+        normal = np.array([-near[1], near[0]]) / np.linalg.norm(near)
+        reach = car.row[5] + speed * 1.5 + speed ** 2 / 7.0 + 8.0
+        path = city._path(car, x, y, yaw, reach)
+        segments = np.diff(path, axis=0)
+        length = np.linalg.norm(segments, axis=1)
+        stations = np.r_[0.0, np.cumsum(length)]
+
+        def bumper_intrusion(s):
+            i = np.searchsorted(stations, s, side="right") - 1
+            forward = segments[i] / length[i]
+            right = np.array([-forward[1], forward[0]])
+            front = path[i] + (s - stations[i] + car.row[5]) * forward
+            return max((front + side * car.row[6] * right - poly[0]) @ normal for side in (-1, 1))
+
+        # The older rule stopped short of the point occupied by the walker. On this oblique
+        # approach a front corner would already have passed the near edge at that stop.
+        t = np.clip(((np.array(walker[1:3]) - path[:-1]) * segments).sum(axis=1) / length**2, 0, 1)
+        i = np.linalg.norm(path[:-1] + t[:, None] * segments - walker[1:3], axis=1).argmin()
+        old_stop = stations[i] + t[i] * length[i] - car.row[5] - 2.5
+        test.assertGreater(bumper_intrusion(old_stop), 0.5)
+        want = {}
+        city._yield([car.row], {car.id}, [walker], want)
+        test.assertEqual(city.why.get(car.id), "pedestrian 2")
+        stop = want[car.id] ** 2 / 7.0
+        test.assertGreater(stop, 0.0)
+        test.assertGreaterEqual(stop, speed ** 2 / 7.0)  # achievable at 3.5 m/s²
+        test.assertLess(bumper_intrusion(stop), -0.2)
+        test.assertAlmostEqual(bumper_intrusion(stop + 1.0), 0.0, delta=0.015)
+        results.append(want[car.id])
+    return results
+
+
+def impala_nudge(test, road, engine, other_vehicle=False):
+    """Replay the stopped Impala and check the entire controller-requested walk on the real map."""
+    from tests.city_rules_benchmark import Actor
+    carla = roam._carla()
+    x, y, yaw = -52.69, 34.48, 61.7
+    car = Vehicle(1, (x, y, yaw), 0.0, half_length=2.42, half_width=0.96)
+    car.type_id = "vehicle.chevrolet.impala"
+    cars = [car]
+    if other_vehicle:
+        cars.append(Vehicle(4, (-40.0, 39.4, 0.0), 0.0, half_length=2.3, half_width=0.96))
+    for actor in cars:
+        _, cx, cy, heading, _, hl, hw = actor.row
+        actor.transform = carla.Transform(carla.Location(cx, cy, 0), carla.Rotation(yaw=heading))
+        # Reconstructed sedan dimensions and an offset to exercise the actual transformed boxes.
+        actor.bounding_box = carla.BoundingBox(carla.Location(0.15, 0.0, 0.75), carla.Vector3D(hl, hw, 0.75))
+    city, commands = make_city(engine, road, cars, 0)
+    walker, brain = Actor(2, "walker.pedestrian.test", commands, None), Actor(3, "controller.ai.walker", commands, None)
+    at, pace = carla.Location(-49.2, 38.25, 1.0), 1.4
+    walker.transform = carla.Transform(at)
+    city.walkers.append(walker)
+    city.goal[walker.id] = (brain, carla.Location(-66, 29, 0), pace)
+    city.walker_of[walker.id] = walker
+    city.why[car.id] = f"pedestrian {walker.id}"
+    rows, caps = [actor.row for actor in cars], {car.id: 0.0}
+    city._crossing_waits(rows, {car.id}, caps, 0.0)
+    now = max(roam.TURN_S, roam.NUDGE_S) + 0.1
+    city.still[walker.id] = city.on_road_since[walker.id] = (now - 30., at.x, at.y)
+    priority = city._crossing_waits(rows, {car.id}, caps, now)
+    city._pavement_point = Mock(side_effect=AssertionError("a usable local pavement is present"))
+    test.assertTrue(city.on_road(at))
+    city._nudge(rows, now, priority)
+    city.world.navigation = [city.goal[walker.id][1]]  # a premature walk-off could issue another valid command
+    city._keep_walking(now + 0.1)
+    _, goal, _ = city.goal[walker.id]
+    test.assertEqual(commands, [("go_to_location", brain.id, (goal.x, goal.y, goal.z)), ("set_max_speed", brain.id, pace)])
+    test.assertEqual(city.waiting[car.id], (now, walker.id))
+    test.assertEqual(city.waited[car.id], 0.0)
+    test.assertIsNotNone(road.get_waypoint(goal, project_to_road=False, lane_type=carla.LaneType.Sidewalk))
+    test.assertFalse(city.on_road(goal))
+    test.assertTrue(city._standing_room(goal))
+
+    start, end = np.array([at.x, at.y]), np.array([goal.x, goal.y])
+    length = np.linalg.norm(end - start)
+    test.assertGreater(length, 0.0)
+    test.assertLessEqual(length, 15.0)  # a safe pavement is available within 15 m of this position
+    if other_vehicle:
+        # Two metres short of this alternate goal is still in the road, inside the usual arrival radius.
+        near = end - 2.0 * (end - start) / length
+        walker.transform = carla.Transform(carla.Location(*near, at.z))
+        test.assertTrue(city.on_road(walker.get_location()))
+        city._keep_walking(now + roam.WALK_OFF_CHECK_S + 0.1)
+        test.assertEqual(len(commands), 2)
+    # Probe every 2 cm. Distance to a closed set changes by at most the distance walked,
+    # so subtracting half a step bounds the minimum over the continuous chord.
+    count = math.ceil(length / 0.02)
+    chord = np.linspace(start, end, count + 1)
+    error = 0.5 * length / count
+    for actor in cars:
+        _, cx, cy, heading, _, hl, hw = actor.row
+        forward = np.array([math.cos(math.radians(heading)), math.sin(math.radians(heading))])
+        right = np.array([-forward[1], forward[0]])
+        relative = chord - [cx, cy]
+        box_xy = np.column_stack([relative @ forward - actor.bounding_box.location.x, relative @ right])
+        gap = np.linalg.norm(np.maximum(np.abs(box_xy) - [hl, hw], 0), axis=1)
+        test.assertGreaterEqual(gap.min() - error, 1.0)
+    for path in (city._path(car, x, y, yaw, 30), city._arc(car, x, y, yaw, 0, 30)):
+        # The walk must stay on the same side of both the mapped bend and current heading.
+        for a, b in zip(path[:-1], path[1:]):
+            direction = b - a
+            square = direction @ direction
+            if square:
+                t = np.clip((chord - a) @ direction / square, 0.0, 1.0)
+                distances = np.linalg.norm(chord - a - t[:, None] * direction, axis=1)
+                test.assertGreater(distances.min() - error, 0.0)
+    return commands
+
+
+def adjacent(wp, side):
+    return wp.get_left_lane() if side == "left" else wp.get_right_lane()
+
+
+def closure_sites(road_map):
+    """Find same-direction lane pairs with 32 m of uninterrupted approach on real roads."""
+    sites = {"left": [], "right": []}
+    seen = set()
+    for wp in sorted(road_map.generate_waypoints(4.0), key=lambda w: (w.road_id, w.lane_id, w.s)):
+        if wp.is_junction:
+            continue
+        for side in sites:
+            key = (wp.road_id, wp.lane_id, side)
+            if key in seen or len(sites[side]) == 8:
+                continue
+            here = wp
+            for _ in range(16):
+                previous = here.previous(2.0)
+                if len(previous) != 1:
+                    break
+                here = previous[0]
+                other = adjacent(here, side)
+                if (here.road_id != wp.road_id or here.is_junction or other is None
+                        or other.lane_type != roam._carla().LaneType.Driving or not roam.same_way(here, other)
+                        or abs((here.transform.rotation.yaw - wp.transform.rotation.yaw + 180) % 360 - 180) > 5):
+                    break
+            else:
+                sites[side].append(wp)
+                seen.add(key)
+        if all(len(rows) == 8 for rows in sites.values()):
+            break
+    return sites
+
+
+def staged_closure(wp, side, ident=901, kind="cones"):
+    from tests.city_rules_benchmark import Actor
+    prop = Actor(ident, "static.prop.trafficcone", [], reads=None)
+    prop.transform = wp.transform
+    return SimpleNamespace(kind=kind, wp=wp, beside=side, actors=[prop])
+
+
+def closure_step(city, now, staged, log):
+    log.clear()
+    city.step(now, staged=staged)
+    assert city.stats.get("lost_commands", 0) == 0
+    return dict(commands=list(log), caps=dict(city.last_cmd), holds=dict(city.held),
+                reasons=dict(city.why), merging=dict(city.merging), stats=dict(city.stats))
+
+
+def kerb_approach(city, vehicle, pace):
+    """Find a non-road point one stride from real carriageway, within the look rule's reach."""
+    _, x, y, yaw, *_ = vehicle.row
+    for sign in (-1, 1):
+        for i in range(2, 33):
+            side = sign * i * 0.25
+            at = roam._carla().Location(*offset((x, y, yaw), 0, side)[:2], 0.0)
+            vx, vy, _ = offset((0, 0, yaw), 0, -sign * pace)
+            ahead = roam._carla().Location(at.x + 1.2 * vx, at.y + 1.2 * vy, 0.0)
+            if not city.on_road(at) and city.on_road(ahead):
+                return at, vx, vy
+    return None
+
+
+def town10_kerb_wait(test, road, engine, seed=None):
+    """Replay the Mustang's wait while walker 435 continues across the enclosed patch."""
+    from tests.city_rules_benchmark import Actor
+    carla = roam._carla()
+    rng = random.Random(seed)
+    x, y = -28.65, 66.01
+    px, py = -32.46, 67.62
+    half_width, pace = 1.89 / 2, 1.4
+    if seed is not None:
+        x, y = x + rng.uniform(-0.1, 0.1), y + rng.uniform(-0.02, 0.08)
+        px, py = px + rng.uniform(-0.12, 0.12), py + rng.uniform(-0.02, 0.01)
+        half_width, pace = rng.uniform(0.98, 1.18), rng.uniform(0.8, 1.9)
+    # The reported positions and catalog width are known. Reconstruct heading from road 939's
+    # westbound tangent and use a representative half-length since the report omitted both.
+    wp = road.get_waypoint(carla.Location(x, y), lane_type=carla.LaneType.Driving)
+    test.assertEqual((wp.road_id, wp.lane_id), (939, -1))
+    yaw, half_length = wp.transform.rotation.yaw, 2.4
+    car = Vehicle(377, (x, y, yaw), 0.0, half_length, half_width)
+    car.type_id = "vehicle.ue4.ford.mustang"
+    city, log = make_city(engine, road, [car], seed or 0)
+    if engine == "native" and seed is None:
+        city._native = Mock(wraps=city._native)
+    walker = Actor(435, "walker.pedestrian.0028", log, None)
+    brain = Actor(436, "controller.ai.walker", log, None)
+    brain.stop = Mock(side_effect=AssertionError("the crossing Town10HD walker was retired"))
+    city.walkers.append(walker)
+    city.walker_of[435] = walker
+    city.world.actors.update({435: walker, 436: brain})
+    city.goal[435] = (brain, carla.Location(px, py + 12), pace)
+    at = carla.Location(px, py - 0.07)
+    walker.transform = carla.Transform(at)
+    reach = half_length + 8.0
+    paths = (city._path(car, x, y, yaw, reach), city._arc(car, x, y, yaw, 0.0, reach))
+    if seed is None:
+        test.assertAlmostEqual(yaw, 184.06, places=2)
+        for path, expected in zip(paths, (2.100, 1.876)):
+            test.assertAlmostEqual(city._along(path, px, py)[1], expected, delta=0.001)
+    test.assertFalse(city.on_road(at))
+    test.assertTrue(city.on_road(carla.Location(px, py + 0.84)))
+    crossing_frame = round(roam.TURN_S / city.dt) + 1
+    entered_road = False
+    trace = []
+    for frame in range(300):
+        now = round(frame * city.dt, 6)
+        if frame == crossing_frame:
+            # The log shows 435 approaching from smaller y. The 10 Hz stride is reconstructed.
+            test.assertEqual(city.waiting[377], (0.0, 435))
+            at = carla.Location(px, py)
+            test.assertFalse(city.on_road(at))
+        elif frame > crossing_frame:
+            at = carla.Location(px, at.y + pace * city.dt)
+        walker.transform = carla.Transform(at)
+        entered_road |= city.on_road(at)
+        stop_station = half_length + roam.YIELD_SHORT_M + 1.0 / (2.0 * roam.YIELD_DECEL)
+        unsafe = any(half_length * 0.5 < station < stop_station and off < half_width + roam.SIDE_ROOM
+                     for station, off in (city._along(path, at.x, at.y) for path in paths))
+        log.clear()
+        city.step(now)
+        test.assertNotIn("lost_commands", city.stats)
+        test.assertNotIn(435, city.paused)
+        test.assertNotIn(435, city.kerb_waits)
+        for command, ident, value in log:
+            if ident == brain.id:
+                test.assertEqual((command, value), ("set_max_speed", pace))
+        if unsafe:
+            test.assertEqual(city.waiting.get(377, (None, None))[1], 435, (seed, frame, at))
+            test.assertEqual(city.last_cmd.get(377), 0.0, (seed, frame, at))
+            test.assertFalse(any(ident == 377 and (cmd == "vehicle_percentage_speed_difference"
+                                 or cmd == "set_desired_speed" and value > 0) for cmd, ident, value in log))
+        if log:
+            trace.append((frame, list(log)))
+        if entered_road and 377 not in city.held and 377 not in city.waiting:
+            test.assertFalse(unsafe)
+            test.assertTrue(walker.is_alive and brain.is_alive)
+            test.assertLess(now, 30.0)
+            if engine == "native" and seed is None:
+                test.assertTrue(city._native.kerb.called)
+            return trace, (frame, at.x, at.y)
+    test.fail(f"{engine} seed={seed} failed to clear the kerb wait within 30 s; commands={trace}")
+
+
+def randomized_scene(road_map, fixed, seed, engine, overrides=None):
+    """Perturb real crossing scenes and add same-lane obstacles and pedestrians in the drivers' paths."""
+    from tests.city_rules_benchmark import Actor
+    rng = random.Random(seed)
+    kind = rng.choice(("H", "H", "O", "O2"))
+    scene = rng.choice(fixed[kind])
+    pose = offset(scene["pose"], rng.uniform(-2.5, 2.5), rng.uniform(-0.8, 0.8))
+    x, y, yaw = pose
+    pose = (x, y, yaw + rng.uniform(-4.0, 4.0))
+    speed = rng.choice((0.0, rng.uniform(0.05, 1.95), 2.0, rng.uniform(3.0, 13.0)))
+    vehicles = [Vehicle(1, pose, speed, rng.uniform(1.9, 3.5), rng.uniform(0.8, 1.2),
+                        scene["a"]["turn"], rng.uniform(-20, 20), red=(seed % 23 == 0))]
+    for vid, (way, start) in enumerate(scene["movers"], 2):
+        speed = rng.choice((2.0, 2.0 + 1e-8, rng.uniform(4, 12), MOVER_MPS))
+        vehicles.append(Vehicle(vid, offset(start, rng.uniform(-3, 5), rng.uniform(-0.6, 0.6)), speed,
+                                rng.uniform(1.9, 3.0), rng.uniform(0.8, 1.3), way["turn"], rng.uniform(-14, 14)))
+    if seed % 3:
+        at = offset(pose, rng.uniform(2.5, 17), rng.uniform(-1.6, 1.6))
+        vehicles.append(Vehicle(11, at, rng.choice((0.0, rng.uniform(0.5, 4.5))), turn=scene["a"]["turn"]))
+    if seed % 4 == 0:
+        vehicles.reverse()
+    city, commands = make_city(engine, road_map, vehicles, seed, overrides)
+    city._junction_entry[1] = scene["a"]["entry"]
+    # This mover appears in the world and can be an obstacle, even when City does not own it.
+    hero = next(v for v in vehicles if v.id == 2) if seed % 3 else None
+    city.vehicles = [v for v in vehicles if v is not hero]
+    for index in range(1 + seed % 3):
+        wid = 101 + index
+        along = rng.uniform(1.0, 16.0)
+        side = rng.uniform(-4.5, 4.5)
+        at = roam._carla().Location(*offset(pose, along, side)[:2], 0.0)
+        pace = rng.uniform(0.7, 1.8)
+        vx, vy, _ = offset((0, 0, yaw), 0, -math.copysign(pace, side))
+        if index == 0 and seed % 16 == 1:
+            kerb = kerb_approach(city, next(v for v in vehicles if v.id == 2), pace)
+            if kerb:
+                at, vx, vy = kerb
+        walker = Actor(wid, "walker.pedestrian.test", commands, reads=None)
+        walker.transform = roam._carla().Transform(at)
+        brain = Actor(wid + 1000, "controller.ai.walker", commands, reads=None)
+        city.walker_of[wid] = walker
+        city.walkers.append(walker)
+        city.goal[wid] = (brain, at, pace)
+        if index == 0 and seed % 5 == 0:
+            vx, vy = 0, 0
+        city.trail[wid] = at.x - vx * city.dt, at.y - vy * city.dt
+        if seed % 7 == 0:
+            city.still[wid] = (0, at.x, at.y)
+        if index == 0 and seed % 8 == 0:
+            city.paused[wid] = (9.7, vx, vy)
+    return city, hero, commands
+
+
+RULES = {"_yield": "yield_to_walkers", "_bends": "curve_speed", "_guard": "keep_clear", "_gaps": "gap_acceptance"}
+STATE = ("why", "stats", "held", "last_cmd", "_out_now", "_guarded", "_waiting_gap", "_giving_way",
+         "_junction_entry", "paused", "released", "waiting", "waited", "trail", "still", "nudged")
+
+
+def step_decisions(city, hero, commands):
+    """Snapshot each rule before the next rule can overwrite its cap or reason."""
+    decisions = {}
+    for name in RULES:
+        method = getattr(city, name)
+
+        def observed(*args, method=method, name=name):
+            method(*args)
+            decisions[name] = (dict(args[-1]), dict(city.why), dict(city.stats))
+
+        setattr(city, name, observed)
+    city.step(10.0, hero=hero)
+    assert city.stats.get("lost_commands", 0) == 0, "an exception was swallowed by City.step"
+    return decisions, {key: getattr(city, key) for key in STATE}, commands
+
+
+def assert_decisions(test, expected, actual, where="output"):
+    """Compare discrete decisions exactly, including stop versus a tiny positive cap."""
+    if isinstance(expected, dict):
+        test.assertEqual(expected.keys(), actual.keys(), where)
+        for key in expected:
+            if key == "rules_engine":
+                test.assertEqual((expected[key], actual[key]), ("python", "native"), where)
+            else:
+                assert_decisions(test, expected[key], actual[key], f"{where}.{key}")
+    elif isinstance(expected, (tuple, list)):
+        test.assertEqual(len(expected), len(actual), where)
+        for i, (a, b) in enumerate(zip(expected, actual)):
+            assert_decisions(test, a, b, f"{where}[{i}]")
+    elif isinstance(expected, (float, np.floating)):
+        test.assertEqual(expected == 0, actual == 0, where)
+        test.assertAlmostEqual(expected, actual, delta=CAP_TOLERANCE, msg=where)
+    else:
+        test.assertEqual(expected, actual, where)
+
+
+class EngineSelection(unittest.TestCase):
+    def test_preset_and_explicit_engine_selection_before_simulator_use(self):
+        from ado.brain import city_native, world_audit
+        world = Mock()
+        world.get_map.return_value.get_crosswalks.return_value = []
+        world.get_settings.return_value.fixed_delta_seconds = 0.1
+        preset = dict(roam.CITY, rules_engine="native")
+        with patch.object(city_native, "load", side_effect=FileNotFoundError("city_rules.dll missing")), \
+                patch.dict(roam.PRESETS, {"native-test": preset}):
+            for rules, override in ((None, None), (preset, "python")):
+                city = roam.City(world, None, None, 1, rules, rules_engine=override)
+                self.assertIsNone(city._native)
+                self.assertEqual(city.stats["rules_engine"], "python")
+            with self.assertRaises(FileNotFoundError):
+                roam.City(world, None, None, 1, preset)
+            with self.assertRaises(FileNotFoundError):
+                world_audit.run(SimpleNamespace(preset="native-test", rules_engine=None))
+            for run in (roam.batch, roam.run):
+                with self.assertRaises(FileNotFoundError):
+                    run(SimpleNamespace(rules_engine="native"))
+
+
+class CityNativeParity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1]
+        binary = root / "ado/brain/city_rules/city_rules.dll"
+        if not binary.is_file():
+            raise unittest.SkipTest(f"city-rules library is absent: {binary}")
+        from ado.brain import city_native
+        cls.native = city_native.load()  # broken present libraries must fail
+        local = root / ".local/maps/Town10HD_Opt.xodr"
+        configured = os.environ.get("ADO_MAP_XODR")
+        candidates = (Path(configured), local) if configured else (local,)
+        path = next((p for p in candidates if p.is_file()), None)
+        if path is None:
+            raise unittest.SkipTest(f"Town10HD OpenDRIVE is absent; set ADO_MAP_XODR or supply {local}")
+        from tests.city_rules_benchmark import load_map
+        cls.road = load_map(path)
+        cls.fixed = fixed_scenes(cls.road)
+        cls.closure_sites = closure_sites(cls.road)
+
+    def test_every_fixed_mapbar_placement(self):
+        counts = {}
+        self.assertEqual({kind: len(scenes) for kind, scenes in self.fixed.items()}, {"H": 148, "O": 176, "O2": 67})
+        for kind, coming in (("H", True), ("H", False), ("O", True), ("O2", True)):
+            scenes = self.fixed[kind]
+            self.assertTrue(scenes, kind)
+            held = 0
+            for index, scene in enumerate(scenes):
+                python = fixed_gap("python", self.road, scene, coming)
+                native = fixed_gap("native", self.road, scene, coming)
+                assert_decisions(self, python, native, f"{kind}[{index}] coming={coming}")
+                held += python[0].get(1) == 0.0
+            counts[kind, coming] = held
+        # q exceeds the mapbar pass thresholds. Pin its observed counts to catch shared regressions.
+        self.assertEqual(counts, {("H", True): 148, ("H", False): 0, ("O", True): 3, ("O2", True): 2})
+        if os.environ.get("ADO_CITY_PARITY_REPORT"):
+            print("Mapbar holds (held/total):", ", ".join(
+                f"{kind} coming={coming} {held}/{len(self.fixed[kind])}" for (kind, coming), held in counts.items()))
+
+    def test_randomized_real_map_decisions(self):
+        hits = Counter()
+        for idx in range(SCENES):
+            seed = FIRST_SEED + idx
+            isolated = list(RULES)[idx % len(RULES)]
+            # Also run an isolated rule with no preceding speed cap on this scene.
+            only = {flag: name == isolated for name, flag in RULES.items()}
+            for overrides in (None, only):
+                python = step_decisions(*randomized_scene(self.road, self.fixed, seed, "python", overrides))
+                native = step_decisions(*randomized_scene(self.road, self.fixed, seed, "native", overrides))
+                label = "all" if overrides is None else isolated
+                assert_decisions(self, python, native, f"seed={seed} {label}")
+                if overrides:
+                    hits[isolated] += bool(python[0][isolated][0])
+                else:
+                    hits["walker_stop"] += any(cmd[0] == "set_max_speed" and cmd[2] == 0 for cmd in python[2])
+                    hits["walker_resume"] += any(cmd[0] == "set_max_speed" and cmd[2] > 0 for cmd in python[2])
+                    hits["gap_out"] += bool(python[1]["_out_now"])
+        for key in (*RULES, "walker_stop", "walker_resume", "gap_out"):
+            self.assertGreaterEqual(hits[key], 5, f"too few independent scenes exercised {key}: {hits}")
+        if os.environ.get("ADO_CITY_PARITY_REPORT"):
+            print(f"{SCENES} real-map seeds {FIRST_SEED}..{FIRST_SEED + SCENES - 1}; "
+                  f"isolated-rule, walker-command and occupied-lane scene counts {dict(hits)}")
+
+    def test_yield_projection_and_thresholds(self):
+        # Three traversals of the same section tie in distance but have different stations.
+        # Also exercise endpoint clipping, a repeated vertex, and a very short segment.
+        paths = ([(0, 0), (9, 0), (9, 0), (3, 0), (9, 0), (9, 9)],
+                 [(0, 0), (1e-7, 0), (4, 0), (10, 0), (10, 9)])
+        car = Vehicle(1, (0, 0, 0), 9.0, half_length=2.0, half_width=1.0)
+        for points in paths:
+            path = np.array(points, dtype=np.float64)
+            queries = np.array([[-2, 0], [8, 1], [3, -2], [9, 0], [7, 4], [12, 11]], dtype=np.float64)
+            for wanted, got in zip(roam.City._along_many(path, queries), self.native.along_many(path, queries)):
+                np.testing.assert_allclose(got, wanted, atol=CAP_TOLERANCE, rtol=0.0)
+            for x, y, vx, vy, in_road in (
+                    (1.0, 0.0, 0.0, 0.0, True), (1.0 + 1e-10, 0.0, 0.0, 0.0, True),
+                    (6.0, 0.0, 0.0, 0.0, True), (6.0, 2.0, 0.0, 0.0, False),
+                    (6.0, 2.0 - 1e-10, 0.0, 0.0, False), (6.0, 2.5, 0.0, 0.0, True),
+                    (5.0, 2.2, 0.0, -0.3, False), (5.0, 2.2, 0.0, -0.300000001, True),
+                    (6.5, 4.5, 0.0, -2.0, False), (12.0, 11.0, 0.0, 0.0, False)):
+                outputs = []
+                for engine in ("python", "native"):
+                    city, _ = make_city(engine, self.road, [car], 0)
+                    city._path = city._arc = lambda *args: path
+                    city.now = 15.0
+                    # Tied walker targets must retain the first reason, even with descending actor IDs.
+                    people = [(SimpleNamespace(id=wid), x, y, vx, vy, in_road) for wid in (19, 12)]
+                    want = {}
+                    city._yield([car.row], {1}, people, want)
+                    outputs.append((want, city.why, city.stats))
+                assert_decisions(self, *outputs, where=f"yield {points} {(x, y, vx, vy, in_road)}")
+                if (x, y) == (6.0, 0.0):
+                    self.assertEqual(outputs[0][1][1], "pedestrian 19")
+                    self.assertEqual(outputs[0][2]["yield_ticks"], 4)
+                    self.assertAlmostEqual(outputs[0][0][1], math.sqrt(10.5))
+
+    def test_impala_nudge_uses_the_same_clear_local_walk_in_both_engines(self):
+        commands = []
+        for blocked in (False, True):
+            python = impala_nudge(self, self.road, "python", blocked)
+            native = impala_nudge(self, self.road, "native", blocked)
+            assert_decisions(self, python, native)
+            commands.append(python)
+        self.assertNotEqual(commands[0][0], commands[1][0])  # the extra car blocks the original direct walk
+
+    def test_both_engines_stop_the_impala_before_crosswalk_four(self):
+        assert_decisions(self, impala_approach(self, self.road, "python"), impala_approach(self, self.road, "native"))
+
+    def test_randomized_first_sight_and_retained_stops_on_road_268(self):
+        carla = roam._carla()
+        contact = self.road.get_waypoint(carla.Location(-52.69, 34.48), lane_type=carla.LaneType.Driving)
+        # Remove only the paint for the paired person-relative control; road and turn geometry stay real.
+        unmarked = SimpleNamespace(get_crosswalks=lambda: [], get_waypoint=self.road.get_waypoint)
+        for seed in range(10268, 10292):
+            rng = random.Random(seed)
+            early, late = (waypoint_pose(contact.previous(rng.uniform(lo, hi))[0])
+                           for lo, hi in ((10.5, 12.), (6.5, 8.5)))
+            half_length, half_width = rng.uniform(2.25, 2.55), rng.uniform(0.91, 1.04)
+            pedestrian = (SimpleNamespace(id=2), rng.uniform(-49.65, -49.35), rng.uniform(37.45, 37.85),
+                          rng.uniform(-1.8, -1.55), 0., True)
+            high_speed = rng.uniform(8., 9.)
+
+            def observe(city, pose, speed):
+                actor = Vehicle(1, pose, speed, half_length=half_length, half_width=half_width)
+                city._paths.clear()  # every world step starts with a fresh lane path at the current pose
+                want = {}
+                city._yield([actor.row], {1}, [pedestrian], want)
+                return want
+
+            def fresh(engine, road=self.road):
+                return make_city(engine, road, [], seed)[0]
+
+            with self.subTest(seed=seed):
+                pairs = []
+                for engine in ("python", "native"):
+                    city = fresh(engine)
+                    self.assertEqual(observe(city, early, 5.), {})
+                    retained = observe(city, late, high_speed)[1]
+                    first = observe(fresh(engine), late, high_speed)
+                    control = observe(fresh(engine, unmarked), late, high_speed)
+                    self.assertEqual(first, control)
+                    self.assertGreater(first.get(1, math.inf), retained + 0.5)
+                    # The identical pose with a comfortably attainable first-sight speed must choose
+                    # the same marked stop as the driver who had already seen the crossing.
+                    reachable = observe(fresh(engine), late, retained - 0.1)[1]
+                    self.assertAlmostEqual(reachable, retained, delta=1e-9)
+                    pairs.append((retained, first, reachable))
+                assert_decisions(self, *pairs, where=f"road 268 seed={seed}")
+
+    def test_marked_crossing_caps_and_fallbacks_match_both_engines(self):
+        from tests.test_roam_world import marked_crossing_caps
+        assert_decisions(self, marked_crossing_caps(self, "python"), marked_crossing_caps(self, "native"))
+
+    def test_both_engines_retain_a_previously_selected_crossing_stop(self):
+        from tests.test_roam_world import tracked_crossing_stop
+        assert_decisions(self, tracked_crossing_stop(self, "python"), tracked_crossing_stop(self, "native"))
+
+    def test_crossing_rooms_follow_the_right_car_path_and_person_in_a_batch(self):
+        from tests.test_roam_world import two_marked_crossings
+        assert_decisions(self, two_marked_crossings(self, "python"), two_marked_crossings(self, "native"))
+
+    def test_stop_uses_the_offset_and_rotation_of_the_vehicles_box(self):
+        carla = roam._carla()
+        road = SimpleNamespace(get_crosswalks=lambda: [carla.Location(x, y) for x, y in
+                               [(10, -4), (16, -4), (16, 4), (10, 4), (10, -4)]])
+        car = Vehicle(1, (0, 0, 0), 6.45, half_length=2., half_width=1.)
+        car.transform = carla.Transform()
+        car.bounding_box = carla.BoundingBox(carla.Location(0.6, -0.2, 0.75), carla.Vector3D(2., 1., 0.75))
+        car.bounding_box.rotation = carla.Rotation(yaw=30.)
+        front = 0.6 + 2.0 * math.cos(math.radians(30.)) + math.sin(math.radians(30.))
+        expected = math.sqrt(7.0 * (10.0 - front - 1.0))
+        for engine in ("python", "native"):
+            with self.subTest(engine=engine):
+                city, _ = make_city(engine, road, [car], 0)
+                city._path = city._arc = lambda *args: np.array([[0., 0.], [25., 0.]])
+                want = {}
+                city._yield([car.row], {1}, [(SimpleNamespace(id=2), 15., 0., 0., 0., True)], want)
+                self.assertAlmostEqual(want[1], expected, delta=1e-6)
+
+    def test_kerb_distance_speed_and_priority_edges(self):
+        delta = 1e-10
+        for speed in (roam.WALK_PACE_MAX - delta, roam.WALK_PACE_MAX, roam.WALK_PACE_MAX + delta):
+            cars = [Vehicle(1, (0, 0, 0), speed).row]
+            for distance in (roam.KERB_REACH_M - delta, roam.KERB_REACH_M, roam.KERB_REACH_M + delta):
+                expected = roam.City._danger(cars, distance, 0.0)
+                self.assertEqual(self.native.danger(cars, distance, 0.0), expected, (speed, distance))
+                self.assertEqual(expected, speed > roam.WALK_PACE_MAX and distance <= roam.KERB_REACH_M)
+        priority = [(0.0, 0.0, 0.0)]
+        for x in (-delta, 0.0, delta, 18.0 - delta, 18.0, 18.0 + delta):
+            for y in (0, -8.0, 8.0 - delta, 8.0, 8.0 + delta):
+                self.assertEqual(self.native.their_turn(priority, x, y), roam.City._their_turn(priority, x, y), (x, y))
+
+    def test_moving_traffic_holds_the_town10_sidewalk_and_leaves_the_island_open(self):
+        from tests.city_rules_benchmark import Actor
+
+        carla = roam._carla()
+        for x, y, should_hold in ((-104.97, 37.44, False), (111.50, 38.81, True)):
+            with self.subTest(x=x, y=y):
+                at = carla.Location(x, y)
+                lane = self.road.get_waypoint(at, lane_type=carla.LaneType.Driving)
+                px, py, yaw = waypoint_pose(lane)
+                pace = 1.5
+                gap = math.hypot(px - at.x, py - at.y)
+                vx, vy = (px - at.x) * pace / gap, (py - at.y) * pace / gap
+                ahead = carla.Location(at.x + vx * 1.2, at.y + vy * 1.2)
+                car = Vehicle(1, (px, py, yaw), 4.0)
+                results = []
+                for engine in ("python", "native"):
+                    city, log = make_city(engine, self.road, [car], 0)
+                    walker = Actor(2, "walker.pedestrian.test", log, None)
+                    brain = Actor(3, "controller.ai.walker", log, None)
+                    walker.transform = carla.Transform(at)
+                    city.goal[2] = (brain, ahead, pace)
+                    self.assertFalse(city.on_road(at))
+                    self.assertTrue(city.on_road(ahead))
+                    city._look([car.row], [(walker, at.x, at.y, vx, vy, False)], 0.0)
+                    self.assertEqual(2 in city.paused, should_hold)
+                    self.assertEqual(log, [("set_max_speed", 3, 0.0)] if should_hold else [])
+                    results.append((city.paused, log, city.stats))
+                assert_decisions(self, *results, where=f"moving traffic at {x}, {y}")
+
+    def test_town10_enclosed_mustang_approach_and_observed_clearance(self):
+        for seed in (None, *range(45001, 45065)):
+            with self.subTest(seed=seed):
+                python = town10_kerb_wait(self, self.road, "python", seed)
+                native = town10_kerb_wait(self, self.road, "native", seed)
+                assert_decisions(self, python, native, where=f"Mustang crossing seed={seed}")
+
+    def test_drive_five_pavement_allows_a_retreat_for_a_waiting_car(self):
+        from tests.city_rules_benchmark import Actor
+
+        carla = roam._carla()
+        at = carla.Location(111.50, 38.81)
+        lane = self.road.get_waypoint(at, lane_type=carla.LaneType.Driving)
+        # A hypothetical stopped car on the real lane, with the recorded kerb point inside its side room.
+        car = Vehicle(1, waypoint_pose(lane.previous(4.0)[0]), 0.0, 2.4, 1.05)
+        results = []
+        for engine in ("python", "native"):
+            city, log = make_city(engine, self.road, [car], 5)
+            walker = Actor(2, "walker.pedestrian.test", log, None)
+            brain = Actor(3, "controller.ai.walker", log, None)
+            walker.transform = carla.Transform(at)
+            city.walker_of[2], city.walkers = walker, [walker]
+            city.goal[2], city.paused[2] = (brain, lane.transform.location, 1.5), (0.0, -1.5, 0.0)
+            city.step(0.1)
+            self.assertEqual(city.last_cmd[1], 0.0)        # a destination command alone cannot release the driver
+            self.assertEqual(city.stats["kerb_retreats"], 1)
+            self.assertNotIn(2, city.paused)
+            self.assertFalse(city.on_road(city.goal[2][1]))
+            results.append((log, city.stats, city.why, city.last_cmd))
+        assert_decisions(self, *results, where="real pavement with a waiting car")
+
+    def test_seed_ten_seam_releases_a_stale_pause_and_keeps_yielding(self):
+        from tests.city_rules_benchmark import Actor
+
+        def replay(engine):
+            carla = roam._carla()
+            van = Vehicle(732, (106.06, 44.13, -89.6), 0.0, 2.96, 0.99, turn="Straight")
+            van.type_id = "vehicle.sprinter.mercedes"
+            # Keep passing traffic and the observed walker body in place throughout the previous deadline.
+            passing = Vehicle(10, (102.0, 39.0, 0.0), 4.0)
+            city, log = make_city(engine, self.road, [van, passing], 10,
+                                  {"gap_acceptance": False, "keep_clear": False, "curve_speed": False})
+            city.vehicles = [van]
+            walker = Actor(710, "walker.pedestrian.test", log, None)
+            brain = Actor(711, "controller.ai.walker", log, None)
+            at = carla.Location(104.346, 38.808, 0.0)
+            walker.transform = carla.Transform(at)
+            city.walker_of[710], city.walkers = walker, [walker]
+            city.goal[710] = (brain, carla.Location(106.0, 39.0), 1.5)
+            city.paused[710] = (0.0, 1.5, 0.0)
+            city.kerb_waits[710] = (0.0, 0.0)
+            city.waiting[732], city.waited[732] = (0.0, 710), 0.0
+            brain.stop = Mock(side_effect=AssertionError("the crossing Town10HD walker was retired"))
+            self.assertFalse(city.on_road(at))
+            for frame in range(round(roam.KERB_CLEAR_S / city.dt), 300):
+                city.step(frame * city.dt)
+                self.assertEqual(city.last_cmd.get(732), 0.0)
+                self.assertEqual(city.waiting[732], (0.0, 710))
+                self.assertNotIn(710, city.paused)
+                self.assertNotIn(710, city.kerb_waits)
+            self.assertTrue(walker.is_alive and brain.is_alive)
+            self.assertEqual([event for event in log if event[1] == brain.id], [("set_max_speed", brain.id, 1.5)])
+            self.assertNotIn("kerb_retirements", city.stats)
+            return log, city.stats
+
+        assert_decisions(self, replay("python"), replay("native"), where="released seed 10 seam")
+
+    def test_ragged_kerb_refuges_respect_every_lane_and_arc(self):
+        cities = [make_city(engine, self.road, [], 0)[0] for engine in ("python", "native")]
+        # A point outside the lane still fails if within the turning arc. Include empty walker groups,
+        # no candidates, multiple valid candidates, repeated vertices and a closest point between vertices.
+        lane = np.array([(0, 0), (5, 0), (5, 0), (10, 0)], dtype=float)
+        arc = np.array([(0, 2), (10, 2)], dtype=float)
+        candidates = [[], [(3, 2.0), (3, -1.0 - 1e-8), (3, 3.1)], [(3, 1e-8)], [(0, 0)],
+                      [(3, -1.0 + 1e-8), (3, -1.0), (3, -1.0 - 1e-8)]]
+        blockers = [[], [(lane, 1.0), (arc, 1.0)], [(lane, 1.0)], [], [(lane, 1.0)]]
+        for city in cities:
+            self.assertEqual(list(city._kerb_refuges([], [])), [])
+            self.assertEqual(list(city._kerb_refuges(candidates, blockers)), [-1, 1, -1, 0, 1])
+        rng = np.random.default_rng(70432)
+        counts = Counter()
+        for batch in range(128):
+            candidates, blockers, expected = [], [], []
+            for _ in range(rng.integers(1, 12)):
+                points = rng.uniform(-4, 4, (rng.integers(0, 7), 2))
+                envelopes = [(np.cumsum(rng.normal(size=(rng.integers(2, 12), 2)), axis=0),
+                              rng.uniform(0.2, 3.0)) for _ in range(rng.integers(0, 6))]
+                candidates.append(points)
+                blockers.append(envelopes)
+                selected = next((i for i, (x, y) in enumerate(points)
+                                 if all(roam.City._along(path, x, y)[1] >= room for path, room in envelopes)), -1)
+                expected.append(selected)
+                counts["none" if selected < 0 else "first" if selected == 0 else "later"] += 1
+            for city in cities:
+                self.assertEqual(list(city._kerb_refuges(candidates, blockers)), expected, f"batch={batch}")
+        for key in ("first", "later", "none"):
+            self.assertGreater(counts[key], 40)
+
+    def test_bend_angle_wrap_and_repeated_points(self):
+        car = Vehicle(1, (0, 0, 179), 14.0)
+        for degrees in ((179, -179, -161, -145, -145, -145),
+                        (0, 0, 0, 0, 0, 0),
+                        (-179, 179, 160, 145, 125, 110)):
+            angle = np.radians(degrees)
+            segments = 2 * np.stack((np.cos(angle), np.sin(angle)), axis=1)
+            path = np.vstack(([[0, 0], [0, 0]], np.cumsum(segments, axis=0)))
+            path = np.insert(path, 4, path[3], axis=0)
+            results = []
+            for engine in ("python", "native"):
+                city, _ = make_city(engine, self.road, [car], 0)
+                city._path = lambda *args: path
+                want = {}
+                city._bends([car.row], {1}, want)
+                results.append((want, city.why, city.stats))
+            assert_decisions(self, *results, where=f"bend headings {degrees}")
+            self.assertEqual(bool(results[0][0]), any(degrees))
+
+    def test_guard_first_equal_obstacle_and_cached_tick(self):
+        me = Vehicle(1, (0, 0, 0), 8.0)
+        path = np.array([(0.0, 0.0), (0.0, 0.0), (8.0, 0.0), (20.0, 0.0)])
+        for ids in ((7, 3), (3, 7)):
+            obstacles = [Vehicle(vid, (7, 0, 0), 0.0) for vid in ids]
+            outputs = []
+            for engine in ("python", "native"):
+                city, _ = make_city(engine, self.road, [me, *obstacles], 0)
+                city._path = city._arc = lambda *args: path
+                city._tick, city._hero = 1, None
+                want = {}
+                city._guard([me.row, *(o.row for o in obstacles)], {1}, (), want)
+                first = (dict(want), dict(city.why), dict(city.stats), dict(city._guarded))
+                city._tick = 2
+                want = {}
+                city._guard([me.row], {1}, (), want)
+                outputs.append((first, want, city.why, city.stats))
+            assert_decisions(self, *outputs, where=f"equal obstacles {ids}")
+            self.assertEqual(outputs[0][1], {1: 0.0})
+            self.assertEqual(outputs[0][2], {1: f"keeping clear of vehicle.test{ids[0]}"})
+            self.assertEqual(outputs[0][3]["guard_ticks"], 1)
+
+    def test_gap_first_equal_mover_and_arrival_counters(self):
+        # Stand short of an actual crossing and vary the order of two equally valid conflicting movers.
+        scene = next(s for s in self.fixed["H"] if fixed_gap("python", self.road, s, True)[0].get(1) == 0.0)
+        way, pose = scene["movers"][0]
+        for ids in ((7, 3), (3, 7)):
+            outputs = []
+            for engine in ("python", "native"):
+                own = fixed_vehicles(scene, False)[0]
+                vehicles = [own, *(Vehicle(vid, pose, MOVER_MPS, MOVER_HL, MOVER_HW, way["turn"]) for vid in ids)]
+                city, _ = make_city(engine, self.road, vehicles, 0)
+                city._junction_entry[1] = scene["a"]["entry"]
+                city._hero = 7
+                trace = []
+                for now in (0.0, 2.0, 4.000000001):
+                    city.now = now
+                    want = {}
+                    city._gaps([v.row for v in vehicles], {1}, want)
+                    trace.append((want, dict(city.why), dict(city.stats), dict(city._waiting_gap)))
+                outputs.append(trace)
+            assert_decisions(self, *outputs, where=f"gap first mover {ids}")
+            stat = "waited_for_gap_to_car" if ids[0] == 7 else "waited_for_gap"
+            self.assertEqual([item[2][stat] for item in outputs[0]], [1, 1, 2])
+            self.assertEqual(outputs[0][0][1][1], f"waiting for a gap (vehicle.test{ids[0]})")
+
+    def test_gap_lost_later_path_after_occupied_or_clear_first_mover(self):
+        for kind in ("H", "O"):
+            # Choose a confirmed hold or occupied-body case. The second mover's map read will fail.
+            scene = next(s for s in self.fixed[kind] if (
+                1 in fixed_gap("python", self.road, s, True)[0 if kind == "H" else 2]))
+            outputs = []
+            for engine in ("python", "native"):
+                vehicles = fixed_vehicles(scene, True)
+                way, pose = scene["movers"][0]
+                vehicles.append(Vehicle(9, pose, MOVER_MPS, MOVER_HL, MOVER_HW, way["turn"]))
+                city, _ = make_city(engine, self.road, vehicles, 0)
+                city._junction_entry[1], city._hero = scene["a"]["entry"], None
+                original = city._gap_ways
+
+                def read_path(car, lane, junctions):
+                    if car[0].id == 9:
+                        raise RuntimeError("later mover disappeared")
+                    return original(car, lane, junctions)
+
+                city._gap_ways = read_path
+                want, error = {}, None
+                try:
+                    city._gaps([v.row for v in vehicles], {1}, want)
+                except RuntimeError as exc:
+                    error = str(exc)
+                outputs.append((error, want, city._out_now, city.why, city.stats))
+            assert_decisions(self, *outputs, where=f"{kind} followed by missing mover")
+            self.assertEqual(outputs[0][0], "later mover disappeared" if kind == "H" else None)
+            self.assertEqual(outputs[0][2], set() if kind == "H" else {1})
+
+    def test_multitick_world_commands_and_state(self):
+        from tests.city_rules_benchmark import make_scene
+
+        spies = []
+        kernels = ("bends", "closures", "gaps", "guard", "kerb", "yield_targets")
+
+        def factory(engine):
+            def make(*args, rules):
+                city = roam.City(*args, rules=dict(rules, rules_engine=engine))
+                if engine == "native":
+                    city._native = Mock(wraps=city._native)
+                    spies.append(city._native)
+                return city
+            return make
+
+        walker_commands = set()
+        for name in ("spread", "busy"):
+            python, native = [make_scene(self.road, name, seed=17, vehicles=18, walkers=27, frames=32,
+                                         city_type=factory(engine)) for engine in ("python", "native")]
+            for frame in range(32):
+                python.step(frame)
+                native.step(frame)
+                expected = python.snapshot()
+                self.assertNotIn("lost_commands", expected["stats"])
+                assert_decisions(self, expected, native.snapshot(), f"{name} frame={frame}")
+                walker_commands.update(c[0] for c in expected["commands"])
+        self.assertIn("set_max_speed", walker_commands)
+        self.assertIn("go_to_location", walker_commands)
+        for name in kernels:
+            self.assertTrue(any(getattr(spy, name).called for spy in spies), f"City.step did not call native {name}")
+
+    def test_closure_commands_cooldown_and_expiry(self):
+        # Isolate closure commands inside City.step. A stationary fixture actor can be observed
+        # again at the exact 4 s merge cooldown and 12 s expiry boundaries.
+        overrides = dict.fromkeys(RULES.values(), False)
+        overrides.update(merge_at_closures=True, auto_lane_change=None)
+        for side in ("left", "right"):
+            wp = self.closure_sites[side][0]
+            closed = wp.previous(16.0)[0]
+            open_way = adjacent(closed, side)
+            for blocker in ("clear", "alongside", "rear", "ahead", "boxed"):
+                runs = []
+                for engine in ("python", "native"):
+                    car = Vehicle(1, waypoint_pose(closed), 10)
+                    vehicles = [car]
+                    if blocker != "clear":
+                        lane, ahead = {"alongside": (open_way, 0), "rear": (open_way, -6),
+                                       "ahead": (open_way, 6), "boxed": (closed, 6)}[blocker]
+                        vehicles.append(Vehicle(2, offset(waypoint_pose(lane), ahead, 0), 5))
+                    city, log = make_city(engine, self.road, vehicles, 17, overrides)
+                    city.vehicles = [car]
+                    hazard = staged_closure(wp, side)
+                    first = closure_step(city, 1.0, [hazard], log)
+                    if blocker == "clear":
+                        # The adjacent lane becomes blocked after the command. Let the in-flight merge finish.
+                        other = Vehicle(9, waypoint_pose(open_way), 1)
+                        city.world.actors[other.id] = other
+                    cooldown = closure_step(city, 4.99999999, [hazard], log)
+                    elapsed = closure_step(city, 5.0, [hazard], log)
+                    expiry = closure_step(city, 13.0, [], log)
+                    expired = closure_step(city, 13.00000001, [], log)
+                    runs.append((first, cooldown, elapsed, expiry, expired))
+                assert_decisions(self, *runs, where=f"closure {side} {blocker}")
+                first, cooldown, elapsed, expiry, expired = runs[0]
+                if blocker == "clear":
+                    self.assertEqual(first["commands"], [("auto_lane_change", 1, False),
+                                                         ("force_lane_change", 1, side == "right")])
+                    self.assertEqual(first["merging"], {1: ("merge", 1.0)})
+                    self.assertEqual(cooldown["commands"], [])
+                    self.assertEqual(elapsed["reasons"], {1: "closure cones"})
+                    self.assertIn(1, expiry["merging"])
+                    self.assertEqual(expired["commands"], [("auto_lane_change", 1, True)])
+                    self.assertEqual(expired["merging"], {})
+                else:
+                    self.assertEqual(first["merging"], {})
+                    self.assertEqual(first["reasons"], {1: "closure cones"})
+                    self.assertEqual(first["stats"]["closure_holds"], 1)
+                    self.assertGreater(first["caps"][1], 0)
+
+    def test_multiple_closures_and_subject_membership(self):
+        wp = self.closure_sites["left"][0]
+        closed = wp.previous(10.0)[0]
+        open_way = adjacent(closed, "left")
+        for engine_order in (("cones", "double-parked"), ("double-parked", "cones")):
+            runs = []
+            for engine in ("python", "native"):
+                own = Vehicle(1, waypoint_pose(closed), 6)
+                open_car = Vehicle(2, waypoint_pose(open_way), 1)
+                staged_car = Vehicle(3, offset(waypoint_pose(open_way), -4.0, 0.0), 6)
+                cars = [own, open_car, staged_car]
+                city, log = make_city(engine, self.road, cars, 11)
+                city.vehicles = cars[:2]  # the final car is external
+                hazards = [staged_closure(wp, "left", i + 901, kind) for i, kind in enumerate(engine_order)]
+                ignored = staged_closure(wp, "left", 905)
+                ignored.actors[0].is_alive = False
+                inactive = (ignored, SimpleNamespace(kind="stalled", actors=[]),
+                            staged_closure(wp, None, 906, "pedestrian"))
+                # Active closures can deny the same cap and must preserve the first reason.
+                want = {}
+                city._closures([v.row for v in cars], {1, 2}, (*inactive, *hazards), want, 1.0)
+                first = (dict(want), dict(city.why), dict(city.merging), dict(city.stats), list(log))
+                # A stalled vehicle can still be passed in the commanded set to the standalone rule.
+                # It is never asked to merge around its own body.
+                log.clear()
+                stalled = SimpleNamespace(kind="stalled", wp=wp, beside="left", actors=[staged_car])
+                city._closures([v.row for v in cars], {3}, [stalled], {}, 2.0)
+                runs.append((first, dict(city.merging), dict(city.stats), list(log)))
+            assert_decisions(self, *runs, where=f"ordered closures {engine_order}")
+            first, merging, stats, commands = runs[0]
+            self.assertEqual(first[0], {1: 0.0})
+            self.assertEqual(first[1], {1: f"closure {engine_order[0]}"})
+            self.assertEqual(merging, {2: ("open", 1.0)})
+            self.assertEqual(stats["closure_holds"], 2)
+            self.assertEqual(first[4].count(("auto_lane_change", 2, False)), 1)
+            self.assertEqual(commands, [])
+
+    def test_randomized_real_map_closure_steps(self):
+        hits = Counter()
+        for seed in range(192):
+            rng = random.Random(91000 + seed)
+            side = rng.choice(("left", "right"))
+            wp = rng.choice(self.closure_sites[side])
+            closed = wp.previous(rng.uniform(6.0, 29.0))[0]
+            open_way = adjacent(closed, side)
+            pose = offset(waypoint_pose(closed), 0, rng.uniform(-0.65, 0.65))
+            speed = rng.uniform(4, 13)
+            other_pose = offset(waypoint_pose(open_way), rng.uniform(-12, 12), rng.uniform(-0.5, 0.5))
+            other_speed = rng.uniform(0, 14)
+            runs = []
+            for engine in ("python", "native"):
+                vehicles = [Vehicle(1, pose, speed)]
+                if seed % 3:
+                    vehicles.append(Vehicle(2, other_pose, other_speed))
+                city, log = make_city(engine, self.road, vehicles, seed)
+                runs.append(closure_step(city, 3.0, [staged_closure(wp, side)], log))
+            assert_decisions(self, *runs, where=f"real-map closure seed={91000 + seed}")
+            hits["force"] += runs[0]["stats"]["merges"] > 0
+            hits["hold"] += runs[0]["stats"]["closure_holds"] > 0
+            hits["open"] += runs[0]["merging"].get(2) == ("open", 3.0)
+        for key in ("force", "hold", "open"):
+            self.assertGreater(hits[key], 10, str(hits))
+        if os.environ.get("ADO_CITY_PARITY_REPORT"):
+            print(f"192 real-map closure seeds 91000..91191; scene counts {dict(hits)}")
+
+    def test_ordered_merge_then_second_closure(self):
+        wp = self.closure_sites["right"][0]
+        pose = waypoint_pose(wp.previous(16.0)[0])
+        for merge_first in (True, False):
+            runs = []
+            for engine in ("python", "native"):
+                car = Vehicle(1, pose, 10)
+                city, log = make_city(engine, self.road, [car], 13)
+                merge = staged_closure(wp, "right")
+                blocked = staged_closure(wp, None, 903, "double-parked")
+                hazards = (merge, blocked) if merge_first else (blocked, merge)
+                want = {}
+                city._closures([car.row], {1}, hazards, want, 2.0)
+                runs.append((want, dict(city.why), dict(city.stats), dict(city.merging), list(log)))
+            assert_decisions(self, *runs, where=f"ordered merge before second closure={merge_first}")
+            want, why, stats, merging, _ = runs[0]
+            self.assertEqual(merging, {1: ("merge", 2.0)})
+            self.assertEqual((stats["merges"], stats["closure_holds"]), (1, int(not merge_first)))
+            self.assertEqual(bool(want), not merge_first)
+            self.assertEqual(why, {} if merge_first else {1: "closure double-parked"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -157,12 +157,13 @@ STOP_EVERY_S, STOP_FOR_S, STOP_FIRST_S = 90.0, 25.0, 40.0
 
 
 def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50, hazards=5, soak=False,
-          preset=None, stand_in="drive", say=print):
+          preset=None, stand_in="drive", say=print, *, rules_engine=None):
     """stand_in: how the car on the route behaves. drive: the Traffic Manager drives it, at the limit, in its lane.
     slow: the same, 40% under the limit. stops: every 90 s it stops dead, centred in its lane, for 25 s, out of the
     Traffic Manager's hands as our car is. angled: the same, but stood at 20 degrees half into the lane beside
     (what tonight's planner did; traffic should slow and go round, not run into it)."""
     """One audited stretch of city life for a seed. Returns the run's record (a dict ready for JSON)."""
+    rules_engine = _preflight_rules_engine(rules_engine, preset)
     carla = _carla()
     sim.watch_memory(roam.MEMORY_LIMIT_GB)
     MANAGER[:] = [tm]
@@ -189,7 +190,10 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         keep_clear = [(start.location.x, start.location.y, 25.0)] + [
             (h.wp.transform.location.x, h.wp.transform.location.y, 18.0) for h in staged]
         if hasattr(roam, "City"):
-            city = roam.City(world, tm, rng, seed, **({} if preset is None else dict(rules=roam.PRESETS[preset])))
+            city_options = {} if preset is None else dict(rules=roam.PRESETS[preset])
+            if hasattr(roam, "_preflight_rules_engine"):
+                city_options["rules_engine"] = rules_engine
+            city = roam.City(world, tm, rng, seed, **city_options)
             extras, counts = city.populate(vehicles, walkers, keep_clear)
         else:
             extras, counts = roam.populate(world, tm, rng, vehicles, walkers, keep_clear, seed)
@@ -207,8 +211,8 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         tm.ignore_vehicles_percentage(hero, 0.0)
         turns = route_turns(wps)
         tm.set_route(hero, turns)             # the route's own turn at each junction, as the Traffic Manager takes them
-        traffic = [a for a in extras if a.type_id.startswith("vehicle.")]
-        people = [a for a in extras if a.type_id.startswith("walker.")]
+        traffic = [a for a in extras if a.is_alive and a.type_id.startswith("vehicle.")]
+        people = [a for a in extras if a.is_alive and a.type_id.startswith("walker.")]
         for vehicle in traffic + [hero]:
             contacts.watch(vehicle)
         if soak:
@@ -229,11 +233,16 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         ticks = int(minutes * 60.0 / dt)
         began = world.get_snapshot().timestamp.elapsed_seconds
         jay_every = 45.0
-        deaths, last_seen, fallen = [], {}, set()
+        deaths, last_seen = [], {}
+        fallen = set() if city is None or city.rules["fleet"] == "all" else None
         stopped_at, stops, next_stop = None, [], STOP_FIRST_S
+        ended = {}
         for tick in range(ticks):
             world.tick()
             now = world.get_snapshot().timestamp.elapsed_seconds - began
+            if not hero.is_alive:
+                ended = dict(outcome="stand-in missing", stand_in_missing_at_s=round(now, 1))
+                break
             pose = hero.get_transform()
             hero_speed = speed_of(hero)
             if station < finish:
@@ -263,25 +272,37 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
             for hazard in staged:
                 hazard.ego_at = (pose.location.x, pose.location.y)
                 if soak and hazard.kind in ("stalled", "double-parked", "cones"):
+                    if hasattr(hazard, "check_actors"):
+                        hazard.check_actors(now)
                     continue                    # left standing: never towed, never taken away
                 if soak and hazard.kind == "jaywalker" and hazard.actors and now > 5.0:
-                    whole = hazard.cross + (getattr(hazard, "onward", None) or 0.0) + getattr(hazard, "back", 0.0)
-                    if hazard.triggered is None:
-                        hazard.triggered, hazard.walked = now, 0.0
-                    elif hazard.walked >= whole and now - hazard.triggered > jay_every:
-                        hazard.triggered, hazard.walked = now, 0.0
-                        if getattr(hazard, "onward", None):          # from the far side, back over
-                            hazard.across = (-hazard.across[0], -hazard.across[1])
-                    hazard.step(now, hazard.station + 1.0, 0.0, dt, hero.id)
+                    if hasattr(hazard, "jaywalk_result"):
+                        hazard.step(now, station, hero_speed, dt, hero.id, jay_repeat_s=jay_every)
+                    else:                         # replaying an archived city with its original trigger
+                        onward = getattr(hazard, "onward", None) or 0.0
+                        whole = hazard.cross + onward + (getattr(hazard, "back", 0.0) or 0.0)
+                        if hazard.triggered is not None and hazard.walked >= whole and now - hazard.triggered > jay_every:
+                            hazard.triggered, hazard.walked = None, 0.0
+                            if onward:
+                                hazard.across = (-hazard.across[0], -hazard.across[1])
+                        hazard.step(now, hazard.station - 1.0, 0.0, dt, hero.id)
                     continue
                 hazard.step(now, station, hero_speed, dt, hero.id)
-                if hazard.kind in roam.PASSING and hazard.passed is None and not hazard.towed and hazard.stopped_s >= 60.0:
+                if (getattr(hazard, "missing_at", None) is None and hazard.kind in roam.PASSING
+                        and hazard.passed is None and not hazard.towed and hazard.stopped_s >= 60.0):
                     hazard.towed = True
                     hazard.destroy()
             if city is not None:
                 # The stand-in drives as traffic does; stood still, it is out of the Traffic Manager's hands.
-                city.step(now, hero=hero, staged=staged, command_hero=stopped_at is None)
-            for hazard in staged:
+                try:
+                    city.step(now, hero=hero, staged=staged, command_hero=stopped_at is None)
+                except getattr(roam, "KerbRecoveryError", ()) as error:
+                    ended = dict(outcome="city safety fault", error=str(error))
+                    break
+            # The placed walker remains visible to City while waiting; its staged encounter starts at step-off.
+            scored_hazards = [h for h in staged if h.kind != "jaywalker" or not hasattr(h, "jaywalk_result")
+                              or h.triggered is not None]
+            for hazard in scored_hazards:
                 for actor in hazard.actors:
                     staged_ids.add(actor.id)
                     staged_kind[actor.id] = hazard.kind
@@ -299,13 +320,14 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
             for vehicle in traffic:
                 if not vehicle.is_alive:
                     if vehicle.id not in staged_ids and vehicle.id in last_seen:
-                        deaths.append(dict(type=vehicle.type_id, t=round(now, 1), last=last_seen.pop(vehicle.id)))
+                        deaths.append(dict(type=blueprint[vehicle.id], t=round(now, 1), last=last_seen.pop(vehicle.id)))
                     continue
                 if vehicle.id in staged_ids:
                     continue
                 here = vehicle.get_location()
                 last_seen[vehicle.id] = (round(here.x, 1), round(here.y, 1), round(here.z, 1))
-                if vehicle.attributes.get("number_of_wheels") == "2" and abs(vehicle.get_transform().rotation.roll) > 45.0:
+                if (fallen is not None and vehicle.attributes.get("number_of_wheels") == "2"
+                        and abs(vehicle.get_transform().rotation.roll) > 45.0):
                     fallen.add(vehicle.id)              # a motorcycle or bicycle lying on its side
                 v = speed_of(vehicle)
                 speeds.append(v)
@@ -318,7 +340,7 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
                     if now - standing_since[vehicle.id] > STUCK_S and not red:
                         at = vehicle.get_location()
                         near_hazard = any(math.hypot(at.x - h.wp.transform.location.x, at.y - h.wp.transform.location.y) < 60.0
-                                          for h in staged if h.actors)
+                                          for h in scored_hazards if h.actors)
                         if vehicle.id not in stuck:
                             stuck[vehicle.id] = dict(type=vehicle.type_id, first_s=round(now, 1), x=round(at.x, 1),
                                                      y=round(at.y, 1), behind_hazard=near_hazard, longest_s=0.0,
@@ -366,8 +388,10 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
             samples["walkers_on_road"].append(sum(walker_road.values()))
             samples["walkers_standing_on_road"].append(sum(walker_road.get(p.id, False) and walker_last[p.id][2] <= 0.3
                                                            for p in people if p.id in walker_last))
-        duration = ticks * dt
-        record_extra = dict(stand_in_mode=stand_in, stops=stops, vehicles_gone=deaths, fallen_two_wheelers=len(fallen))
+        duration = now if ended else ticks * dt
+        record_extra = dict(stand_in_mode=stand_in, stops=stops, vehicles_gone=deaths, **ended)
+        if fallen is not None:
+            record_extra["fallen_two_wheelers"] = len(fallen)
         record = _record(city, seed, minutes, soak, preset, counts, duration, incidents, samples, stuck, stuck_seconds,
                          lane_stats, crossing_events, hero_track, staged, finish, station)
         record.update(record_extra)
@@ -399,6 +423,10 @@ def _describe(world, road_map, crossings, now, own, other, kind, impulse, hero, 
     """One contact as a row: what met what, how fast, where, and for the stand-in whose doing it was."""
     carla = _carla()
     me, them = world.get_actor(own), world.get_actor(other) if other else None
+    if me is not None and not me.is_alive:
+        me = None
+    if them is not None and not them.is_alive:
+        them = None
     other_type = kind or (them.type_id if them is not None else "")
     if other_type.startswith("walker."):
         what = "vehicle-pedestrian"
@@ -498,7 +526,7 @@ def _angle(world, road_map, hero, row):
     right = wp.transform.get_right_vector()
     place = wp.transform.location + right * (sign * 1.4) + carla.Location(z=0.3)
     for other in world.get_actors().filter("vehicle.*"):
-        if other.id != hero.id and other.get_location().distance(place) < 25.0:
+        if other.is_alive and other.id != hero.id and other.get_location().distance(place) < 25.0:
             return False
     hero.set_transform(carla.Transform(place, carla.Rotation(yaw=wp.transform.rotation.yaw + sign * 20.0)))
     hero.set_target_velocity(carla.Vector3D())
@@ -512,7 +540,7 @@ def _ahead(world, vehicle, reach=15.0):
     tf = vehicle.get_transform()
     best = None
     for other in world.get_actors():
-        if other.id == vehicle.id or not (other.type_id.startswith("vehicle.") or other.type_id.startswith("walker.")):
+        if not other.is_alive or other.id == vehicle.id or not other.type_id.startswith(("vehicle.", "walker.")):
             continue
         ahead, right = relative(tf, other.get_location())
         if 0.0 < ahead < reach and abs(right) < 2.5 and (best is None or ahead < best[0]):
@@ -591,11 +619,23 @@ def _record(city, seed, minutes, soak, preset, counts, duration, incidents, samp
                       cross_track_median_m=_mean([float(np.median(hero_track))]) if hero_track else None,
                       cross_track_p95_m=round(float(np.percentile(hero_track, 95)), 2) if hero_track else None),
         hazards=[dict(kind=h.kind, station_m=round(h.station, 1), placed=bool(h.ready), towed=h.towed,
-                      actors=len(h.actors), lead_top_kmh=round(3.6 * getattr(h, "lead_top", 0.0), 1)) for h in staged],
+                      actor_missing_at_s=None if getattr(h, "missing_at", None) is None else round(h.missing_at, 1),
+                      actors=len(h.actors), lead_top_kmh=round(3.6 * getattr(h, "lead_top", 0.0), 1),
+                      **(h.jaywalk_result(duration) if hasattr(h, "jaywalk_result") else {})) for h in staged],
         incidents=incidents)
 
 
+def _preflight_rules_engine(rules_engine, preset=None):
+    if hasattr(roam, "City") and hasattr(roam, "_preflight_rules_engine"):
+        rules = roam.PRESETS[preset] if preset is not None else None
+        return roam._preflight_rules_engine(rules_engine, rules)[0]
+    if rules_engine not in (None, "python"):
+        raise RuntimeError(f"This version of ado.brain.roam does not support --rules-engine {rules_engine}.")
+    return "python"
+
+
 def run(args):
+    rules_engine = _preflight_rules_engine(getattr(args, "rules_engine", None), args.preset)
     from crosswalk import runtime
     args.out.mkdir(parents=True, exist_ok=True)
     with runtime.simulator(args.port, map_name=args.town, with_manager=True, physics_only=True) as (world, tm):
@@ -603,10 +643,15 @@ def run(args):
             mode = "" if args.stand_in == "drive" else "-" + args.stand_in
             path = args.out / f"seed-{seed}{'-soak' if args.soak else ''}{mode}{'-' + args.tag if args.tag else ''}.json"
             if path.is_file() and not args.again:
+                cached = json.loads(path.read_text(encoding="utf8"))
+                cached_engine = (cached.get("city_stats") or {}).get("rules_engine", "python")
+                if cached_engine != rules_engine:
+                    raise RuntimeError(f"{path} uses the {cached_engine} city rules engine. Choose a different --out folder "
+                                       f"or --tag for --rules-engine {rules_engine}.")
                 continue
             began = time.time()
             record = audit(world, tm, seed, args.minutes, args.length, args.vehicles, args.walkers, args.hazards,
-                           soak=args.soak, preset=args.preset, stand_in=args.stand_in)
+                           soak=args.soak, preset=args.preset, stand_in=args.stand_in, rules_engine=rules_engine)
             record["wall_s"] = round(time.time() - began, 1)
             path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf8")
             print(line(record), flush=True)
@@ -669,6 +714,8 @@ def main(argv=None):
     parser.add_argument("--vehicles", type=int, default=35)
     parser.add_argument("--walkers", type=int, default=50)
     parser.add_argument("--hazards", type=int, default=5)
+    parser.add_argument("--rules-engine", choices=("python", "native"),
+                        help="city traffic rules implementation (default: python)")
     parser.add_argument("--stand-in", choices=STAND_IN, default="drive", help="how the car on the route behaves")
     parser.add_argument("--soak", action="store_true", help="set the lane hazards down at once and leave them standing")
     parser.add_argument("--preset", default=None, help="a world preset from ado.brain.roam.PRESETS (default: the city)")
