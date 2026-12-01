@@ -375,21 +375,17 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
     finally:
         contacts.close()
         if city is not None:
-            city.close()
-        for hazard in staged:
-            hazard.destroy()
-        for actor in sorted(extras, key=lambda a: not a.type_id.startswith("controller.")):
-            try:
-                if actor.type_id.startswith("controller."):
-                    actor.stop()
+            city.tear_down(staged, extras, hero)      # one owner and one order for both drives and the audit
+        else:                                         # a roam without a City (older code): nothing was minded
+            for hazard in staged:
+                hazard.destroy()
+            for actor in extras:
                 if actor.is_alive:
                     actor.destroy()
-            except RuntimeError:
-                pass
-        if hero is not None and hero.is_alive:
-            hero.destroy()
-        for _ in range(5):
-            world.tick()
+            if hero is not None and hero.is_alive:
+                hero.destroy()
+            for _ in range(5):
+                world.tick()
 
 
 def _place(crossings, wp, at):

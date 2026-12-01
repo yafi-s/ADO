@@ -139,6 +139,201 @@ class Geometry(unittest.TestCase):
         # nor is one behind the coming vehicle
         self.assertFalse(roam.City._already_across(-20.0, 0.0, 0.0, 2.4, 0.9, 0.0, 0.0, 8.0, 0.0, 0.9))
 
+    def test_a_long_vehicle_is_not_missed_between_its_corners(self):
+        # a bus standing across the way of one coming along y = 0, with neither corner nor middle in that strip
+        self.assertTrue(roam.City._already_across(20.0, 3.0, 90.0, 6.0, 0.9, 0.0, 0.0, 8.0, 0.0, 0.9))
+        points = roam._outline(0.0, 0.0, 0.0, 6.0, 1.25)
+        side = np.sort(points[np.isclose(points[:, 1], -1.25), 0])
+        self.assertLessEqual(np.diff(side).max(), roam.GAP_OUTLINE_M + 1e-9)
+        self.assertEqual(len(points), len({tuple(p) for p in np.round(points, 6)}))     # no point twice
+
+
+def _lane(road, lane, yaw, centre, width=3.5, junction=None):
+    return SimpleNamespace(road_id=road, lane_id=lane, is_junction=junction is not None, junction_id=junction,
+                           lane_width=width, transform=SimpleNamespace(rotation=SimpleNamespace(yaw=yaw),
+                                                                       location=SimpleNamespace(x=centre[0], y=centre[1])))
+
+
+def crossroads():
+    """A City over a made-up crossroads. The standing vehicle's road runs along +x (road 1: lane -1 at y = 0, lane
+    -2 beside it at y = -3.5, the opposing lane 1 at y = 3.5) into a junction box 0 <= x <= 14, -7 <= y <= 7. Through
+    the box: its own way straight on along y = 0, the opposing way along y = 3.5, and a cross street along x = 7
+    heading +y."""
+    made = roam.City.__new__(roam.City)
+
+    def lane_at(x, y, project=False):
+        if 0.0 <= x <= 14.0 and -7.0 <= y <= 7.0:
+            return _lane(9, 0, 0.0, (x, y), junction=9)
+        if x < 0.0 and -1.75 <= y <= 1.75:
+            return _lane(1, -1, 0.0, (x, 0.0))
+        if x < 0.0 and -5.25 <= y < -1.75:
+            return _lane(1, -2, 0.0, (x, -3.5))
+        if x < 0.0 and 1.75 < y <= 5.25:
+            return _lane(1, 1, 180.0, (x, 3.5))
+        return None
+
+    ways = [((10, -1), {(1, -1)}, {(3, -1)}, [(float(x), 0.0) for x in range(15)], 0.0),
+            ((11, 1), {(5, 1)}, {(1, 1)}, [(float(x), 3.5) for x in range(14, -1, -1)], 180.0),
+            ((12, -1), {(2, -1)}, {(4, -1)}, [(7.0, float(y)) for y in range(-7, 8)], 90.0)]
+    xy = [p for w in ways for p in w[3]]
+    junction = dict(xy=np.array(xy), yaw=np.array([w[4] for w in ways for _ in w[3]]), half=np.full(len(xy), 1.75),
+                    lane=np.array([i for i, w in enumerate(ways) for _ in w[3]]), keys=[w[0] for w in ways],
+                    entries=[w[1] for w in ways], exits=[w[2] for w in ways])
+    made._lane_at = lane_at
+    made._junction_paths = lambda wp: junction
+    made._junction_entry, made._lane_now = {}, {}
+    made._paths, made.why, made.stats, made._waiting_gap, made._out_now = {}, {}, {}, {}, set()
+    made.now, made._hero = 0.0, None
+    return made
+
+
+def place(made, vid, x, y, came_from=(1, -1)):
+    made._junction_entry[vid] = came_from
+    made._lane_now[vid] = made._lane_at(x, y, project=True)
+
+
+def mover(vid, x, y, yaw, speed):
+    cos, sin = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    velocity = SimpleNamespace(x=speed * cos, y=speed * sin)
+    actor = SimpleNamespace(id=vid, type_id=f"vehicle.{vid}", get_velocity=lambda: velocity)
+    return (actor, x, y, yaw, speed, 2.4, 0.9), velocity
+
+
+class GapRule(unittest.TestCase):
+    """Whether a vehicle standing or setting off has entered (and so is left to clear) or can still be held."""
+
+    def test_still_in_its_own_lane_run_it_can_be_held_however_far_it_has_rolled(self):
+        made, me = crossroads(), SimpleNamespace(id=1)
+        place(made, 1, -3.0, 0.0)
+        self.assertEqual(made._out(me, -3.0, 0.0, 0.0, 2.4, 0.9, []), "")          # in its lane short of the box
+        place(made, 1, 3.0, 0.0)
+        self.assertEqual(made._out(me, 3.0, 0.0, 0.0, 2.4, 0.9, []), "")           # a few metres into the junction
+        self.assertEqual(made._out(me, 2.5, 0.3, 20.0, 2.4, 0.9, []), "")          # angled for a left, in its pocket
+
+    def test_once_part_of_it_is_in_a_lane_that_is_not_its_own_it_is_out(self):
+        made, me = crossroads(), SimpleNamespace(id=1)
+        place(made, 1, 4.0, 1.2)
+        self.assertEqual(made._out(me, 4.0, 1.2, 40.0, 2.4, 0.9, []), "lane")      # nose in the opposing lane
+        place(made, 1, 6.0, 0.0)
+        self.assertEqual(made._out(me, 6.0, 0.0, 0.0, 2.4, 0.9, []), "lane")       # nose over the cross street
+        place(made, 1, -6.0, 1.0)
+        self.assertEqual(made._out(me, -6.0, 1.0, 46.0, 2.4, 0.9, []), "lane")     # across the opposing lane, outside
+        place(made, 1, -10.0, -0.8)
+        self.assertEqual(made._out(me, -10.0, -0.8, -20.0, 2.4, 0.9, []), "")      # over into a lane running its way
+
+    def test_one_following_in_its_own_lane_is_no_sign_it_has_entered(self):
+        made, me = crossroads(), SimpleNamespace(id=1)
+        place(made, 1, 2.5, 0.3)
+        follower = mover(2, -15.0, 0.0, 0.0, 7.0)
+        self.assertTrue(roam.City._already_across(2.5, 0.3, 20.0, 2.4, 0.9, -15.0, 0.0, 7.0, 0.0, 0.9))   # its strip covers it
+        self.assertFalse(roam.City._following(2.5, 0.3, 20.0, -15.0, 0.0, 0.0))     # and angled, it is not "following"
+        self.assertEqual(made._out(me, 2.5, 0.3, 20.0, 2.4, 0.9, [follower]), "")
+
+    def test_a_vehicle_wholly_in_its_own_lane_is_not_out_for_where_another_is_pointed(self):
+        made, me = crossroads(), SimpleNamespace(id=1)
+        place(made, 1, -10.0, 0.0)
+        turning = mover(2, 5.0, 3.5, -165.0, 6.2)               # straightening out of a turn, pointed across
+        self.assertTrue(roam.City._already_across(-10.0, 0.0, 0.0, 2.4, 0.9, 5.0, 3.5, *vars(turning[1]).values(), 0.9))
+        self.assertEqual(made._out(me, -10.0, 0.0, 0.0, 2.4, 0.9, [turning]), "")
+
+    def test_one_coming_up_in_the_lane_beside_with_its_body_over_the_line_is(self):
+        made, me = crossroads(), SimpleNamespace(id=1)
+        place(made, 1, -10.0, -0.8)
+        beside = mover(2, -30.0, -3.5, 0.0, 8.0)
+        self.assertEqual(made._out(me, -10.0, -0.8, -20.0, 2.4, 0.9, [beside]), "strip")
+
+    def _round_three(self, with_follower):
+        """Round 3: a van standing a few metres inside the junction in its own lane; a car 22 m off at 7.3 m/s
+        coming along the cross street, across its way."""
+        made = crossroads()
+        van = SimpleNamespace(id=1, type_id="vehicle.van", is_at_traffic_light=lambda: False,
+                              get_velocity=lambda: SimpleNamespace(x=0.0, y=0.0))
+        place(made, 1, 3.0, 0.0)
+        made._path = lambda v, x, y, yaw, reach: np.array([[x + d, y] for d in np.arange(0.0, reach + 2.0, 2.0)])
+        crossing, _ = mover(3, 7.0, -22.0, 90.0, 7.3)
+        cars = [(van, 3.0, 0.0, 0.0, 0.0, 2.4, 0.9), crossing]
+        if with_follower:
+            cars.append(mover(2, -15.0, 0.0, 0.0, 7.0)[0])
+        want = {}
+        made._gaps(cars, {1}, want)
+        return made, want
+
+    def test_the_round_three_van_is_held_with_or_without_one_behind_it(self):
+        for with_follower in (False, True):
+            made, want = self._round_three(with_follower)
+            self.assertEqual(want.get(1), 0.0, with_follower)
+            self.assertTrue(made.why[1].startswith("waiting for a gap"))
+            self.assertNotIn(1, made._out_now)
+
+    def test_a_pedestrian_hold_keeps_its_reason(self):
+        made = crossroads()
+        van = SimpleNamespace(id=1, type_id="vehicle.van", is_at_traffic_light=lambda: False)
+        place(made, 1, 3.0, 0.0)
+        made._path = lambda v, x, y, yaw, reach: np.array([[x + d, y] for d in np.arange(0.0, reach + 2.0, 2.0)])
+        want, made.why = {1: 0.0}, {1: "pedestrian 7"}
+        made._gaps([(van, 3.0, 0.0, 0.0, 0.0, 2.4, 0.9), mover(3, 7.0, -22.0, 90.0, 7.3)[0]], {1}, want)
+        self.assertEqual(made.why[1], "pedestrian 7")
+
+    def test_a_gap_hold_on_a_vehicle_that_is_out_is_marked_to_lapse_at_once(self):
+        made = crossroads()
+        van = SimpleNamespace(id=1, type_id="vehicle.van", is_at_traffic_light=lambda: False)
+        place(made, 1, 6.0, 0.0)                                 # nose over the cross street
+        made._path = lambda v, x, y, yaw, reach: np.array([[x + d, y] for d in np.arange(0.0, reach + 2.0, 2.0)])
+        made.why = {1: "waiting for a gap (vehicle.3)"}
+        want = {}
+        made._gaps([(van, 6.0, 0.0, 0.0, 0.0, 2.4, 0.9), mover(3, 7.0, -40.0, 90.0, 7.3)[0]], {1}, want)
+        self.assertNotIn(1, want)
+        self.assertIn(1, made._out_now)
+
+
+class Teardown(unittest.TestCase):
+    def test_each_controller_is_stopped_once_while_its_walker_is_there_then_all_are_destroyed(self):
+        log = []
+
+        class Actor:
+            def __init__(self, aid, type_id, alive=True, stop_fails=False):
+                self.id, self.type_id, self.is_alive, self.stop_fails = aid, type_id, alive, stop_fails
+
+            def stop(self):
+                log.append(("stop", self.id))
+                if self.stop_fails:
+                    raise RuntimeError("navigation")
+
+            def destroy(self):
+                log.append(("destroy", self.id))
+                self.is_alive = False
+
+        walkers = [Actor(1, "walker.a"), Actor(2, "walker.b"), Actor(3, "walker.c", alive=False)]
+        brains = [Actor(11, "controller.ai.walker"), Actor(12, "controller.ai.walker", stop_fails=True),
+                  Actor(13, "controller.ai.walker")]
+        car = Actor(20, "vehicle.x")
+        made = roam.City.__new__(roam.City)
+        made.pairs, made.goal = list(zip(brains, walkers)), {}
+        made.world = SimpleNamespace(tick=lambda: log.append(("tick",)), get_actors=lambda *ids: [walkers[2]])
+        left = made.tear_down([], [car] + walkers + brains, None)
+        made.close()                                             # a second close stops nothing again
+        stops = [e[1] for e in log if e[0] == "stop"]
+        self.assertEqual(stops, [11, 12])                        # not 13: its walker had gone
+        destroyed = [e[1] for e in log if e[0] == "destroy"]
+        self.assertEqual(destroyed, [11, 12, 13, 1, 2, 20])      # controllers, then walkers, then the rest
+        self.assertEqual(left, [])
+        self.assertLess(max(i for i, e in enumerate(log) if e[0] == "destroy"), log.index(("tick",)))
+
+    def test_a_walker_whose_controller_has_gone_is_no_longer_minded(self):
+        made = roam.City.__new__(roam.City)
+        walker, other = SimpleNamespace(id=1, is_alive=True), SimpleNamespace(id=2, is_alive=True)
+        brain, fine = SimpleNamespace(is_alive=False), SimpleNamespace(is_alive=True)
+        made.walker_of, made.gone, made.stats = {1: walker, 2: other}, {}, {}
+        made.goal = {1: (brain, None, 1.2), 2: (fine, None, 1.2)}
+        made.paused, made.sent_off, made.on_road_since, made.still, made.released = {1: 0}, {1: 0}, {}, {}, {}
+        made._forget_gone(5.0)
+        self.assertEqual(set(made.goal), {2})
+        self.assertNotIn(1, made.sent_off)
+        self.assertEqual(made.stats, {"walkers_gone_controller": 1})
+        walker.is_alive = False
+        made._forget_gone(9.0)
+        self.assertEqual(made.gone[1]["body_gone_after_s"], 4.0)
+
     def test_a_pedestrian_is_danger_only_to_a_vehicle_that_could_not_stop(self):
         def car(x, speed):
             return (None, x, 0.0, 0.0, speed, 2.4, 0.9)
