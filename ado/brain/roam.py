@@ -137,6 +137,15 @@ SLOW_SET_DOWN_M = 150.0         # the slow van is set down this far ahead of the
 SLOW_LEAD_KMH = 18.0            # a delivery van or street sweeper's pace
 JAY_KERB_EXTENSION_M, JAY_CLEARANCE_M, JAY_MOVING_MPS = 2.0, 3.0, 0.5
 JAY_OCCUPIED_M, JAY_STEP_CLEARANCE_M = 0.5, 0.4
+SET_DOWN_CLEAR_M, SET_DOWN_LOOK_S = 1.0, 3.0
+# Fallback half-spans about the actor origin when no live copy supplies its blueprint's box.
+# These include the recorded Sprinter's (-0.011, 0.004) m and the Mini's (-0.034, 0) m box offsets.
+SET_DOWN_VEHICLE_HALF = {
+    "vehicle.sprinter.mercedes": (3.0, 1.0), "vehicle.mini.cooper": (2.35, 1.10),
+    "vehicle.mercedes.sprinter": (3.2, 1.2),
+    "vehicle.ford.ambulance": (4.5, 1.6), "vehicle.volkswagen.t2": (3.2, 1.3),
+    "vehicle.carlamotors.carlacola": (6.0, 2.0),
+}
 
 
 def _box_near_segment(vehicle, segment, clearance, *, escape_m=0.0, pose=None):
@@ -190,6 +199,19 @@ def _footprint_on_segment(vehicle, segment):
     return bool(np.all((body.max(axis=0) >= crossing.min(axis=0)) & (crossing.max(axis=0) >= body.min(axis=0))))
 
 
+def _footprints_close(spot, body, travel):
+    """True if the observed box, translated anywhere along travel, comes within 1 m of the spot."""
+    swept = np.vstack((body, body + travel)) if np.any(travel) else body
+    # The swept footprint is the convex hull of the start and end corners. A closest pair lies
+    # across a face normal or between two vertices. Project onto both kinds of axis so the
+    # metre is measured around corners as well as across faces.
+    edges = np.vstack((spot[[1, 2, 4]] - spot[0], body[[1, 2, 4]] - body[0], travel))
+    axes = np.vstack((_side(edges), (spot[:, None] - swept).reshape(-1, 2)))
+    a, b = spot @ axes.T, swept @ axes.T
+    gap = np.maximum(a.min(axis=0) - b.max(axis=0), b.min(axis=0) - a.max(axis=0))
+    return bool(np.all(gap <= SET_DOWN_CLEAR_M * np.linalg.norm(axes, axis=1) + 1e-9))
+
+
 def hazard_sites(wps, rng, count, kinds=HAZARDS, first=120.0, spacing=110.0):
     """Seeded stations along the route for hazards: off junctions, apart from each other, kind suited to the lanes."""
     stations = [i * STEP for i in range(len(wps))]
@@ -217,13 +239,14 @@ def hazard_sites(wps, rng, count, kinds=HAZARDS, first=120.0, spacing=110.0):
 class Hazard:
     """One staged hazard at a distance along the route, and what happened there."""
 
-    def __init__(self, world, tm, wps, index, kind, rng, fixed=True, *, staged=()):
+    def __init__(self, world, tm, wps, index, kind, rng, fixed=True, *, staged=(), ego=None):
         """fixed: the hazard as put right on 30 November 2026 (see the jaywalker, the cone taper and the slow
         vehicle); False stages it as before, for the world audit's legacy city."""
         carla = _carla()
         self.world, self.tm, self.kind, self.station, self.fixed = world, tm, kind, index * STEP, fixed
         self.wp, self.beside, self.actors, self.rng = wps[index], lane_beside(wps[index]), [], rng
         self._staged = staged
+        self._pending_walker = None
         self.entered = self.passed = self.triggered = None
         self._gate_wait, self.gated_s, self.gate_expired = None, 0.0, False
         self.walk_held_s = 0.0
@@ -253,10 +276,7 @@ class Hazard:
             if pavement is not None:
                 at = pavement.transform.location
                 off = math.hypot(at.x - pose.location.x, at.y - pose.location.y)
-                actor = world.try_spawn_actor(bp, carla.Transform(at + carla.Location(z=1.0),
-                                                                  carla.Rotation(yaw=pose.rotation.yaw - 90.0)))
-                if actor is not None and off > self.wp.lane_width / 2 + 1.0:
-                    self.actors.append(actor)
+                if off > self.wp.lane_width / 2 + 1.0:
                     # Out across the car's lane to 4 m past it, as ever. Then on over to the far pavement (until
                     # 30 November 2026 the walker stopped there, in the road, for the rest of the drive, and the
                     # traffic behind stood or ran into it), or back to this kerb if the far side has none.
@@ -275,11 +295,22 @@ class Hazard:
                         far.transform.location.y - at.y) * self.across[1]
                     self.onward = (there + 0.6 - self.cross) if there is not None and there > self.cross else None
                     self.back = (self.cross if self.onward is None else 0.0) if fixed else 0.0
-                elif actor is not None:
-                    actor.destroy()
+                    spot = carla.Transform(at + carla.Location(z=1.0), carla.Rotation(yaw=pose.rotation.yaw - 90.0))
+                    self._pending_walker = (bp, spot)
+                    self._place_walker(ego)
         self.ready = bool(self.actors)                      # the passing kinds become ready when they are set down
         self.wps, self.index, self.gone = wps, index, False
         self.missing_at = None
+
+    def _place_walker(self, ego):
+        bp, spot = self._pending_walker
+        # The recorded walkers extend at most 0.5 m in either direction from their yaw-only spawn pose.
+        if self._spots_clear(bp, [spot], (0.6, 0.6), ego):
+            actor = self.world.try_spawn_actor(bp, spot)
+            if actor is not None:
+                self.actors.append(actor)
+                self._pending_walker = None
+                self.ready = True
 
     def check_actors(self, now):
         if self.actors:
@@ -288,7 +319,7 @@ class Hazard:
                 self.gone = True
                 self.missing_at = now
 
-    def _slow_lead(self, now, station, ahead):
+    def _slow_lead(self, now, ahead, ego):
         """A slow delivery van on the route, already rolling when the car first has it in view: it is set down
         SLOW_SET_DOWN_M ahead of the car (out of sight), at SLOW_LEAD_KMH, told to follow the route's own turns,
         and the hazard's place moves on with it. It stops only for what the Traffic Manager stops for.
@@ -300,10 +331,10 @@ class Hazard:
             self.triggered, self.ready = now, False         # never a free spot out of sight: not staged on this drive
         if self.triggered is None and ahead < SLOW_SET_DOWN_M:
             pose = self.wp.transform                        # wait for its spot to be free of traffic
-            busy = any(v.get_location().distance(pose.location) < 20.0
+            busy = any(v.id != ego and v.get_location().distance(pose.location) < 20.0
                        for v in _live_actors(self.world.get_actors().filter("vehicle.*")))
             actor = None if busy else self._spawn(self.world.get_blueprint_library(), ("vehicle.sprinter.mercedes",),
-                                                  carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation))
+                                                  carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation), ego)
             if actor is not None:
                 self.triggered, self.ready = now, True
                 actor.set_autopilot(True, self.tm.get_port())
@@ -408,6 +439,50 @@ class Hazard:
                 return False
         return True
 
+    def _spots_clear(self, blueprint, poses, half_size, ego):
+        """Check the reserved spawn footprints against current bodies and three seconds of vehicle travel."""
+        carla = _carla()
+        actors = self.world.get_actors()
+        # CARLA exposes the local box on an actor, not on its blueprint.
+        try:
+            envelope = next((a.bounding_box for a in _live_actors(actors.filter(blueprint.id))), None)
+        except RuntimeError as error:
+            if not _destroyed_actor_error(error):
+                raise
+            return False                          # take a fresh snapshot on the next attempt
+        if envelope is None:
+            # The height allowance also covers the roof's horizontal projection on grades.
+            hl, hw = half_size
+            envelope = carla.BoundingBox(carla.Location(), carla.Vector3D(hl, hw, max(2.0, hl)))
+        sites = []
+        for pose in poses:
+            corners = np.array([(p.x, p.y) for p in envelope.get_world_vertices(pose)])
+            sites.append((corners, corners.min(axis=0), corners.max(axis=0)))
+        for actor in _live_actors([*actors.filter("vehicle.*"), *actors.filter("walker.*")]):
+            try:
+                dx = dy = 0.0                     # only vehicles are projected forward
+                if actor.type_id.startswith("vehicle."):
+                    v = actor.get_velocity()
+                    dx, dy = v.x * SET_DOWN_LOOK_S, v.y * SET_DOWN_LOOK_S
+                if actor.id == ego and dx == dy == 0.0:
+                    continue                      # the hero's present occupancy is exempt
+                pose, box = actor.get_transform(), actor.bounding_box
+                x, y = pose.location.x, pose.location.y
+                r = box.location.length() + box.extent.length() + SET_DOWN_CLEAR_M
+                body = None
+                for site, (xmin, ymin), (xmax, ymax) in sites:
+                    if (max(x, x + dx) + r < xmin or min(x, x + dx) - r > xmax
+                            or max(y, y + dy) + r < ymin or min(y, y + dy) - r > ymax):
+                        continue
+                    if body is None:
+                        body = np.array([(p.x, p.y) for p in box.get_world_vertices(pose)])
+                    if _footprints_close(site, body, (dx, dy)):
+                        return False
+            except RuntimeError as error:
+                if not _destroyed_actor_error(error):
+                    raise
+        return True
+
     def _lead(self, ego, station):
         """An unclaimed vehicle 18 to 45 m ahead in the car's lane, on plain road with a lane beside it."""
         # Hazards can spawn or claim actors earlier in this same tick.
@@ -429,7 +504,7 @@ class Hazard:
                 return None
         return None
 
-    def _set_down(self):
+    def _set_down(self, ego=None):
         carla = _carla()
         library, pose = self.world.get_blueprint_library(), self.wp.transform
         right = pose.get_right_vector()
@@ -439,25 +514,43 @@ class Hazard:
             spot = carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation)
             if self.kind == "double-parked":
                 spot.location += right * 1.35               # half out of the lane, against the kerb side
-            actor = self._spawn(library, names, spot)
+            actor = self._spawn(library, names, spot, ego)
             if actor is not None:
                 actor.apply_control(carla.VehicleControl(hand_brake=True, brake=1.0))
-        else:
-            cone = next(iter(library.filter("static.prop.trafficcone01")), None) or next(iter(library.filter("static.prop.*cone*")))
-            width = self.wp.lane_width
-            # A taper across the lane from the kerb side to the open lane, so it leads traffic out the way it can go.
-            lean = -1.0 if self.beside == "right" and self.fixed else 1.0
-            for along, across in ((0.0, 0.45 * lean), (2.5, 0.0), (5.0, -0.45 * lean)):
-                at = self.wp.next(along)[0].transform if along else pose
-                spot = carla.Transform(at.location + at.get_right_vector() * (across * width) + carla.Location(z=0.2), at.rotation)
+            return actor is not None
+        cone = next(iter(library.filter("static.prop.trafficcone01")), None) or next(
+            iter(library.filter("static.prop.*cone*")), None)
+        if cone is None:
+            return False
+        half = 0.75 if cone.id == "static.prop.trafficcone01" else 1.0
+        width = self.wp.lane_width
+        # Check the whole taper before the first cone is spawned, including on a curved lane.
+        lean = -1.0 if self.beside == "right" and self.fixed else 1.0
+        spots = []
+        for along, across in ((0.0, 0.45 * lean), (2.5, 0.0), (5.0, -0.45 * lean)):
+            at = self.wp.next(along)[0].transform if along else pose
+            point = at.location + at.get_right_vector() * (across * width) + carla.Location(z=0.2)
+            spots.append(carla.Transform(point, at.rotation))
+        if not self._spots_clear(cone, spots, (half, half), ego):
+            return False
+        try:
+            for spot in spots:
                 actor = self.world.try_spawn_actor(cone, spot)
-                if actor is not None:
-                    self.actors.append(actor)
+                if actor is None:
+                    return False
+                self.actors.append(actor)
+            return True
+        finally:
+            if len(self.actors) < len(spots):
+                self.destroy()                    # a refused or interrupted taper leaves no partial placement
 
-    def _spawn(self, library, names, spot):
+    def _spawn(self, library, names, spot, ego):
         for name in names:
             found = library.filter(name)
             if len(found):
+                half = SET_DOWN_VEHICLE_HALF.get(found[0].id, (2.6, 1.2))  # compact car fallbacks
+                if not self._spots_clear(found[0], [spot], half, ego):
+                    return None
                 actor = self.world.try_spawn_actor(found[0], spot)
                 if actor is not None:
                     self.actors.append(actor)
@@ -478,9 +571,16 @@ class Hazard:
             return
         carla = _carla()
         ahead = self.station - station
+        approach_m, jay_trigger_m = 40.0, max(speed, 2.5) * 4.5
+        if self._pending_walker is not None:
+            # A walker should already be visible when approach scoring or its crossing trigger begins.
+            if ahead <= (max(approach_m, jay_trigger_m) if self.kind == "jaywalker" else approach_m):
+                self._pending_walker = None
+            else:
+                self._place_walker(ego)
         if self.kind in ("stalled", "double-parked", "cones"):
             # A car left standing in a lane jams the Traffic Manager's cars behind it for good. So the obstacle
-            # is set down when the car is 60 to 110 m short of it and nothing drives between them, and is taken
+            # is set down when the car is 45 to 110 m short of it and nothing drives between them, and is taken
             # away once the car is 60 m past.
             lead = self._lead(ego, station) if self.kind == "stalled" and self.triggered is None and ahead < 110.0 else None
             if lead is not None and lead.is_alive:
@@ -495,28 +595,25 @@ class Hazard:
                 self.actors, self.broke_down, self.ready = [lead], True, True
                 ahead = self.station - station
             elif self.triggered is None and 45.0 < ahead < 110.0 and self._clear(ego, station):
-                self.triggered = now
-                self._set_down()
-                self.ready = bool(self.actors)
+                if self._set_down(ego):
+                    self.triggered, self.ready = now, True
             elif self.triggered is None and ahead <= 45.0:
                 self.triggered, self.ready = now, False     # never a clear moment: not staged on this drive
             if self.actors and ahead < -60.0:
                 self.destroy()
         if self.kind == "slow-lead" and self.fixed:
-            van_speed = self._slow_lead(now, station, ahead)
-        elif self.kind == "slow-lead" and self.triggered is None and ahead < 90.0 and not self._clear(ego, station):
+            van_speed = self._slow_lead(now, ahead, ego)
+        elif self.kind == "slow-lead" and self.triggered is None and ahead <= approach_m:
             self.triggered, self.ready = now, False
-        elif self.kind == "slow-lead" and self.triggered is None and ahead < 90.0:
-            self.triggered = now                            # a slow vehicle sets off when the car is 90 m behind it
-            self.ready = True
+        elif self.kind == "slow-lead" and self.triggered is None and ahead < 90.0 and self._clear(ego, station):
             library = self.world.get_blueprint_library()
             pose = self.wp.transform
             # (Until 30 November 2026 none of the names asked for here was in this simulator's library, so the slow
             # vehicle never appeared. The delivery van is the nearest road-legal one it has.)
             names = ("vehicle.carlamotors.carlacola", "vehicle.volkswagen.t2", "vehicle.audi.a2")
-            actor = self._spawn(library, names + (("vehicle.sprinter.mercedes", "vehicle.nissan.patrol") if self.fixed else ()),
-                                carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation))
+            actor = self._spawn(library, names, carla.Transform(pose.location + carla.Location(z=0.35), pose.rotation), ego)
             if actor is not None:
+                self.triggered, self.ready = now, True
                 actor.set_autopilot(True, self.tm.get_port())
                 self.tm.auto_lane_change(actor, False)
                 self.tm.set_desired_speed(actor, 9.0)
@@ -527,7 +624,7 @@ class Hazard:
         if self.kind == "jaywalker" and self.actors:
             walker = self.actors[0]
             onward, back = getattr(self, "onward", None) or 0.0, getattr(self, "back", 0.0)
-            first = self.triggered is None and (jay_repeat_s is not None or 0.0 < ahead < max(speed, 2.5) * 4.5)
+            first = self.triggered is None and (jay_repeat_s is not None or 0.0 < ahead < jay_trigger_m)
             repeat = (jay_repeat_s is not None and self.triggered is not None and self.walked >= self.cross + onward + back
                       and now - self.triggered > jay_repeat_s)
             departing = not self.gate_expired and (first or repeat or self._gate_wait is not None)
@@ -563,7 +660,7 @@ class Hazard:
         lead = poses[0] if self.kind == "slow-lead" and poses else None
         if lead is not None:
             self.lead_station = lead.location
-        if self.entered is None and ahead < 40.0 and self.ready:
+        if self.entered is None and ahead < approach_m and self.ready:
             self.entered, self.approach = now, speed
         if self.entered is not None and self.passed is None:
             self.slowest = min(self.slowest, speed)
@@ -644,7 +741,7 @@ LARGE = dict(CITY, name="city-large", oversize=0.4)
 OVERSIZE_PACE = 20.0            # % under the limit at least, for an oversize vehicle
 PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-12-01 w"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-12-01 x"   # changes with the city's behaviour; the world audit records it
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
 CROSSING_SHORT_M = 3.0          # planned box-to-paint clearance, including a metre for stopping late
@@ -2959,6 +3056,11 @@ class Score:
             self.sensor.destroy()
 
 
+def _scored_passing_hazards(rows):
+    return [row for row in rows if row["kind"] in PASSING and row["reached"] and row["placed"]
+            and (row["actor_missing_at_s"] is None or row["passed"])]
+
+
 def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, hazards=6, readable=True, hold=2.0,
           eyes_reach=True, record=None, make_reader=None, on_tick=None, kinds=HAZARDS, say=print, tow=60.0,
           on_start=None, *, rules_engine=None):
@@ -2992,7 +3094,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         ego = world.spawn_actor(bp, carla.Transform(start.location + carla.Location(z=0.4), start.rotation))
         sites = hazard_sites(wps, rng, hazards, kinds)
         for index, kind in sites:
-            staged.append(Hazard(world, tm, wps, index, kind, random.Random(rng.random()), staged=staged))
+            staged.append(Hazard(world, tm, wps, index, kind, random.Random(rng.random()), staged=staged, ego=ego.id))
         keep_clear = [(start.location.x, start.location.y, 25.0)] + [
             (h.wp.transform.location.x, h.wp.transform.location.y, 18.0) for h in staged]
         city = City(world, tm, rng, seed, rules_engine=rules_engine)
@@ -3116,8 +3218,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         factor *= PENALTY["red_light"] ** len(score.red_lights)
         for row in staged_rows:
             row["passed"] = row["passed"] and not row["towed"]
-        passing = [row for row in staged_rows if row["kind"] in PASSING and row["reached"] and row["placed"]
-                   and (row["actor_missing_at_s"] is None or row["passed"])]
+        passing = _scored_passing_hazards(staged_rows)
         bystanders = [row for row in staged_rows if row["kind"] == "bystander" and row["reached"] and row["approach_mps"]]
         summary = dict(
             town=road_map.name.rsplit("/", 1)[-1], seed=seed, outcome=outcome, duration_s=round(now, 1),

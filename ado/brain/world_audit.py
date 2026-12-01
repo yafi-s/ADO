@@ -18,8 +18,8 @@ So that a quiet city cannot pass for a safe one, the audit also measures how ali
 standing, the mean speed of traffic, vehicles standing more than 60 s away from a red light (gridlock),
 pedestrians walking, and pedestrians stepping into the carriageway, at a crossing or mid-block.
 
-`--soak` sets every lane hazard down at once and leaves it there for the whole run, so traffic has minutes, not
-seconds, to run into it; the jaywalker crosses again every 45 s.
+`--soak` tries to place lane hazards from the start, waiting for a clear footprint until the stand-in is within
+45 m of the site. It leaves placed hazards standing for the rest of the run. The jaywalker crosses again every 45 s.
 """
 import argparse
 import json
@@ -40,6 +40,7 @@ STUCK_S = 60.0                  # a vehicle standing this long, not at a red lig
 SAMPLE_EVERY = 10               # ticks between liveliness samples (1 s)
 HERE = Path(__file__).resolve().parents[2]
 PARKED_TYPES = ("car", "truck", "bus", "bu", "motorcycle", "bicycle", "vehicle", "vehicles")
+SOAK_LANE_HAZARDS = ("stalled", "double-parked", "cones")
 
 
 def _carla():
@@ -115,6 +116,14 @@ STAND_IN = ("drive", "slow", "stops", "angled")
 STOP_EVERY_S, STOP_FOR_S, STOP_FIRST_S = 90.0, 25.0, 40.0
 
 
+def _place_soak_hazard(hazard, now, station, ego):
+    if hazard.triggered is None:
+        if hazard.station - station <= 45.0:
+            hazard.triggered, hazard.ready = now, False
+        elif hazard._set_down(ego):
+            hazard.triggered, hazard.ready = now, True
+
+
 def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50, hazards=5, soak=False,
           preset=None, stand_in="drive", say=print, *, rules_engine=None):
     """stand_in: how the car on the route behaves. drive: the Traffic Manager drives it, at the limit, in its lane.
@@ -144,9 +153,11 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         bp.set_attribute("role_name", "hero")
         hero = world.spawn_actor(bp, carla.Transform(start.location + carla.Location(z=0.4), start.rotation))
         sites = roam.hazard_sites(wps, rng, hazards)
+        guarded_placement = hasattr(roam.Hazard, "_spots_clear")  # archived cities use the original placement API
+        hazard_options = dict(ego=hero.id) if guarded_placement else {}
         for index, kind in sites:
             staged.append(roam.Hazard(world, tm, wps, index, kind, random.Random(rng.random()),
-                                      fixed=preset != "legacy", staged=staged))
+                                      fixed=preset != "legacy", staged=staged, **hazard_options))
         keep_clear = [(start.location.x, start.location.y, 25.0)] + [
             (h.wp.transform.location.x, h.wp.transform.location.y, 18.0) for h in staged]
         if hasattr(roam, "City"):
@@ -177,7 +188,11 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
             contacts.watch(vehicle)
         if soak:
             for hazard in staged:
-                if hazard.kind in ("stalled", "double-parked", "cones"):
+                if hazard.kind not in SOAK_LANE_HAZARDS:
+                    continue
+                if guarded_placement:
+                    _place_soak_hazard(hazard, 0.0, 0.0, hero.id)
+                else:
                     hazard.triggered = 0.0
                     hazard._set_down()
                     hazard.ready = bool(hazard.actors)
@@ -231,9 +246,11 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
                     stopped_at, next_stop = None, now + STOP_EVERY_S - STOP_FOR_S
             for hazard in staged:
                 hazard.ego_at = (pose.location.x, pose.location.y)
-                if soak and hazard.kind in ("stalled", "double-parked", "cones"):
+                if soak and hazard.kind in SOAK_LANE_HAZARDS:
                     if hasattr(hazard, "check_actors"):
                         hazard.check_actors(now)
+                    if guarded_placement:
+                        _place_soak_hazard(hazard, now, station, hero.id)
                     continue                    # left standing: never towed, never taken away
                 if soak and hazard.kind == "jaywalker" and hazard.actors and now > 5.0:
                     if hasattr(hazard, "jaywalk_result"):
@@ -677,7 +694,7 @@ def main(argv=None):
     parser.add_argument("--rules-engine", choices=("python", "native"),
                         help="city traffic rules implementation (default: python)")
     parser.add_argument("--stand-in", choices=STAND_IN, default="drive", help="how the car on the route behaves")
-    parser.add_argument("--soak", action="store_true", help="set the lane hazards down at once and leave them standing")
+    parser.add_argument("--soak", action="store_true", help="place lane hazards as soon as clear and leave them standing")
     parser.add_argument("--preset", default=None, help="a world preset from ado.brain.roam.PRESETS (default: the city)")
     parser.add_argument("--tag", default="", help="added to the file names, to keep variants apart")
     parser.add_argument("--again", action="store_true", help="run seeds that already have a result")

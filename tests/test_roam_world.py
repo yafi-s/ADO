@@ -701,7 +701,7 @@ class JaywalkerGate(unittest.TestCase):
         actor.get_velocity = lambda: actor.pose.get_forward_vector() * speed
         return actor
 
-    def stage(self, *, far_side=True, fixed=True):
+    def stage(self, *, far_side=True, fixed=True, kind="jaywalker", traffic=()):
         kerb = self.carla.LaneType.Sidewalk
         near = SimpleNamespace(transform=self.pose(0.0, 6.0), lane_id=-2, lane_type=kerb, lane_width=2.0)
         far = SimpleNamespace(transform=self.pose(0.0, -12.0, 180.0), lane_id=2, lane_type=kerb, lane_width=2.0)
@@ -713,17 +713,18 @@ class JaywalkerGate(unittest.TestCase):
                                      get_left_lane=lambda: far if far_side else opposing) for i in range(61)]
         self.hero = self.car(1, -20.0, 0.0)
         self.walker = Mock(id=2, type_id="walker.pedestrian.test", is_alive=True)
-        self.actors = self.Actors([self.hero, self.walker])
+        self.actors = self.Actors([self.hero, *traffic])
 
         def spawn(_blueprint, pose):
             self.walker.get_transform.return_value = pose
             self.walker.get_location.return_value = pose.location
+            self.actors.append(self.walker)
             return self.walker
 
         world = SimpleNamespace(get_actors=lambda *_: self.actors, get_actor=self.actors.find,
-                                try_spawn_actor=spawn,
+                                try_spawn_actor=Mock(side_effect=spawn),
                                 get_blueprint_library=lambda: Library([Blueprint(self.walker.type_id)]))
-        self.hazard = roam.Hazard(world, None, waypoints, 30, "jaywalker", random.Random(0), fixed=fixed)
+        self.hazard = roam.Hazard(world, None, waypoints, 30, kind, random.Random(0), fixed=fixed, ego=self.hero.id)
 
     def step(self, now, *, relative_station=-20.0, speed=6.0):
         pose = self.hero.pose
@@ -735,6 +736,52 @@ class JaywalkerGate(unittest.TestCase):
         self.assertEqual(control.speed, 1.5)
         self.assertAlmostEqual(control.direction.x, 0.0)
         self.assertAlmostEqual(control.direction.y, -1.0)
+
+    def test_occupied_pavement_retries_before_the_approach_and_keeps_the_walkers_pose(self):
+        for kind in ("jaywalker", "bystander"):
+            for fixed in (True, False):
+                with self.subTest(kind=kind, fixed=fixed):
+                    traffic = self.car(3, 0.0 if fixed else -10.0, 6.0)
+                    if kind == "bystander" and fixed:
+                        traffic.type_id = "walker.pedestrian.other"
+                    self.stage(kind=kind, fixed=fixed, traffic=[traffic])
+                    spawn = self.hazard.world.try_spawn_actor
+                    drawn = self.hazard.rng.getstate()
+                    spawn.assert_not_called()
+                    self.step(0.1, relative_station=-52.0)
+                    spawn.assert_not_called()
+                    self.assertFalse(self.hazard.ready)
+
+                    # Only the stationary hero remains at the proposed spot, outside the scoring approach.
+                    self.actors.remove(traffic)
+                    self.hero.pose = self.pose(0.0, 6.0)
+                    self.hero.get_velocity = self.carla.Vector3D
+                    self.step(0.2, relative_station=-51.0)
+                    bp, pose = spawn.call_args.args
+                    self.assertEqual((bp.id, pose.location.x, pose.location.y, pose.location.z, pose.rotation.yaw),
+                                     (self.walker.type_id, 0.0, 6.0, 1.0, -90.0))
+                    self.assertEqual(self.hazard.actors, [self.walker])
+                    self.assertTrue(self.hazard.ready)
+                    self.step(0.3, relative_station=-50.0)
+                    spawn.assert_called_once()
+                    self.assertEqual(self.hazard.rng.getstate(), drawn)
+                    self.walker.apply_control.assert_not_called()
+
+    def test_occupied_pavement_is_skipped_once_approach_scoring_or_departure_is_due(self):
+        for kind, speed, ahead in (("bystander", 4.0, 40.0), ("jaywalker", 4.0, 40.0),
+                                   ("jaywalker", 12.0, 54.0)):
+            with self.subTest(kind=kind, speed=speed):
+                traffic = self.car(3, 0.0, 6.0)
+                self.stage(kind=kind, traffic=[traffic])
+                self.step(0.1, relative_station=-ahead - 1.0, speed=speed)
+                self.actors.remove(traffic)
+                self.step(0.2, relative_station=-ahead, speed=speed)
+                self.step(0.3, relative_station=15.0, speed=speed)
+                self.step(0.4, relative_station=-60.0, speed=speed)
+                self.hazard.world.try_spawn_actor.assert_not_called()
+                row = self.hazard.summary(0.4, speed)
+                self.assertFalse(row["placed"] or row["reached"] or row["passed"])
+                self.assertIsNone(self.hazard.triggered)
 
     def test_a_rotated_offset_rear_quarter_blocks_until_the_full_box_clears(self):
         self.stage()
@@ -972,6 +1019,262 @@ class JaywalkerGate(unittest.TestCase):
               patch.object(world_audit, "Contacts", return_value=contacts), patch.object(roam.sim, "watch_memory")):
             record = world_audit.audit(world, Mock(), seed=1, minutes=0.85, soak=True, rules_engine="python")
         return motion, record["hazards"][0]
+
+
+class HazardSetDown(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.carla = roam._carla()
+        except ImportError:
+            self.skipTest("CARLA is required for bounding-box geometry")
+        self.enterContext(patch.object(roam, "lane_beside", return_value="left"))
+
+    def body(self, type_id, x, y, *, yaw=0.0, velocity=(0.0, 0.0), extent=(2.4, 0.9),
+             offset=0.0, box_yaw=0.0):
+        carla = self.carla
+        pose = carla.Transform(carla.Location(x, y, 0.0), carla.Rotation(yaw=yaw))
+        box = carla.BoundingBox(carla.Location(offset, 0.0, 0.8), carla.Vector3D(*extent, 0.8))
+        box.rotation = carla.Rotation(yaw=box_yaw)
+        actor = Mock(id=len(self.actors) + 1, type_id=type_id, is_alive=True, bounding_box=box,
+                     attributes={"number_of_wheels": "4"})
+        actor.get_transform.return_value = pose
+        actor.get_location.return_value = pose.location
+        actor.get_velocity.return_value = carla.Vector3D(*velocity, 0.0)
+        actor.destroy.side_effect = lambda: setattr(actor, "is_alive", False)
+        self.actors.append(actor)
+        return actor
+
+    def move(self, actor, x, y):
+        pose = actor.get_transform()
+        pose.location = self.carla.Location(x, y, pose.location.z)
+        actor.get_location.return_value = pose.location
+
+    def stage(self, kind="double-parked", *, fixed=True, x=0.0, y=0.0, yaw=0.0):
+        carla = self.carla
+        rotation = carla.Rotation(yaw=yaw)
+        forward = rotation.get_forward_vector()
+
+        def waypoint(along):
+            pose = carla.Transform(carla.Location(x, y, 0.0) + forward * along, rotation)
+            return SimpleNamespace(transform=pose, lane_width=3.5, is_junction=False,
+                                   next=lambda distance: [waypoint(along + distance)])
+
+        route = [waypoint((i - 80) * roam.STEP) for i in range(100)]
+        self.actors = JaywalkerGate.Actors()
+        self.hero = self.body("vehicle.hero", x - 120.0 * forward.x, y - 120.0 * forward.y)
+        self.spawned = []
+        dimensions = {"vehicle.sprinter.mercedes": (2.958, 0.994), "vehicle.audi.a2": (1.9, 0.9),
+                      "static.prop.trafficcone01": (0.48, 0.48)}
+
+        def spawn(bp, pose):
+            actor = self.body(bp.id, pose.location.x, pose.location.y, yaw=pose.rotation.yaw,
+                              extent=dimensions[bp.id])
+            actor.get_transform.return_value = pose
+            actor.get_location.return_value = pose.location
+            self.spawned.append(actor)
+            return actor
+
+        library = Library([Blueprint(name) for name in dimensions])
+        world = SimpleNamespace(get_actors=lambda: self.actors, get_actor=self.actors.find,
+                                get_blueprint_library=lambda: library, try_spawn_actor=spawn,
+                                get_map=lambda: SimpleNamespace(get_waypoint=lambda at: waypoint(0.0)))
+        self.hazard = roam.Hazard(world, Mock(), route, 80, kind, random.Random(0), fixed=fixed)
+        self.site_station = self.hazard.station
+
+    def step(self, now, ahead=80.0):
+        at = self.hero.get_location()
+        self.hazard.ego_at = (at.x, at.y)
+        self.hazard.step(now, self.site_station - ahead, 6.0, 0.1, ego=self.hero.id)
+
+    def assert_waiting(self):
+        self.assertIsNone(self.hazard.triggered)
+        self.assertFalse(self.hazard.ready)
+        self.assertEqual(self.spawned, [])
+
+    def assert_staged(self, now, count=1):
+        self.assertEqual(self.hazard.triggered, now)
+        self.assertTrue(self.hazard.ready)
+        self.assertEqual(len(self.spawned), count)
+        self.assertEqual(self.hazard.actors, self.spawned)
+
+    def test_parked_van_waits_for_a_rotated_offset_body_or_pedestrian_then_retries(self):
+        for fixed in (True, False):
+            for vehicle in (True, False):
+                with self.subTest(fixed=fixed, vehicle=vehicle):
+                    self.stage(fixed=fixed)
+                    if vehicle:
+                        # Nearest edge is at y=3.06 after both rotations and the local offset.
+                        blocker = self.body("vehicle.van", 0.0, 6.9, yaw=40.0, extent=(3.2, 0.9),
+                                            offset=-1.0, box_yaw=50.0)
+                    else:
+                        blocker = self.body("walker.pedestrian.0001", 0.0, 3.4, extent=(0.3, 0.3))
+                    # The Sprinter's right side is at y=2.34. Neither body covers its spawn origin.
+                    self.step(1.0)
+                    self.assert_waiting()
+                    self.move(blocker, 0.0, 9.0)
+                    self.step(1.1)
+                    self.assert_staged(1.1)
+
+    def test_clearance_uses_the_selected_models_box_and_the_distance_around_its_corner(self):
+        self.stage()
+        # A live copy supplies the box at the new pose, including its one-metre local offset.
+        model = self.body("vehicle.sprinter.mercedes", -50.0, 30.0, yaw=77.0, extent=(3.0, 1.0), offset=1.0)
+        blocker = self.body("walker.pedestrian.0001", 5.25, 1.35, extent=(0.25, 0.25))
+        spawn = self.hazard.world.try_spawn_actor
+
+        def spawn_model(bp, pose):
+            actor = spawn(bp, pose)
+            actor.bounding_box = model.bounding_box
+            return actor
+
+        self.hazard.world.try_spawn_actor = spawn_model
+        self.step(1.0)                             # exactly 1 m beyond the nose at x=4
+        self.assert_waiting()
+        self.move(blocker, 5.0, 3.35)              # 0.75 m on each axis, 1.06 m corner to corner
+        self.step(1.1)
+        self.assert_staged(1.1)
+
+    def test_off_route_vehicle_crossing_within_three_seconds_holds_the_spawn(self):
+        # Yaw points east in every case. At x=4.85 only the vehicle's rear crosses the Sprinter.
+        for x, y, vy, blocked in ((0.0, 16.35, -7.0, True), (4.85, 16.35, -7.0, True), (0.0, 16.35, 7.0, False),
+                                  (0.0, 31.35, -7.0, False), (12.0, 16.35, -7.0, False)):
+            with self.subTest(x=x, y=y, vy=vy):
+                self.stage()
+                self.body("vehicle.tesla", x, y, velocity=(0.0, vy))
+                self.step(1.0)
+                if blocked:
+                    self.assert_waiting()
+                else:
+                    self.assert_staged(1.0)
+
+    def test_seed_nine_turning_tesla_prevents_the_double_parked_sprinter(self):
+        # In seed 9 the Sprinter appeared at (-103.9, 94.4), yaw -105, 105.8 m ahead.
+        yaw = -105.0
+        right = self.carla.Rotation(yaw=yaw).get_right_vector()
+        self.stage(x=-103.9 - 1.35 * right.x, y=94.4 - 1.35 * right.y, yaw=yaw)
+        # The Tesla moved from (-100.8, 98.3) to (-101.1, 97.6) in the preceding 0.1 s.
+        scale = 7.3 / math.hypot(0.3, 0.7)
+        self.body("vehicle.tesla.model3", -101.1, 97.6, yaw=-108.0,
+                  velocity=(-0.3 * scale, -0.7 * scale))
+        self.assertTrue(self.hazard._clear(self.hero.id, self.site_station - 105.8))
+        self.step(375.4, ahead=105.8)
+        self.assert_waiting()
+
+    def test_taper_waits_for_its_last_cone_before_spawning_its_first(self):
+        for fixed in (True, False):
+            with self.subTest(fixed=fixed):
+                self.stage("cones", fixed=fixed)
+                blocker = self.body("walker.pedestrian.0001", 5.0, -2.45, extent=(0.3, 0.3))
+                self.step(1.0)
+                self.assert_waiting()
+                self.actors.remove(blocker)
+                self.step(1.1)
+                self.assert_staged(1.1, count=3)
+                for actor, (x, y) in zip(self.spawned, ((0.0, 1.575), (2.5, 0.0), (5.0, -1.575))):
+                    self.assertAlmostEqual(actor.get_location().x, x, places=4)
+                    self.assertAlmostEqual(actor.get_location().y, y, places=4)
+
+    def test_refused_middle_cone_removes_the_partial_taper_before_retry(self):
+        self.stage("cones")
+        spawn = self.hazard.world.try_spawn_actor
+
+        def try_spawn(bp, pose):
+            return None if pose.location.x == 2.5 else spawn(bp, pose)
+
+        self.hazard.world.try_spawn_actor = try_spawn
+        self.step(1.0)
+        self.assertIsNone(self.hazard.triggered)
+        self.assertFalse(self.hazard.ready)
+        self.assertEqual(self.hazard.actors, [])
+        self.assertEqual(len(self.spawned), 1)
+        self.spawned[0].destroy.assert_called_once_with()
+        self.assertFalse(self.spawned[0].is_alive)
+        self.hazard.world.try_spawn_actor = spawn
+        self.step(1.1)
+        self.assertEqual(self.hazard.triggered, 1.1)
+        self.assertTrue(self.hazard.ready)
+        live_cones = [a for a in self.actors if a.is_alive and a.type_id.startswith("static.prop.")]
+        self.assertEqual(self.hazard.actors, live_cones)
+        self.assertEqual([a.get_location().x for a in live_cones], [0.0, 2.5, 5.0])
+
+    def test_slow_van_waits_for_a_crossing_mover_outside_its_twenty_metre_guard(self):
+        self.stage("slow-lead")
+        mover = self.body("vehicle.tesla", 0.0, 23.0, velocity=(0.0, -8.0))
+        self.step(1.0, ahead=125.0)
+        self.assert_waiting()
+        self.actors.remove(mover)
+        # This standing vehicle misses the proposed van but remains inside the existing 20 m guard.
+        parked = self.body("vehicle.parked", 16.0, 6.0)
+        self.step(1.1, ahead=124.0)
+        self.assert_waiting()
+        self.actors.remove(parked)
+        self.step(1.2, ahead=123.0)
+        self.assert_staged(1.2)
+        self.hazard.tm.set_desired_speed.assert_called_once_with(self.spawned[0], roam.SLOW_LEAD_KMH)
+
+    def test_legacy_slow_vehicle_retries_while_its_approach_is_still_ahead(self):
+        self.stage("slow-lead", fixed=False)
+        blocker = self.body("walker.pedestrian.0001", 0.0, 1.4, extent=(0.3, 0.3))
+        self.step(1.0, ahead=80.0)
+        self.assert_waiting()
+        self.actors.remove(blocker)
+        self.step(1.1, ahead=79.0)
+        self.assert_staged(1.1)
+        self.assertEqual(self.spawned[0].type_id, "vehicle.audi.a2")
+
+    def test_stalled_car_uses_the_guard_when_there_is_no_lead_to_claim(self):
+        self.stage("stalled")
+        blocker = self.body("walker.pedestrian.0001", 0.0, 1.5, extent=(0.3, 0.3))
+        self.step(1.0)
+        self.assert_waiting()
+        self.actors.remove(blocker)
+        self.step(1.1)
+        self.assert_staged(1.1)
+        self.assertEqual(self.spawned[0].type_id, "vehicle.audi.a2")
+        self.assertFalse(self.hazard.broke_down)
+
+    def test_stationary_hero_is_exempt_but_traffic_between_hero_and_site_still_holds(self):
+        self.stage()
+        # A route that doubles back can pass close to the hero at an earlier route station.
+        self.move(self.hero, 0.0, 1.35)
+        traffic = self.body("vehicle.traffic", -30.0, 0.0)
+        self.step(1.0)
+        self.assert_waiting()
+        self.actors.remove(traffic)
+        self.step(1.1)
+        self.assert_staged(1.1)
+
+    def test_hero_on_a_crossing_route_holds_the_spawn_until_its_track_clears(self):
+        self.stage()
+        self.move(self.hero, 0.0, 16.35)
+        self.hero.get_velocity.return_value = self.carla.Vector3D(0.0, -7.0, 0.0)
+        self.step(1.0)
+        self.assert_waiting()
+        self.hero.get_velocity.return_value = self.carla.Vector3D(0.0, 7.0, 0.0)
+        self.step(1.1)
+        self.assert_staged(1.1)
+
+    def test_blocked_site_expires_without_a_scored_encounter(self):
+        for kind, fixed, start, expires in (("double-parked", True, 80.0, 45.0), ("cones", True, 80.0, 45.0),
+                                            ("slow-lead", True, 120.0, 89.9), ("slow-lead", False, 80.0, 39.9)):
+            with self.subTest(kind=kind, fixed=fixed):
+                self.stage(kind, fixed=fixed)
+                blocker = self.body("walker.pedestrian.0001", 0.0, 1.35, extent=(0.3, 0.3))
+                self.step(1.0, start)
+                self.assert_waiting()
+                self.step(4.0, expires)
+                self.actors.remove(blocker)
+                self.step(5.0, start)  # Even a return to the staging window cannot reopen it.
+                self.step(20.0, -15.0)
+                self.assertEqual(self.spawned, [])
+                row = self.hazard.summary(20.0, 6.0)
+                self.assertFalse(row["placed"])
+                self.assertFalse(row["reached"])
+                self.assertFalse(row["passed"])
+                self.assertIsNone(row["took_s"])
+                self.assertNotIn("lost_s", row)
+                placed = dict(row, placed=True, reached=True)
+                self.assertEqual(roam._scored_passing_hazards([row, placed]), [placed])
 
 
 class StalledLeadOwnership(unittest.TestCase):
@@ -2038,6 +2341,74 @@ class Audit(unittest.TestCase):
         self.assertEqual(len(heard.take(1.0)), 0)          # the same scrape
         heard.queue = [(3, 10, 20, "vehicle.a", 5.0)]
         self.assertEqual(len(heard.take(5.0)), 1)          # a new contact
+
+    def test_soak_retries_clearance_from_the_start_until_the_approach_closes(self):
+        from ado.brain import world_audit
+
+        try:
+            carla = world_audit._carla()
+        except ImportError:
+            self.skipTest("CARLA is required for the stand-in's pose")
+        hero = Mock(id=1, type_id="vehicle.lincoln.mkz", is_alive=True)
+        hero.get_velocity.return_value = carla.Vector3D(x=6.0)
+        pose = carla.Transform()
+        hero.get_transform.return_value = pose
+        wps = [SimpleNamespace(transform=carla.Transform(carla.Location(x=x)), is_junction=False)
+               for x in range(0, 501, 2)]
+        world = Mock()
+        world.spawn_actor.return_value = hero
+        world.get_settings.return_value.fixed_delta_seconds = 0.1
+        world.get_map.return_value.get_crosswalks.return_value = []
+        frame = 0
+        drive = [100.0, 104.0, 105.0, 210.0, 214.0, 215.0, 230.0, 330.0, 360.0]
+
+        def tick():
+            nonlocal frame
+            frame += 1
+            if frame > 15:
+                pose.location = carla.Location(x=drive[min(frame - 16, len(drive) - 1)])
+
+        world.tick.side_effect = tick
+        world.get_snapshot.side_effect = lambda: SimpleNamespace(timestamp=SimpleNamespace(elapsed_seconds=frame / 10))
+
+        def lane_hazard(kind, station, clear_at):
+            hazard = SimpleNamespace(kind=kind, station=station, wp=wps[int(station / roam.STEP)],
+                                     actors=[], ready=False, triggered=None, towed=False, passed=None, stopped_s=60.0,
+                                     check_actors=Mock(), step=Mock(), destroy=Mock())
+            attempts = []
+
+            def try_place(ego):
+                attempts.append((frame, ego, hazard.triggered))
+                if frame < clear_at:
+                    return False
+                hazard.actors.append(SimpleNamespace(id=2))
+                return True
+
+            hazard._set_down = Mock(side_effect=try_place)
+            return hazard, attempts
+
+        cones, cone_attempts = lane_hazard("cones", 150.0, 16)
+        parked, parked_attempts = lane_hazard("double-parked", 260.0, 21)
+        make_hazard = Mock(side_effect=[cones, parked], _spots_clear=Mock())
+        made = Mock(pace={}, stats={}, rules={"fleet": "all"})
+        made.populate.return_value = ([], {})
+        contacts = Mock()
+        contacts.take.return_value = []
+        with (patch.multiple(roam, choose_route=Mock(return_value=wps), Hazard=make_hazard,
+                             hazard_sites=Mock(return_value=[(75, "cones"), (130, "double-parked")]),
+                             City=Mock(return_value=made)),
+              patch.object(world_audit, "Contacts", return_value=contacts), patch.object(roam.sim, "watch_memory")):
+            record = world_audit.audit(world, Mock(), seed=1, minutes=0.02, soak=True, rules_engine="python")
+
+        self.assertEqual(cone_attempts, [(15, hero.id, None), (16, hero.id, None)])
+        self.assertEqual(parked_attempts, [(attempt, hero.id, None) for attempt in range(15, 21)])
+        self.assertAlmostEqual(parked.triggered, 0.6)
+        self.assertEqual([(h["placed"], h["towed"], h["actors"]) for h in record["hazards"]],
+                         [(True, False, 1), (False, False, 0)])
+        for hazard, call in zip((cones, parked), make_hazard.call_args_list):
+            self.assertEqual(call.kwargs["ego"], hero.id)
+            hazard.step.assert_not_called()
+            hazard.destroy.assert_not_called()
 
 
 if __name__ == "__main__":
