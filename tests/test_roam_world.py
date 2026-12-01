@@ -760,13 +760,63 @@ class JaywalkerGate(unittest.TestCase):
         self.assertEqual(self.hazard.summary(1.2, 6.0)["gated_s"], 0.2)
         self.assert_walks()
 
-    def test_stopped_and_exact_half_mps_traffic_and_the_moving_hero_do_not_block(self):
+    def test_half_mps_and_slower_traffic_outside_half_a_metre_and_the_hero_allow_departure(self):
         self.stage()
         self.hero.pose = self.pose(-2.7, 0.0)
-        self.actors.extend([self.car(3, 0.0, -3.5, speed=0.0), self.car(4, 0.0, 3.5, speed=0.5)])
+        self.actors.extend([self.car(3, 3.0, -3.5, speed=0.0), self.car(4, 3.0, 3.5, speed=0.5)])
         self.step(1.0, relative_station=-2.7)
         self.assertEqual(self.hazard.triggered, 1.0)
         self.assert_walks()
+
+    def test_standing_van_holds_the_kerb_until_its_box_clears(self):
+        for fixed in (True, False):
+            with self.subTest(fixed=fixed):
+                self.stage(fixed=fixed)
+                van = self.car(3, 2.7, -3.5, speed=0.0)   # the side of the box is 0.3 m from the line
+                self.actors.append(van)
+                get_actors = self.hazard.world.get_actors = Mock(return_value=self.actors)
+                self.step(1.0)
+                self.assertIsNone(self.hazard.triggered)
+                self.assertFalse(self.hazard.in_encounter)
+                self.walker.apply_control.assert_not_called()
+                self.actors.remove(van)
+                self.step(1.1)
+                self.assert_walks()
+                self.assertEqual(get_actors.call_count, 2)
+                self.assertEqual(self.hazard.triggered, 1.1)
+                row = self.hazard.summary(1.1, 6.0)
+                self.assertEqual((row["gated_s"], row["walk_held_s"]), (0.1, 0.0))
+
+    def test_walking_holds_the_actual_next_step_for_a_van_or_hero_then_resumes(self):
+        for fixed in (True, False):
+            for use_hero in (True, False):
+                with self.subTest(fixed=fixed, use_hero=use_hero):
+                    self.stage(fixed=fixed)
+                    self.step(1.0)
+                    self.assert_walks()
+                    progress = self.hazard.walked
+                    # The observed pose is off the original line. Only the end of the next step
+                    # comes within 0.4 m of the box, which covers this height.
+                    at = self.carla.Location(5.0, 3.0, 2.0)
+                    self.walker.get_transform.return_value = self.carla.Transform(at)
+                    self.walker.get_location.return_value = at
+                    vehicle = self.hero if use_hero else self.car(3, 10.0, 0.0, speed=0.0)
+                    if not use_hero:
+                        self.actors.append(vehicle)
+                    vehicle.pose = self.pose(5.0, 1.61, z=1.1)
+                    for now in (1.1, 1.2):
+                        self.step(now)
+                        self.assertEqual(self.walker.apply_control.call_args.args[0].speed, 0.0)
+                        self.assertEqual(self.hazard.walked, progress)
+                        self.assertTrue(self.hazard.in_encounter)
+                        self.assertEqual(self.hazard.triggered, 1.0)
+                    self.walker.set_transform.assert_not_called()
+                    vehicle.pose = self.pose(5.0, 1.61, z=6.0)    # clears the 3D chord
+                    self.step(1.3)
+                    self.assert_walks()
+                    self.assertAlmostEqual(self.hazard.walked, progress + 1.5 * self.dt)
+                    row = self.hazard.summary(1.3, 6.0)
+                    self.assertEqual((row["walk_held_s"], row["gated_s"]), (0.2, 0.0))
 
     def test_guards_the_whole_crossing_and_measures_from_finite_endpoints(self):
         # With sidewalks the gate extends from y=7 to -13. Without a far sidewalk it ends at y=-7.25.
@@ -788,7 +838,7 @@ class JaywalkerGate(unittest.TestCase):
         self.step(1.0)                           # the walker's actual line is now x=4
         self.assertIsNone(self.hazard.triggered)
 
-    def test_clear_start_matches_legacy_timing_and_later_traffic_cannot_pause_it(self):
+    def test_clear_start_matches_legacy_timing_and_later_traffic_beyond_the_next_step_is_clear(self):
         for fixed, speed, threshold in ((False, 6.0, 27.0), (True, 6.0, 27.0),
                                         (False, 0.0, 11.25), (True, 0.0, 11.25)):
             with self.subTest(fixed=fixed, speed=speed):
@@ -1318,7 +1368,7 @@ class Kerb(unittest.TestCase):
     def test_a_continuous_wait_across_pedestrians_gets_priority_at_the_projected_crossing(self):
         made = self.made
         made.rules = dict(roam.LEGACY, yield_to_walkers=True, walkers_look=True)
-        made.vehicles = [vehicle(3, 0.5, 0.0)[0]]
+        made.vehicles = [vehicle(3, 0.5, 1.3)[0]]   # approaching walker is clear of the body, its next step still ahead
         made.vehicles[0].get_angular_velocity = lambda: SimpleNamespace(z=0.0)
         made.world.get_actors = lambda: SimpleNamespace(filter=lambda _: [])
         made.tm = SimpleNamespace(set_desired_speed=lambda *args: None)
@@ -1608,6 +1658,10 @@ class Town10Kerb(unittest.TestCase):
         from tests.test_city_native import town10_kerb_wait
         town10_kerb_wait(self, self.road, "python")
 
+    def test_sprinter_waits_for_a_walker_beside_its_rear_half(self):
+        from tests.test_city_native import sprinter_side
+        sprinter_side(self, self.road, "python")
+
     def test_impala_nudges_the_walker_to_a_reachable_sidewalk(self):
         from tests.test_city_native import impala_nudge
         self.assertNotEqual(impala_nudge(self, self.road, "python")[0],
@@ -1801,6 +1855,167 @@ class Merging(unittest.TestCase):
         far = (SimpleNamespace(id=4), 30.0, 0.0, 0.0, 0.0, 2.4, 0.9)
         self.assertTrue(roam.City._boxed_in([standing], me, 0.0, 0.0, 0.0, 2.4))
         self.assertFalse(roam.City._boxed_in([beside, far], me, 0.0, 0.0, 0.0, 2.4))
+
+
+class DriveContacts(unittest.TestCase):
+    def test_city_contacts_are_reported_and_sensors_are_released(self):
+        class Location(SimpleNamespace):
+            def __init__(self, x=0.0, y=0.0, z=0.0):
+                super().__init__(x=x, y=y, z=z)
+
+            def __add__(self, other):
+                return Location(self.x + other.x, self.y + other.y, self.z + other.z)
+
+        def transform(location=None, rotation=None):
+            return SimpleNamespace(location=location or Location(), rotation=rotation or SimpleNamespace(yaw=0.0))
+
+        class Actors(list):
+            def filter(self, pattern):
+                return [actor for actor in self if actor.type_id.startswith(pattern.removesuffix("*"))]
+
+        carla = SimpleNamespace(Location=Location, Transform=transform, VehicleControl=SimpleNamespace,
+                                LaneType=SimpleNamespace(Any=0, Driving=1, Sidewalk=2))
+        frame, actors, sensors, cleanup = 0, {}, {}, []
+
+        def add_actor(aid, type_id, velocity):
+            actor = Mock(id=aid, type_id=type_id, is_alive=True, attributes={})
+            actor.get_velocity.return_value = velocity
+            actor.destroy.side_effect = lambda: retire(actor)
+            actors[aid] = actor
+            return actor
+
+        def retire(actor):
+            actor.is_alive = False
+            cleanup.append(("actor", actor.id))
+
+        def present(ids=None):
+            return Actors(actor for aid, actor in actors.items() if actor.is_alive and (ids is None or aid in ids))
+
+        def snapshot():
+            velocity = {1: Location(x=2.0), 2: Location(3.0, 4.0) if frame == 16 else Location(x=1.0),
+                        5: Location(y=8.0)}
+            bodies = {actor.id: SimpleNamespace(get_velocity=lambda v=velocity.get(actor.id, Location()): v)
+                      for actor in present()}
+            return SimpleNamespace(frame=frame, timestamp=SimpleNamespace(elapsed_seconds=frame / 10), find=bodies.get)
+
+        def spawn(blueprint, pose, attach_to=None):
+            if attach_to is None:
+                self.assertEqual(blueprint.attributes["role_name"], "hero")
+                hero = add_actor(1, blueprint.id, Location(x=2.0))
+                hero.get_transform.return_value = pose
+                hero.get_speed_limit.return_value = 36.0
+                hero.bounding_box.extent.x = 2.0
+                return hero
+            self.assertEqual(blueprint.id, "sensor.other.collision")
+            self.assertGreaterEqual(frame, 15)
+            self.assertNotIn(attach_to.id, sensors)
+            sensor = Mock(is_alive=True)
+            sensor.listen.side_effect = lambda callback: setattr(sensor, "callback", callback)
+            sensor.stop.side_effect = lambda: cleanup.append(("stop", attach_to.id))
+
+            def destroy():
+                self.assertTrue(attach_to.is_alive)
+                cleanup.append(("sensor", attach_to.id))
+                sensor.is_alive = False
+
+            sensor.destroy.side_effect = destroy
+            sensors[attach_to.id] = sensor
+            return sensor
+
+        def contact(own, other):
+            if own in sensors:
+                sensors[own].callback(SimpleNamespace(frame=16, timestamp=1.6, other_actor=actors[other],
+                                                       normal_impulse=Location(x=12.0)))
+
+        def tick():
+            nonlocal frame
+            frame += 1
+            if frame == 17:  # callbacks arrive a frame after the collision; speed and time belong to frame 16
+                contact(2, 4)
+                contact(2, 4)
+                contact(2, 5)
+                contact(5, 2)
+                contact(2, 1)
+                contact(1, 2)
+                actors[4].is_alive = actors[6].is_alive = False
+                actors[1].get_transform.return_value.location.x = 12.0
+            return frame
+
+        def populate(city, vehicles, walkers, keep_clear):
+            car = add_actor(2, "vehicle.city", Location())
+            body = add_actor(3, "walker.pedestrian.0001", Location())
+            controller = add_actor(6, "controller.ai.walker", Location())
+            city.vehicles = [car]
+            city.walkers = [body]
+            city.walker_of = {body.id: body}
+            city.pairs = [(controller, body)]
+            return [car, body, controller], dict(vehicles=1, walkers=1)
+
+        route = [SimpleNamespace(transform=transform(Location(x=x))) for x in range(0, 103, 2)]
+        road = SimpleNamespace(name="FakeTown", get_crosswalks=lambda: [], get_waypoint=lambda *args, **kwargs: None)
+        world = SimpleNamespace(
+            get_map=lambda: road, get_settings=lambda: SimpleNamespace(fixed_delta_seconds=0.1),
+            get_snapshot=snapshot, get_actors=present, get_actor=lambda aid: actors[aid] if actors[aid].is_alive else None,
+            get_blueprint_library=lambda: Library([]), spawn_actor=spawn, tick=tick)
+        def staged_hazard(kind, index, aid, type_id):
+            hazard = SimpleNamespace(kind=kind, wp=route[index], actors=[], missing_at=None, in_encounter=False, towed=False)
+            hazard.summary = lambda *args: dict(kind=kind, reached=False, placed=True, passed=False, towed=False)
+
+            def step(*args):
+                if not hazard.actors and hazard.missing_at is None:
+                    hazard.actors.append(add_actor(aid, type_id, Location()))
+                elif hazard.actors and not hazard.actors[0].is_alive:
+                    hazard.actors.clear()
+                    hazard.missing_at = args[0]
+
+            def destroy():
+                for actor in hazard.actors:
+                    if actor.is_alive:
+                        actor.destroy()
+
+            hazard.step = step
+            hazard.destroy = destroy
+            return hazard
+
+        staged = [staged_hazard("jaywalker", 10, 4, "walker.pedestrian.0002"),
+                  staged_hazard("slow-lead", 15, 5, "vehicle.stage")]
+        sites = [(10, staged[0].kind), (15, staged[1].kind)]
+        reader = Mock(route=[(wp.transform.location.x, 0.0) for wp in route])
+        reader.raw.return_value = dict(actors=[], lights=[])
+        reader.sample.return_value = dict(agent_mask=[], control_mask=[], lane_mask=[False], ego=[2.0])
+        planner = Mock()
+        planner.plan.return_value = np.array([[[1.0, 0.0], [2.0, 0.0]]]), np.array([1.0])
+
+        with (patch.dict("sys.modules", {"carla": carla}), patch.object(roam.sim, "watch_memory"),
+              patch.object(roam.sim, "STOP_AT_JUNCTION", False), patch.object(roam, "committed_gb", return_value=0.0),
+              patch.object(roam, "choose_route", return_value=route), patch.object(roam, "hazard_sites", return_value=sites),
+              patch.object(roam, "Hazard", side_effect=staged), patch.object(roam.City, "populate", populate),
+              patch.object(roam.City, "step")):
+            summary, trace = roam.drive(world, Mock(), planner, 1, length=22.0, vehicles=1, walkers=1, hazards=2,
+                                        tow=0.0, make_reader=lambda *args: reader)
+
+        self.assertEqual(summary["outcome"], "complete")
+        self.assertEqual(len(trace), 3)
+        self.assertEqual(summary["collisions"], 1)
+        contacts = summary["city_contacts"]
+        self.assertEqual(contacts["walkers_vanished"], 1)
+        self.assertEqual(len(contacts["vehicle_pedestrian"]), 1)
+        self.assertEqual(len(contacts["vehicle_vehicle"]), 1)
+        pedestrian = contacts["vehicle_pedestrian"][0]
+        self.assertEqual((pedestrian["t"], pedestrian["vehicle_id"], pedestrian["vehicle_type"]),
+                         (0.1, 2, "vehicle.city"))
+        self.assertEqual((pedestrian["other_id"], pedestrian["other_type"], pedestrian["vehicle_mps"], pedestrian["staged"]),
+                         (4, "walker.pedestrian.0002", 5.0, True))
+        vehicles = contacts["vehicle_vehicle"][0]
+        self.assertEqual({vehicles["vehicle_id"], vehicles["other_id"]}, {2, 5})
+        self.assertEqual({vehicles["vehicle_type"], vehicles["other_type"]}, {"vehicle.city", "vehicle.stage"})
+        self.assertEqual(vehicles["vehicle_mps"], {"vehicle.city": 5.0, "vehicle.stage": 8.0}[vehicles["vehicle_type"]])
+        self.assertEqual(set(sensors), {1, 2, 5})
+        for aid, sensor in sensors.items():
+            sensor.listen.assert_called_once()
+            sensor.stop.assert_called_once_with()
+            sensor.destroy.assert_called_once_with()
+            self.assertLess(cleanup.index(("stop", aid)), cleanup.index(("sensor", aid)))
 
 
 class Audit(unittest.TestCase):

@@ -290,6 +290,70 @@ def impala_approach(test, road, engine):
     return results
 
 
+def sprinter_side(test, road, engine):
+    """The stationary Sprinter must let a walker clear its rear flank before setting off."""
+    carla = roam._carla()
+    pose = carla.Transform(carla.Location(-101.04, 106.05), carla.Rotation(yaw=-116.0))
+    car = Vehicle(31, (-101.04, 106.05, -116.), 0.0, 2.958, .994)
+    car.transform = pose
+    bounds = carla.BoundingBox(carla.Location(z=.8), carla.Vector3D(2.958, .994, .8))
+    car.bounding_box = bounds
+    # A second car at the same pose is observable but belongs to another driver.
+    hero = Vehicle(85, car.row[1:4], 0., *car.row[5:])
+    city, commands = make_city(engine, road, [car, hero], 31, dict.fromkeys(
+        ("walkers_look", "merge_at_closures", "keep_walking", "curve_speed", "keep_clear", "gap_acceptance"), False))
+    city.vehicles = [car]
+    city.on_road = lambda at: True
+    city._path = lambda v, x, y, yaw, reach: city._arc(v, x, y, yaw, 0., reach)
+    walker = SimpleNamespace(id=74, is_alive=True, type_id="walker.pedestrian.test")
+    walker.get_location = lambda: at
+    staged = (SimpleNamespace(kind="bystander", actors=[walker]),)
+    car.get_transform = Mock(return_value=pose)
+    city.last_cmd[31] = .1   # a small earlier cap still requires an actual zero command
+    trace = []
+    for i, (gap, speed, z, holds) in enumerate(((.1, 0., 0., True), (.6, 0., 0., False),
+                                                (.1, .30, 0., False), (.1, .29, 0., True),
+                                                (.1, 0., 3., False))):
+        with test.subTest(engine=engine, gap=gap, speed=speed, z=z):
+            # Staged and city-owned walkers use the same observed coordinates.
+            city.walkers = [walker] if i >= 2 else []
+            car.velocity.x, car.velocity.y = speed, 0.
+            at = pose.transform(carla.Location(-2., .994 + gap, z))
+            city._step(i / 10, hero, () if city.walkers else staged, False)
+            if holds:
+                test.assertEqual(city.why, {31: "pedestrian 74"})
+                test.assertEqual(city.waiting, {31: (i / 10, 74)})
+                test.assertEqual(city.last_cmd, {31: 0.0})
+            else:
+                test.assertFalse(city.waiting or city.last_cmd or city.why)
+            trace.append((list(commands), dict(city.waiting), dict(city.last_cmd)))
+    test.assertEqual(car.get_transform.call_count, 5)
+    test.assertEqual([c[:2] for c in commands], [("set_desired_speed", 31),
+                     ("vehicle_percentage_speed_difference", 31)] * 2)
+
+    # Local centre/yaw change the side that is close. These two points give opposite
+    # answers for a rectangle centred and oriented at the actor origin.
+    bounds.location, bounds.rotation = carla.Location(.2, 1.2, .8), carla.Rotation(yaw=-18.)
+    local = carla.Transform(bounds.location, bounds.rotation)
+    for i, (side, likely) in enumerate(((1., True), (-1., False))):
+        at = pose.transform(local.transform(carla.Location(-2., side * (.994 + (.1 if likely else .6)), 0.)))
+        city._step(0.5 + i / 10, hero, (), False)
+        test.assertEqual(31 in city.waiting, likely)
+        trace.append((list(commands), dict(city.waiting), dict(city.last_cmd)))
+    # After a continuous city-owned wait, the usual nudge reaches its controller.
+    at = pose.transform(local.transform(carla.Location(-2., .994 + .1, 0.)))
+    brain = Mock(is_alive=True)
+    city.walker_of[74], city.goal[74] = walker, (brain, at, 1.5)
+    city.on_road = lambda at: False
+    city._pavement_point = lambda: at
+    city._step(1., hero, (), False)
+    city._step(1. + roam.NUDGE_S + .1, hero, (), False)
+    brain.set_max_speed.assert_called_once_with(1.5)
+    test.assertEqual(city.stats["nudges"], 1)
+    test.assertNotIn(hero.id, city.held)
+    return trace
+
+
 def mini_approach(test, road, engine):
     """Replay Mini 46 and walker 141 on Town10HD's turn onto crosswalk 11."""
     carla = roam._carla()
@@ -723,8 +787,8 @@ def step_decisions(city, hero, commands):
     for name in RULES:
         method = getattr(city, name)
 
-        def observed(*args, method=method, name=name):
-            method(*args)
+        def observed(*args, method=method, name=name, **kwargs):
+            method(*args, **kwargs)
             decisions[name] = (dict(args[-1]), dict(city.why), dict(city.stats))
 
         setattr(city, name, observed)
@@ -870,6 +934,9 @@ class CityNativeParity(unittest.TestCase):
                     self.assertEqual(outputs[0][1][1], "pedestrian 19")
                     self.assertEqual(outputs[0][2]["yield_ticks"], 4)
                     self.assertAlmostEqual(outputs[0][0][1], math.sqrt(10.5))
+
+    def test_sprinter_waits_for_a_walker_beside_its_rear_half(self):
+        assert_decisions(self, sprinter_side(self, self.road, "python"), sprinter_side(self, self.road, "native"))
 
     def test_impala_nudge_uses_the_same_clear_local_walk_in_both_engines(self):
         commands = []

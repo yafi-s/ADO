@@ -33,9 +33,9 @@ from pathlib import Path
 import numpy as np
 
 from . import roam, sim
+from .contacts import Contacts, PAIR_WINDOW_S
 
 WARMUP_TICKS = 30               # vehicles dropped onto their spawn points settle: contacts then are not driving
-PAIR_WINDOW_S = 3.0             # one long scrape between the same two actors is one contact
 STUCK_S = 60.0                  # a vehicle standing this long, not at a red light, is gridlock
 SAMPLE_EVERY = 10               # ticks between liveliness samples (1 s)
 HERE = Path(__file__).resolve().parents[2]
@@ -82,47 +82,6 @@ def inside(polygon, x, y):
 
 def per_hour(count, seconds):
     return round(count * 3600.0 / max(seconds, 1.0), 2)
-
-
-class Contacts:
-    """Collision sensors on vehicles. The callbacks only queue; the main loop sorts what they heard."""
-
-    def __init__(self, world):
-        self.world, self.sensors, self.queue, self.last = world, [], [], {}
-        self.blueprint = world.get_blueprint_library().find("sensor.other.collision")
-
-    def watch(self, vehicle):
-        carla = _carla()
-        sensor = self.world.spawn_actor(self.blueprint, carla.Transform(), attach_to=vehicle)
-        own = vehicle.id
-        sensor.listen(lambda event, own=own: self.queue.append(
-            (event.frame, own, event.other_actor.id if event.other_actor is not None else 0,
-             event.other_actor.type_id if event.other_actor is not None else "",
-             math.sqrt(event.normal_impulse.x ** 2 + event.normal_impulse.y ** 2 + event.normal_impulse.z ** 2))))
-        self.sensors.append(sensor)
-
-    def take(self, now):
-        """New contacts since the last call: (self id, other id, other type, impulse), one per pair per window."""
-        events, self.queue = self.queue, []
-        fresh = []
-        for _, own, other, kind, impulse in events:
-            key = (min(own, other), max(own, other)) if other else (own, kind)
-            seen = self.last.get(key)
-            self.last[key] = now
-            if seen is not None and now - seen < PAIR_WINDOW_S:
-                continue
-            fresh.append((own, other, kind, impulse))
-        return fresh
-
-    def close(self):
-        for sensor in self.sensors:
-            try:
-                if sensor.is_alive:
-                    sensor.stop()
-                    sensor.destroy()
-            except RuntimeError:
-                pass
-        self.sensors = []
 
 
 route_turns = roam.route_turns
