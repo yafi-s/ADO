@@ -202,57 +202,240 @@ def waypoint_pose(wp):
     return at.x, at.y, yaw
 
 
+def stop_corner_clearance(car, path, stop, edge):
+    """Signed distance of the closest physical box corner to the approach side of the paint."""
+    deltas = np.diff(path, axis=0)
+    distances = np.r_[0., np.cumsum(np.linalg.norm(deltas, axis=1))]
+    i = np.searchsorted(distances, stop, side="right") - 1
+    forward = deltas[i] / (distances[i + 1] - distances[i])
+    x, y = path[i] + (stop - distances[i]) * forward
+    return corner_clearance(car, (x, y, math.degrees(math.atan2(forward[1], forward[0]))), edge)
+
+
+def corner_clearance(car, pose, edge):
+    carla = roam._carla()
+    x, y, yaw = pose
+    transform = carla.Transform(carla.Location(x, y), carla.Rotation(yaw=yaw))
+    corners = np.array([(p.x, p.y) for p in car.bounding_box.get_world_vertices(transform)])
+    a, b = edge
+    tangent = (b - a) / np.linalg.norm(b - a)
+    outward = np.array([tangent[1], -tangent[0]])
+    projected = (corners - a) @ outward
+    # These approaches face the long near edge. Verify the closest perpendicular lies on its finite segment.
+    along = (corners[np.argmin(projected)] - a) @ tangent
+    assert 0. <= along <= np.linalg.norm(b - a), "corner projects beyond the painted edge"
+    return projected.min()
+
+
 def impala_approach(test, road, engine):
     """Check the stop station against both bumper corners on road 268's turning approach."""
     carla = roam._carla()
     contact = road.get_waypoint(carla.Location(-52.69, 34.48), lane_type=carla.LaneType.Driving)
     test.assertEqual((contact.road_id, contact.lane_id), (268, -1))
     walker = (SimpleNamespace(id=2), -49.2, 37.8, -1.2, 0.0, True)
-    results = []
-    for upstream_m, speed in ((6.0, 3.4), (8.0, 4.75), (10.0, 5.85)):
+
+    def at(upstream_m, speed):
         wp, = contact.previous(upstream_m)
         test.assertEqual((wp.road_id, wp.lane_id), (268, -1))
         x, y, yaw = waypoint_pose(wp)
         car = Vehicle(1, (x, y, yaw), speed, half_length=2.42, half_width=0.96)
         car.transform = carla.Transform(carla.Location(x, y), carla.Rotation(yaw=yaw))
         car.bounding_box = carla.BoundingBox(carla.Location(z=0.75), carla.Vector3D(*car.row[5:], 0.75))
+        return car
+
+    results = []
+    for upstream_m, speed, later_speed in ((8.0, 2.2, 3.4), (10.0, 4.0, 4.75), (12.0, 5.2, 5.85)):
+        car = at(upstream_m, speed)
+        x, y, yaw = car.row[1:4]
         city, _ = make_city(engine, road, [car], 0)
         poly = np.array(city.crossings[4])
         # The recorded walker is just outside the painted far edge; its body still overlaps it.
         far = poly[2] - poly[1]
         normal = np.array([-far[1], far[0]]) / np.linalg.norm(far)
         test.assertAlmostEqual((np.array(walker[1:3]) - poly[1]) @ normal, 0.168, delta=0.003)
-        near = poly[3] - poly[0]
-        normal = np.array([-near[1], near[0]]) / np.linalg.norm(near)
+        near_edge = poly[[0, 3]]
         reach = car.row[5] + speed * 1.5 + speed ** 2 / 7.0 + 8.0
         path = city._path(car, x, y, yaw, reach)
         segments = np.diff(path, axis=0)
         length = np.linalg.norm(segments, axis=1)
         stations = np.r_[0.0, np.cumsum(length)]
 
-        def bumper_intrusion(s):
-            i = np.searchsorted(stations, s, side="right") - 1
-            forward = segments[i] / length[i]
-            right = np.array([-forward[1], forward[0]])
-            front = path[i] + (s - stations[i] + car.row[5]) * forward
-            return max((front + side * car.row[6] * right - poly[0]) @ normal for side in (-1, 1))
-
         # The older rule stopped short of the point occupied by the walker. On this oblique
         # approach a front corner would already have passed the near edge at that stop.
         t = np.clip(((np.array(walker[1:3]) - path[:-1]) * segments).sum(axis=1) / length**2, 0, 1)
         i = np.linalg.norm(path[:-1] + t[:, None] * segments - walker[1:3], axis=1).argmin()
         old_stop = stations[i] + t[i] * length[i] - car.row[5] - 2.5
-        test.assertGreater(bumper_intrusion(old_stop), 0.5)
+        test.assertLess(stop_corner_clearance(car, path, old_stop, near_edge), -0.5)
         want = {}
         city._yield([car.row], {car.id}, [walker], want)
         test.assertEqual(city.why.get(car.id), "pedestrian 2")
         stop = want[car.id] ** 2 / 7.0
         test.assertGreater(stop, 0.0)
         test.assertGreaterEqual(stop, speed ** 2 / 7.0)  # achievable at 3.5 m/s²
-        test.assertLess(bumper_intrusion(stop), -0.2)
-        test.assertAlmostEqual(bumper_intrusion(stop + 1.0), 0.0, delta=0.015)
-        results.append(want[car.id])
+        test.assertAlmostEqual(stop_corner_clearance(car, path, stop, near_edge), 3.0, delta=0.015)
+        # Revisit the closer, faster poses from the earlier crosswalk-four regression. At
+        # first sight the buffered stop is now too late; a driver already committed retains it.
+        later = at(upstream_m - 2., later_speed)
+        fresh, _ = make_city(engine, road, [later], 0)
+        first, held = {}, {}
+        fresh._yield([later.row], {later.id}, [walker], first)
+        test.assertEqual(first, {})
+        city._paths.clear()
+        city._yield([later.row], {later.id}, [walker], held)
+        test.assertEqual(city.why[later.id], "pedestrian 2")
+        test.assertEqual(held[later.id] == 0., upstream_m == 8.)
+        later_path = city._path(later, *later.row[1:4], later.row[5] + 1.5 * later_speed + later_speed ** 2 / 7. + 8.)
+        test.assertGreaterEqual(stop_corner_clearance(later, later_path, held[later.id] ** 2 / 7., near_edge), 2.)
+        results.append((want[car.id], held[later.id]))
     return results
+
+
+def mini_approach(test, road, engine):
+    """Replay Mini 46 and walker 141 on Town10HD's turn onto crosswalk 11."""
+    carla = roam._carla()
+    city, _ = make_city(engine, road, [], 1)
+    edge = np.asarray(city.crossings[11])[[0, 3]]
+    # Seed 1, half-second samples. Angular rate and walker velocity are backward differences
+    # of the recorded headings and positions. All these walker samples are on the carriageway.
+    # time, Mini x/y/yaw/speed/yaw rate, walker x/y/vx/vy
+    frames = [
+        (214.5, -101.194, 33.656, -64.56, 3.82, 16.78, -93.15, 28.67, .16, -1.02),
+        (215.0, -100.211, 32.296, -57.19, 3.31, 14.74, -93.02, 28.18, .26, -.98),
+        (215.5, -99.065, 31.105, -49.56, 3.31, 15.26, -92.89, 27.76, .26, -.84),
+        (216.0, -97.789, 30.088, -42.03, 2.90, 15.06, -92.74, 27.37, .30, -.78),
+        (216.5, -97.197, 29.708, -38.72, .01, 6.62, -92.57, 26.99, .34, -.76),
+        (217.0, -97.196, 29.707, -38.72, 0., 0., -92.38, 26.61, .38, -.76),
+        (217.5, -97.022, 29.607, -37.69, 1.01, 2.06, -92.17, 26.24, .42, -.74),
+        (218.0, -96.356, 29.251, -34.05, 1.98, 7.28, -91.97, 25.89, .40, -.70),
+    ]
+    box = carla.BoundingBox(carla.Location(-.034, 0.), carla.Vector3D(2.276, 1.048, 1.))
+    walker = SimpleNamespace(id=141)
+
+    def observe(driver, sample):
+        now, x, y, yaw, speed, rate, px, py, vx, vy = sample
+        car = Vehicle(46, (x, y, yaw), speed, 2.276, 1.048, turn="Right", rate=rate)
+        car.transform = carla.Transform(carla.Location(x, y), carla.Rotation(yaw=yaw))
+        car.bounding_box = box
+        driver.now = now
+        driver._paths.clear()
+        driver.why.clear()
+        want = {}
+        driver._yield([car.row], {46}, [(walker, px, py, vx, vy, True)], want)
+        return car, want, dict(driver.why)
+
+    trace = []
+    for sample in frames:
+        car, want, why = observe(city, sample)
+        trace.append((want, why))
+        if sample[0] in (214.5, 215.0):
+            # The commitment happens one observation before the cap first limits the moving car.
+            selected = any(vid == 46 and wid == 141 and mark is city._markings[11]
+                           for vid, _, wid, mark in city._crossing_stops)
+            test.assertEqual(selected, sample[0] == 215.0)
+            test.assertEqual(want, {})
+        if sample[0] == 215.5:
+            test.assertEqual(why, {46: "pedestrian 141"})
+            test.assertGreater(want[46], 0.)
+            reach = 2.276 + sample[4] * 1.5 + sample[4] ** 2 / 7. + 8.
+            lane = city._path(car, *sample[1:4], reach)
+            arc = city._arc(car, *sample[1:5], reach)
+            for path in (lane, arc):
+                test.assertGreaterEqual(stop_corner_clearance(car, path, want[46] ** 2 / 7., edge), 2.)
+        if sample[0] == 216.0:
+            # Starting here at the recorded speed is too late for the buffered stop. A driver
+            # who saw the same pedestrian approaching the paint earlier has already chosen it.
+            fresh, _ = make_city(engine, road, [], 1)
+            _, first, _ = observe(fresh, sample)
+            unmarked = SimpleNamespace(get_crosswalks=lambda: [], get_waypoint=road.get_waypoint)
+            control, _ = make_city(engine, unmarked, [], 1)
+            test.assertEqual(first, observe(control, sample)[1])
+            test.assertLess(want[46], first[46] - .25)
+            test.assertEqual(why, {46: "pedestrian 141"})
+            travel = want[46] ** 2 / 7.
+            # Use the observed motion toward the next pose, independently of either rule's path.
+            start, end = np.array(sample[1:4]), np.array(frames[4][1:4])
+            fraction = travel / np.linalg.norm(end[:2] - start[:2])
+            test.assertGreaterEqual(fraction, 0.)
+            test.assertLess(fraction, 1.)
+            test.assertGreaterEqual(corner_clearance(car, start + fraction * (end - start), edge), 2.)
+        if sample[0] >= 216.5:
+            test.assertEqual((want, why), ({46: 0.}, {46: "pedestrian 141"}), sample[0])
+
+    # At the subsequent observed resting pose the x gap to the marking's bounding box
+    # was 0.23 m. The physical gap to the local oblique edge was 0.81 m.
+    resting = (-95.383, 28.815, -29.11)
+    pose = carla.Transform(carla.Location(*resting[:2]), carla.Rotation(yaw=resting[2]))
+    east_corner = max(p.x for p in box.get_world_vertices(pose))
+    test.assertAlmostEqual(edge[:, 0].min() - east_corner, .232, delta=.002)
+    test.assertAlmostEqual(corner_clearance(car, resting, edge), .813, delta=.002)
+    # Once the walker leaves, the previous hold must release.
+    clear = (*frames[-1][:6], -82., 10., 0., 0.)
+    test.assertEqual(observe(city, clear)[1], {})
+    return trace
+
+
+def mini_nudge(test, road, engine, boxed):
+    """Translate the probe Mini to put walker 75 exactly 0.8 m from its right side on Town10HD."""
+    from tests.city_rules_benchmark import Actor
+    carla = roam._carla()
+    at = carla.Location(-91.7, 26.5, 1.0)
+    xy, yaw = np.array([at.x, at.y]), -29.11
+    hl, hw, box_x = 2.276, 1.048, -0.034
+    forward = np.array([math.cos(math.radians(yaw)), math.sin(math.radians(yaw))])
+    right = np.array([-forward[1], forward[0]])
+    to_walker = (2.05 + box_x) * forward + (hw + 0.8) * right
+    vehicles = []
+    for sign in ((1, -1) if boxed else (1,)):
+        cx, cy = xy - sign * to_walker
+        heading = yaw if sign == 1 else yaw + 180
+        v = Vehicle(len(vehicles) + 1, (cx, cy, heading), 0.0, hl, hw)
+        v.transform = carla.Transform(carla.Location(cx, cy, 0.026), carla.Rotation(yaw=heading))
+        v.bounding_box = carla.BoundingBox(carla.Location(box_x, 0.0, 0.75), carla.Vector3D(hl, hw, 0.75))
+        vehicles.append(v)
+    rows = [v.row for v in vehicles]
+    city, commands = make_city(engine, road, vehicles, 1)
+    walker = Actor(75, "walker.pedestrian.test", commands, None)
+    walker.transform = carla.Transform(at)
+    brain = Actor(76, "controller.ai.walker", commands, None)
+    city.walkers, city.walker_of[75] = [walker], walker
+    old = city.goal[75] = (brain, at, 1.4)
+    city.waiting[1], city.waited[1] = (0.0, 75), 0.0
+    city.still[75] = city.on_road_since[75] = (-100.0, at.x, at.y)
+    city._pavement_point = Mock(side_effect=AssertionError("random pavement"))
+    city.world.get_random_location_from_navigation = Mock(side_effect=AssertionError("random walk-off"))
+    now = roam.NUDGE_S + 1
+    city._nudge(rows, now, [])
+    test.assertEqual(city.waiting[1], (now, 75))
+    test.assertEqual(city.waited[1], 0.0)
+    test.assertEqual(city.nudged[75], now)
+    city._keep_walking(now + 0.1)
+    if boxed:
+        test.assertIs(city.goal[75], old)
+        retry = now + roam.NUDGE_S + 0.1
+        city._nudge(rows, now + roam.NUDGE_S, [])   # still in cooldown
+        test.assertEqual(city.stats["nudges"], 1)
+        city._keep_walking(retry)                  # a driver is still waiting
+        city._nudge(rows, retry, [])
+        test.assertEqual(city.stats["nudges"], 2)
+        city.waiting.clear()
+        city._keep_walking(retry + 0.1)            # wait ended, cooldown still applies
+        test.assertEqual(commands, [("set_max_speed", 76, 1.4)] * 2)
+        test.assertIs(city.goal[75], old)
+        city._walk_off = Mock()
+        city._keep_walking(retry + roam.NUDGE_S + 0.1)
+        city._walk_off.assert_called_once()
+    else:
+        goal = city.goal[75][1]
+        test.assertEqual(commands, [("go_to_location", 76, (goal.x, goal.y, goal.z)), ("set_max_speed", 76, 1.4)])
+        test.assertFalse(city.on_road(goal))
+        test.assertTrue(city._standing_room(goal))
+        delta = np.array([goal.x - at.x, goal.y - at.y, goal.z - at.z])
+        # The side face is closest at the start. A positive outward derivative proves the convex
+        # box distance grows strictly, and the side-plane gap bounds it below along the whole chord.
+        rate = delta[:2] @ right / np.linalg.norm(delta)
+        test.assertGreater(rate, 0.0)
+        test.assertGreaterEqual(0.8 + rate, 1.0)
+    return commands
 
 
 def impala_nudge(test, road, engine, other_vehicle=False):
@@ -697,8 +880,17 @@ class CityNativeParity(unittest.TestCase):
             commands.append(python)
         self.assertNotEqual(commands[0][0], commands[1][0])  # the extra car blocks the original direct walk
 
+    def test_mini_nudge_uses_the_same_escape_or_keeps_the_same_goal_in_both_engines(self):
+        for boxed in (False, True):
+            with self.subTest(boxed=boxed):
+                self.assertEqual(mini_nudge(self, self.road, "python", boxed),
+                                 mini_nudge(self, self.road, "native", boxed))
+
     def test_both_engines_stop_the_impala_before_crosswalk_four(self):
         assert_decisions(self, impala_approach(self, self.road, "python"), impala_approach(self, self.road, "native"))
+
+    def test_both_engines_hold_the_mini_clear_of_crosswalk_eleven(self):
+        assert_decisions(self, mini_approach(self, self.road, "python"), mini_approach(self, self.road, "native"))
 
     def test_randomized_first_sight_and_retained_stops_on_road_268(self):
         carla = roam._carla()
@@ -708,7 +900,7 @@ class CityNativeParity(unittest.TestCase):
         for seed in range(10268, 10292):
             rng = random.Random(seed)
             early, late = (waypoint_pose(contact.previous(rng.uniform(lo, hi))[0])
-                           for lo, hi in ((10.5, 12.), (6.5, 8.5)))
+                           for lo, hi in ((12., 13.), (10., 11.)))
             half_length, half_width = rng.uniform(2.25, 2.55), rng.uniform(0.91, 1.04)
             pedestrian = (SimpleNamespace(id=2), rng.uniform(-49.65, -49.35), rng.uniform(37.45, 37.85),
                           rng.uniform(-1.8, -1.55), 0., True)
@@ -716,10 +908,12 @@ class CityNativeParity(unittest.TestCase):
 
             def observe(city, pose, speed):
                 actor = Vehicle(1, pose, speed, half_length=half_length, half_width=half_width)
+                actor.transform = carla.Transform(carla.Location(*pose[:2]), carla.Rotation(yaw=pose[2]))
+                actor.bounding_box = carla.BoundingBox(carla.Location(), carla.Vector3D(half_length, half_width, 1.))
                 city._paths.clear()  # every world step starts with a fresh lane path at the current pose
                 want = {}
                 city._yield([actor.row], {1}, [pedestrian], want)
-                return want
+                return actor, want
 
             def fresh(engine, road=self.road):
                 return make_city(engine, road, [], seed)[0]
@@ -728,15 +922,20 @@ class CityNativeParity(unittest.TestCase):
                 pairs = []
                 for engine in ("python", "native"):
                     city = fresh(engine)
-                    self.assertEqual(observe(city, early, 5.), {})
-                    retained = observe(city, late, high_speed)[1]
-                    first = observe(fresh(engine), late, high_speed)
-                    control = observe(fresh(engine, unmarked), late, high_speed)
+                    self.assertEqual(observe(city, early, 4.8)[1], {})
+                    actor, want = observe(city, late, high_speed)
+                    retained = want[1]
+                    path = city._path(actor, *late, half_length + 1.5 * high_speed + high_speed ** 2 / 7. + 8.)
+                    near_edge = np.array(city.crossings[4])[[0, 3]]
+                    self.assertGreaterEqual(stop_corner_clearance(actor, path, retained ** 2 / 7., near_edge), 2.)
+                    _, first = observe(fresh(engine), late, high_speed)
+                    _, control = observe(fresh(engine, unmarked), late, high_speed)
                     self.assertEqual(first, control)
                     self.assertGreater(first.get(1, math.inf), retained + 0.5)
                     # The identical pose with a comfortably attainable first-sight speed must choose
                     # the same marked stop as the driver who had already seen the crossing.
-                    reachable = observe(fresh(engine), late, retained - 0.1)[1]
+                    _, reachable_caps = observe(fresh(engine), late, retained - 0.1)
+                    reachable = reachable_caps[1]
                     self.assertAlmostEqual(reachable, retained, delta=1e-9)
                     pairs.append((retained, first, reachable))
                 assert_decisions(self, *pairs, where=f"road 268 seed={seed}")
@@ -757,12 +956,12 @@ class CityNativeParity(unittest.TestCase):
         carla = roam._carla()
         road = SimpleNamespace(get_crosswalks=lambda: [carla.Location(x, y) for x, y in
                                [(10, -4), (16, -4), (16, 4), (10, 4), (10, -4)]])
-        car = Vehicle(1, (0, 0, 0), 6.45, half_length=2., half_width=1.)
+        car = Vehicle(1, (0, 0, 0), 5.35, half_length=2., half_width=1.)
         car.transform = carla.Transform()
         car.bounding_box = carla.BoundingBox(carla.Location(0.6, -0.2, 0.75), carla.Vector3D(2., 1., 0.75))
         car.bounding_box.rotation = carla.Rotation(yaw=30.)
         front = 0.6 + 2.0 * math.cos(math.radians(30.)) + math.sin(math.radians(30.))
-        expected = math.sqrt(7.0 * (10.0 - front - 1.0))
+        expected = math.sqrt(7.0 * (10.0 - front - 3.0))
         for engine in ("python", "native"):
             with self.subTest(engine=engine):
                 city, _ = make_city(engine, road, [car], 0)

@@ -186,7 +186,8 @@ def audit(world, tm, seed, minutes=10.0, length=1200.0, vehicles=35, walkers=50,
         hero = world.spawn_actor(bp, carla.Transform(start.location + carla.Location(z=0.4), start.rotation))
         sites = roam.hazard_sites(wps, rng, hazards)
         for index, kind in sites:
-            staged.append(roam.Hazard(world, tm, wps, index, kind, random.Random(rng.random()), fixed=preset != "legacy"))
+            staged.append(roam.Hazard(world, tm, wps, index, kind, random.Random(rng.random()),
+                                      fixed=preset != "legacy", staged=staged))
         keep_clear = [(start.location.x, start.location.y, 25.0)] + [
             (h.wp.transform.location.x, h.wp.transform.location.y, 18.0) for h in staged]
         if hasattr(roam, "City"):

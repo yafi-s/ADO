@@ -306,17 +306,19 @@ def marked_crossing_caps(test, engine):
         return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
 
     straight = [(0, 0), (25, 0)]
-    first = rectangle(10, 16, -1.5, 1.5)
+    first = rectangle(12, 16, -1.5, 1.5)
     standing = (15., 0., 0., 0., True)
     person_cap = math.sqrt(7.0 * (15.0 - 2.0 - 2.5))
-    # Half-length 2, so the box first touches x=10 at station 8. Stopping
-    # 1 m earlier gives a 7 m runout, and sqrt(2 * 3.5 * 7) = 7 m/s.
+    # Half-length 2, so the box first touches x=12 at station 10. Leaving
+    # 3 m clear gives a 7 m runout, and sqrt(2 * 3.5 * 7) = 7 m/s.
     cases = [
         ("inside", [first], straight, 6.9, standing, 7.0),
         ("comfortable equality", [first], straight, 7.0, standing, 7.0),
         ("too fast by a fraction", [first], straight, 7.0001, standing, None),
         ("too late keeps person cap", [first], straight, 9.0, standing, person_cap),
         ("stepping in", [first], straight, 6.9, (15., 2.8, 0., -1.6, False), 7.0),
+        ("on road beside paint", [rectangle(12, 16, -1., 1.)], straight, 6.9, (15., 1.75, 0., 0., True), 7.0),
+        ("on pavement beside paint", [rectangle(12, 16, -1., 1.)], straight, 6.9, (15., 1.75, 0., 0., False), None),
         ("already across edge", [rectangle(1.8, 16, -2, 2)], straight, 5., standing, 0.0),
         ("no marking", [], straight, 9., standing, person_cap),
         ("another crossing", [first, rectangle(16.6, 20, -1.5, 1.5)], straight, 6.9,
@@ -328,7 +330,7 @@ def marked_crossing_caps(test, engine):
         ("path ends short", [first], [(0, 0), (8, 0)], 8.0, (10.1, 0., 0., 0., True), math.sqrt(7 * 3.5)),
         ("duplicate vertices", [[first[0], first[1], first[1], first[2], first[3]]],
          [(0, 0), (7, 0), (7, 0), (10, 0), (25, 0)], 6.9, standing, 7.0),
-        ("collinear adjacent edges", [[(10, -2), (16, -2), (16, 2), (10, 2), (10, 0)]],
+        ("collinear adjacent edges", [[(12, -2), (16, -2), (16, 2), (12, 2), (12, 0)]],
          straight, 6.9, standing, 7.0),
     ]
     results = []
@@ -354,7 +356,7 @@ def marked_crossing_caps(test, engine):
 
 def tracked_crossing_stop(test, engine):
     """A comfortable approach starts before the cap first limits speed and survives the next observation."""
-    points = [SimpleNamespace(x=x, y=y) for x, y in [(10, -2), (16, -2), (16, 2), (10, 2), (10, -2)]]
+    points = [SimpleNamespace(x=x, y=y) for x, y in [(12, -2), (16, -2), (16, 2), (12, 2), (12, -2)]]
     road = SimpleNamespace(get_crosswalks=lambda: points)
     world = SimpleNamespace(get_map=lambda: road, get_settings=lambda: SimpleNamespace(fixed_delta_seconds=0.1))
     person = (SimpleNamespace(id=5), 15., 0., 0., 0., True)
@@ -383,7 +385,7 @@ def tracked_crossing_stop(test, engine):
 
 def two_marked_crossings(test, engine):
     points = []
-    for x, y in ((10, 0), (12, 10)):
+    for x, y in ((12, 0), (14, 10)):
         points.extend(SimpleNamespace(x=px, y=py) for px, py in
                       [(x, y - 2), (x + 6, y - 2), (x + 6, y + 2), (x, y + 2), (x, y - 2)])
     road = SimpleNamespace(get_crosswalks=lambda: points)
@@ -922,6 +924,77 @@ class JaywalkerGate(unittest.TestCase):
         return motion, record["hazards"][0]
 
 
+class StalledLeadOwnership(unittest.TestCase):
+    def setUp(self):
+        self.carla = self.enterContext(patch.object(roam, "_carla")).return_value
+        self.enterContext(patch.object(roam, "lane_beside", return_value="left"))
+        self.world, self.tm = Mock(), Mock()
+        self.tm.get_port.return_value = 8000
+        self.waypoints = [Mock(transform=SimpleNamespace(
+            location=SimpleNamespace(x=i * roam.STEP, y=0.0), get_right_vector=Mock()))
+            for i in range(60)]
+        self.world.get_map.return_value.get_waypoint.return_value = Mock(
+            is_junction=False, next=Mock(return_value=[]))
+        self.traffic = []
+        self.world.get_actors.return_value.filter.return_value = self.traffic
+        self.hero = self.car(1, 18.0)
+
+    def car(self, ident, x):
+        pose = SimpleNamespace(location=SimpleNamespace(x=x, y=0.0))
+        actor = Mock(id=ident, is_alive=True, attributes={"number_of_wheels": "4"})
+        actor.get_location.return_value = pose.location
+        actor.get_transform.return_value = pose
+        self.traffic.append(actor)
+        return actor
+
+    def hazard(self, kind, staged, fixed=True):
+        hazard = roam.Hazard(self.world, self.tm, self.waypoints, 40, kind, None, fixed=fixed, staged=staged)
+        hazard.ego_at = (0.0, 0.0)
+        return hazard
+
+    def test_stalled_uses_only_unclaimed_traffic_with_the_slow_van_in_front(self):
+        for fixed in (True, False):
+            for slow_first in (True, False):
+                for eligible in (True, False):
+                    with self.subTest(fixed=fixed, slow_first=slow_first, eligible=eligible):
+                        self.traffic[:] = [self.hero]
+                        staged = []
+                        stalled = self.hazard("stalled", staged, fixed)
+                        slow = self.hazard("slow-lead", staged, fixed)
+                        staged.extend((slow, stalled) if slow_first else (stalled, slow))
+                        self.assertIsNone(stalled._lead(self.hero.id, 0.0))
+
+                        van = self.car(2, 22.0)
+                        slow.actors.append(van)
+                        candidate = self.car(3, 34.0) if eligible else None
+                        stalled.step(1.0, 0.0, 4.0, 0.1, self.hero.id)
+
+                        self.assertEqual(stalled.actors, [candidate] if eligible else [])
+                        self.assertEqual(stalled.broke_down, eligible)
+                        self.assertEqual(slow.actors, [van])
+                        van.set_autopilot.assert_not_called()
+                        van.apply_control.assert_not_called()
+                        if eligible:
+                            candidate.set_autopilot.assert_called_once_with(False, 8000)
+                            candidate.apply_control.assert_called_once_with(self.carla.VehicleControl.return_value)
+        self.hero.set_autopilot.assert_not_called()
+        self.hero.apply_control.assert_not_called()
+
+    def test_second_stalled_hazard_cannot_take_a_car_claimed_this_tick(self):
+        staged = []
+        first = self.hazard("stalled", staged)
+        second = self.hazard("stalled", staged)
+        staged.extend((first, second))
+        candidate = self.car(2, 22.0)
+
+        first.step(1.0, 0.0, 4.0, 0.1, self.hero.id)
+        second.step(1.0, 0.0, 4.0, 0.1, self.hero.id)
+
+        self.assertEqual(first.actors, [candidate])
+        self.assertEqual(second.actors, [])
+        candidate.set_autopilot.assert_called_once_with(False, 8000)
+
+
 class ActorLifetime(unittest.TestCase):
     def test_van_disappearing_during_a_read_ends_only_that_hazard(self):
         with patch.object(roam, "_carla"), patch.object(roam, "lane_beside", return_value="left"):
@@ -1063,9 +1136,11 @@ class Teardown(unittest.TestCase):
         made.walker_of, made.gone, made.stats = {1: walker, 2: other}, {}, {}
         made.goal = {1: (brain, None, 1.2), 2: (fine, None, 1.2)}
         made.paused, made.sent_off, made.on_road_since, made.still, made.released = {1: 0}, {1: 0}, {}, {}, {}
+        made._blocked_nudges = {1}
         made._forget_gone(5.0)
         self.assertEqual(set(made.goal), {2})
         self.assertNotIn(1, made.sent_off)
+        self.assertNotIn(1, made._blocked_nudges)
         self.assertEqual(made.stats, {"walkers_gone_controller": 1})
         walker.is_alive = False
         made._forget_gone(9.0)
@@ -1382,8 +1457,9 @@ class Kerb(unittest.TestCase):
         self.made._pavement_point.assert_not_called()
         self.at = self.point(0.0, 0.1)
         self.made._nudge(cars, now + 0.1, priority)
-        self.made._pavement_point.assert_called_once_with()  # this fixture has no projected local sidewalk
-        self.assertEqual(self.commands, [("go", self.target), ("speed", 1.5)])
+        self.made._pavement_point.assert_not_called()       # no local sidewalk: keep the existing goal
+        self.assertIs(self.made.goal[1][1], self.target)
+        self.assertEqual(self.commands, [("speed", 1.5)])
         self.assertEqual(self.made.waiting[3], (now + 0.1, 1))
         self.assertEqual(self.made.waited[3], 0.0)
 
@@ -1537,9 +1613,42 @@ class Town10Kerb(unittest.TestCase):
         self.assertNotEqual(impala_nudge(self, self.road, "python")[0],
                             impala_nudge(self, self.road, "python", other_vehicle=True)[0])
 
+    def test_walker_75_can_leave_a_close_box_but_keeps_its_route_when_boxed_in(self):
+        from tests.test_city_native import mini_nudge
+        for boxed in (False, True):
+            with self.subTest(boxed=boxed):
+                mini_nudge(self, self.road, "python", boxed)
+
+    def test_close_start_must_open_immediately_and_clear_the_box_by_one_metre(self):
+        carla = self.carla
+        car = SimpleNamespace(get_transform=carla.Transform, bounding_box=carla.BoundingBox(
+            carla.Location(), carla.Vector3D(1, 1, 1)))
+        clearance = math.nextafter(1.0, 0.0)
+        # The first line approaches the front face before passing its corner, even though its
+        # gap exceeds a metre by the end of step one. The second opens too slowly.
+        for start, end in [((1.8, 0.99, 0), (1.75, 4, 0)), ((1.8, 0, 0), (1.85, 4, 0))]:
+            self.assertTrue(roam._box_near_segment(car, np.array([start, end]), clearance, escape_m=1.0))
+        # Exactly tangent at the corner, the distance grows as sqrt(0.8^2 + t^2) for all t > 0.
+        self.assertFalse(roam._box_near_segment(car, np.array([(1.8, 1, 0), (1.8, 4, 0)]),
+                                                clearance, escape_m=1.0))
+        # Put the same box on an oblique actor with its own offset and yaw. The outward walk
+        # is clear, while a line which first approaches the rotated face remains blocked.
+        pose = carla.Transform(carla.Location(-3, 4, 0), carla.Rotation(yaw=20))
+        box_pose = carla.Transform(carla.Location(-0.34, 0.25, 0.75), carla.Rotation(yaw=12))
+        car.get_transform = lambda: pose
+        car.bounding_box.location, car.bounding_box.rotation = box_pose.location, box_pose.rotation
+        for end, blocked in [((4, 0.99, 0), False), ((1.75, 4, 0), True)]:
+            points = [pose.transform(box_pose.transform(carla.Location(*p))) for p in [(1.8, 0.99, 0), end]]
+            chord = np.array([(p.x, p.y, p.z) for p in points])
+            self.assertEqual(roam._box_near_segment(car, chord, clearance, escape_m=1.0), blocked)
+
     def test_impala_stops_outside_town10_crosswalk_four(self):
         from tests.test_city_native import impala_approach
         impala_approach(self, self.road, "python")
+
+    def test_mini_stays_clear_of_town10_crosswalk_eleven(self):
+        from tests.test_city_native import mini_approach
+        mini_approach(self, self.road, "python")
 
     def sidewalk_kerbs(self):
         """Farthest-point sample of Town10 driving edges with an adjacent mapped sidewalk."""
