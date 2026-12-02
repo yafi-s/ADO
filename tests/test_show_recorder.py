@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -49,7 +50,16 @@ class RecorderTest(unittest.TestCase):
         summary = made_up_drive(drive)
         self.assertEqual((summary["frames"], summary["scenario"]), (40, "roam"))
         self.assertEqual([row["label"] for row in summary["hazards"]], ["stalled car in lane"])
-        manifest = build.build(drive, out)
+        # Give the synthetic checkout and the recording separate locations even
+        # when the test runner keeps its temporary files inside the source tree.
+        project = self.folder / "source"
+        features = Path("web/media/map-features/Town10HD_Opt.json")
+        (project / features.parent).mkdir(parents=True)
+        shutil.copyfile(build.ROOT / features, project / features)
+        with patch.object(build, "ROOT", project):
+            with self.assertRaisesRegex(ValueError, "outside the repository"):
+                build.build(drive, project / "recording")
+            manifest = build.build(drive, out)
         self.assertTrue(manifest["roam"])
         self.assertEqual(manifest["score"]["red_lights"], 1)
         self.assertIn("Hazard", manifest["given"][-1])

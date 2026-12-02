@@ -319,7 +319,8 @@ def main(argv=None):
         from ado.brain.runtime import Planner
         planner = Planner(args.brain)
         xodr = next(Path(__file__).resolve().parents[2].glob(".local/carla-1.0/**/Town03_Opt.xodr"))
-        pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))))
+        road_map = carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))
+        pieces = sim.map_lane_pieces(road_map, pass_v2=planner.pass_v2)
     tally = Tally()
     def kept_file(folder):
         return args.model.parent / f"boxes-{Path(folder).name}.npz"

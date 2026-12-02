@@ -112,7 +112,9 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
         from . import replan
         table = json.loads(Path(table_path).read_text(encoding="utf8"))["lights"]
         brain = Path(brain or summary["models"]["brain"])
-        plans = replan.plans(header, seen, Planner(brain, threads), replan.lane_pieces(header["map"]))
+        planner = Planner(brain, threads)
+        pieces = replan.lane_pieces(header["map"], pass_v2=header.get("pass_v2", planner.pass_v2))
+        plans = replan.plans(header, seen, planner, pieces)
         check = replan.check(plans, trace)
         if check["differ"]:
             raise ValueError(f"Planning again gave other plans than the drive noted on {check['differ']} of "

@@ -101,9 +101,14 @@ class TransferTests(unittest.TestCase):
             (repo / ".git").write_text("gitdir: linked", encoding="ascii")
             (repo / "crosswalk").mkdir()
             (repo / "crosswalk/runtime.py").touch()
-            with self.assertRaises(ValueError):
-                require_private(repo / "nested" / "weights.npz")
-            outside = Path(tmp) / "private" / "research"
+            # Confirm the nested checkout's real marker caused the rejection even
+            # when the runner places the whole fixture inside another checkout.
+            with patch.object(Path, "is_file", autospec=True, side_effect=Path.is_file) as marker:
+                with self.assertRaises(ValueError):
+                    require_private(repo / "nested" / "weights.npz")
+                marker.assert_called_once_with(repo / "crosswalk/runtime.py")
+            # The validator only inspects this hypothetical destination. No output is written there.
+            outside = Path(repo.anchor) / (repo.parent.name + "-output") / "research"
             self.assertEqual(require_private(outside), outside.resolve())
 
     def test_serverless_episode_applies_only_predicted_controls_and_catches_late_contact(self):

@@ -37,7 +37,8 @@ def drive(world, planner, kind, seed, record=None, readable=False, hold=0.0, spe
         return made["scene"]
 
     def make_driver():
-        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable, hold=hold, eyes_reach=eyes_reach)
+        made["reader"] = sim.SceneReader(world, made["scene"].ego, made["scene"].route, readable=readable, hold=hold,
+                                        eyes_reach=eyes_reach, pass_v2=getattr(planner, "pass_v2", False) is True)
         made["recorder"] = sim.Recorder(sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=speed_drag, near_in_bends=near_in_bends, stop_where_planned=stop_where_planned)), made["reader"])
         return made["recorder"] if record is not None else sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=speed_drag, near_in_bends=near_in_bends, stop_where_planned=stop_where_planned))
 

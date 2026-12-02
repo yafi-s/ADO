@@ -17,9 +17,11 @@ class Planner:
         self.ego_width = ego.shape[-1]
         if self.ego_width not in (1, scene.ARRAYS["ego"][0][0]):
             raise ValueError(f"planner ego input has unsupported width {self.ego_width!r}")
-        version = self.session.get_modelmeta().custom_metadata_map.get("scene")
+        metadata = self.session.get_modelmeta().custom_metadata_map
+        version = metadata.get("scene")
         if version not in (None, scene.LEGACY_VERSION, scene.VERSION):
             raise ValueError(f"planner was exported for unsupported scene format {version!r}")
+        self.pass_v2 = metadata.get("pass_v2") == "1"
 
     def plan(self, sample):
         """sample: one scene.make_sample() dict. Returns paths (modes, steps, 2) and probabilities (modes,)."""

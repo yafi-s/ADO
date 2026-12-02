@@ -2408,6 +2408,8 @@ class DriveContacts(unittest.TestCase):
         def tick():
             nonlocal frame
             frame += 1
+            if frame >= 16:
+                actors[1].get_transform.return_value.location.x = (frame - 15) / 5
             if frame == 17:  # callbacks arrive a frame after the collision; speed and time belong to frame 16
                 contact(2, 4)
                 contact(2, 4)
@@ -2416,7 +2418,6 @@ class DriveContacts(unittest.TestCase):
                 contact(2, 1)
                 contact(1, 2)
                 actors[4].is_alive = actors[6].is_alive = False
-                actors[1].get_transform.return_value.location.x = 12.0
             return frame
 
         def populate(city, vehicles, walkers, keep_clear):
@@ -2479,7 +2480,7 @@ class DriveContacts(unittest.TestCase):
                                         tow=0.0, make_reader=lambda *args: reader)
 
         self.assertEqual(summary["outcome"], "complete")
-        self.assertEqual(len(trace), 3)
+        self.assertEqual(len(trace), 61)
         self.assertEqual(summary["collisions"], 1)
         self.assertEqual(summary["red_light_violations"], 0)
         contacts = summary["city_contacts"]

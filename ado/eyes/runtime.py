@@ -162,8 +162,8 @@ class EyesReader(sim.SceneReader):
     """SceneReader whose road users and light states come from the sensors. The simulator still gives the
     car's own pose and speed (localisation), and the map gives lanes, route and where the lights are."""
 
-    def __init__(self, world, ego, route, eyes, tap, road_map=None):
-        super().__init__(world, ego, route, road_map)
+    def __init__(self, world, ego, route, eyes, tap, road_map=None, *, pass_v2=False):
+        super().__init__(world, ego, route, road_map, pass_v2=pass_v2)
         self.eyes, self.tap = eyes, tap
         self.truth = None                 # the simulator's own row for the same tick, kept for scoring only
 

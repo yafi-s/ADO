@@ -99,7 +99,8 @@ def run(world, args, planner, detector, lamp_reader):
                       ego=dict(offset=[box.location.x, box.location.y, box.location.z],
                                extent=[box.extent.x, box.extent.y, box.extent.z]))
         eyes = runtime.Eyes(detector, lamp_reader, layout)
-        made["reader"] = Reader(world, ego, Course.made.route, eyes, record.Tap)
+        made["reader"] = Reader(world, ego, Course.made.route, eyes, record.Tap,
+                                pass_v2=getattr(planner, "pass_v2", False) is True)
         made["reader"].lights_from_truth = args.lights == "truth"
         follower = sim.Follower(drag_by_speed=args.speed_drag, near_in_bends=args.near_in_bends,
                                 stop_where_planned=args.stop_where_planned)

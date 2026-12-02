@@ -9,11 +9,12 @@ import math
 import torch
 from torch import nn
 
-from . import scene
+from . import losses, scene
 
 MODES = 6
 POSITION, SPEED, SIZE = 50.0, 15.0, 5.0     # input scales: metres, m/s, metres
 STEP_SCALE = 5.0                             # network units -> metres moved per 0.5 s step
+LOGGED_TOLERANCE = 0.5                       # metres of proxy violation tolerated on the training target
 INPUTS = ("ego", "agents", "agent_mask", "lanes", "lane_mask", "controls", "control_mask", "route")
 
 
@@ -59,6 +60,12 @@ class Block(nn.Module):
 
 
 class _EgoInput(nn.Linear):
+    def __init__(self, inputs, dim, speed_dropout=0.0):
+        super().__init__(inputs, dim)
+        if not 0 <= speed_dropout <= 1:
+            raise ValueError("speed_dropout must be between 0 and 1")
+        self.speed_dropout = speed_dropout
+
     def _load_from_state_dict(self, state_dict, prefix, *args):
         key = prefix + "weight"
         weight = state_dict.get(key)
@@ -70,21 +77,28 @@ class _EgoInput(nn.Linear):
 
     def forward(self, ego):
         # Preserve the v1 speed calculation, including its floating-point rounding.
-        speed = nn.functional.linear(ego[:, :1].contiguous() / SPEED, self.weight[:, :1].contiguous(), self.bias)
+        measured = ego[:, :1].contiguous() / SPEED
+        if self.training and self.speed_dropout > 0:
+            # Speed is a magnitude. A negative value lets the encoder distinguish missing speed from a stop.
+            missing = torch.rand(measured.shape, device=measured.device) < self.speed_dropout
+            measured = measured.masked_fill(missing, -1.0)
+        speed = nn.functional.linear(measured, self.weight[:, :1].contiguous(), self.bias)
         limit = torch.cat([ego[:, 1:2] / 30.0, ego[:, 2:3]], dim=1)
         return speed + nn.functional.linear(limit, self.weight[:, 1:].contiguous())
 
 
-def _encoder(inputs, dim, first=nn.Linear):
-    return nn.Sequential(first(inputs, dim), nn.GELU(), nn.Linear(dim, dim))
+def _encoder(inputs, dim, first=nn.Linear, **options):
+    return nn.Sequential(first(inputs, dim, **options), nn.GELU(), nn.Linear(dim, dim))
 
 
 class Brain(nn.Module):
-    def __init__(self, dim=128, heads=4, layers=4, decoder_layers=2, modes=MODES, dropout=0.05):
+    def __init__(self, dim=128, heads=4, layers=4, decoder_layers=2, modes=MODES, dropout=0.05, speed_dropout=0.0):
         super().__init__()
         self.config = dict(dim=dim, heads=heads, layers=layers, decoder_layers=decoder_layers, modes=modes,
                            dropout=dropout, scene=scene.VERSION)
-        self.ego = _encoder(scene.ARRAYS["ego"][0][0], dim, first=_EgoInput)
+        if speed_dropout:
+            self.config["speed_dropout"] = speed_dropout
+        self.ego = _encoder(scene.ARRAYS["ego"][0][0], dim, first=_EgoInput, speed_dropout=speed_dropout)
         self.route = _encoder(2 * scene.ROUTE_POINTS, dim)
         self.agents = _encoder(scene.AGENT_FEATURES, dim)
         self.lanes = _encoder(2 * scene.LANE_POINTS, dim)
@@ -124,20 +138,32 @@ class Brain(nn.Module):
         return steps.cumsum(dim=2), self.score(queries).squeeze(-1)
 
 
-def planning_loss(paths, logits, future, sideways=1.0):
+def planning_loss(paths, logits, future, sideways=1.0, *, inputs=None, collision_weight=0.0,
+                  offroad_weight=0.0, aux_all_modes=0.1, metrics=None, pass_v2=False, perturbed=None,
+                  perturb_pose=None):
     """Train the closest candidate towards the logged path, and the scores to pick that candidate.
 
     sideways: weight on the part of the error that lies across the logged path. Errors along the road (pace) are
     metres and errors across it are decimetres, yet a decimetre across is what puts a car on a lane line. Above 1
     the two parts are scored apart, the sideways part more heavily and without easing off below half a metre.
+
+    Optional footprint penalties use the same augmented scene and target as imitation. Each applies to
+    the winner plus aux_all_modes times the mean over all modes. Metrics hold the unweighted penalties
+    and the number of training targets masked separately for each term. In pass v2,
+    perturbed marks translated target rows. perturb_pose records the applied
+    lateral offset and turn from train.perturb. Predictions start at the ego origin.
     """
     error = ((paths - future[:, None]) ** 2).sum(dim=-1).add(1e-6).sqrt().mean(dim=-1)      # (B, modes)
     best = error.argmin(dim=1)
-    chosen = paths[torch.arange(len(paths), device=paths.device), best]
+    rows = torch.arange(len(paths), device=paths.device)
+    chosen = paths[rows, best]
     if sideways == 1.0:
         regression = nn.functional.smooth_l1_loss(chosen, future, beta=0.5)
     else:
-        step = future - torch.cat([torch.zeros_like(future[:, :1]), future[:, :-1]], dim=1)
+        if pass_v2 and perturbed is not None:
+            step = losses.waypoint_steps(future[:, None], perturbed=perturbed)[:, 0]
+        else:
+            step = future - torch.cat([torch.zeros_like(future[:, :1]), future[:, :-1]], dim=1)
         ahead = torch.zeros_like(step)
         ahead[..., 0] = 1.0                                             # a car that barely moves faces forward
         along = torch.where(step.norm(dim=-1, keepdim=True) > 0.2, nn.functional.normalize(step, dim=-1), ahead)
@@ -147,4 +173,64 @@ def planning_loss(paths, logits, future, sideways=1.0):
         regression = 0.5 * (nn.functional.smooth_l1_loss((miss * along).sum(dim=-1), zero, beta=0.5)
                             + sideways * nn.functional.smooth_l1_loss((miss * across).sum(dim=-1), zero, beta=0.1))
     classification = nn.functional.cross_entropy(logits, best)
-    return regression + 0.5 * classification, regression.detach(), classification.detach()
+    loss = regression + 0.5 * classification
+    if metrics is not None:
+        zero = loss.detach().new_zeros(())
+        metrics.update(imitation_loss=loss.detach(), collision_loss=zero, offroad_loss=zero,
+                       collision_masked=zero, offroad_masked=zero)
+        if pass_v2:
+            metrics.update(collision_follower_rows=zero, offroad_coverage_masked=zero,
+                           offroad_coverage_full_rows=zero, offroad_coverage_partial_rows=zero,
+                           offroad_coverage_waypoints=zero, offroad_total_waypoints=zero,
+                           offroad_supervised_rows=zero, offroad_supervised_waypoints=zero)
+    if collision_weight or offroad_weight:
+        if inputs is None:
+            raise ValueError("auxiliary losses require the scene inputs used for this prediction")
+        candidates = paths if aux_all_modes else chosen[:, None]
+        target = future.detach()[:, None]
+        if pass_v2 and (perturbed is not None or perturb_pose is not None):
+            centres = torch.cat((losses.ego_circle_centres(target, perturbed=perturbed, perturb_pose=perturb_pose),
+                                 losses.ego_circle_centres(candidates)), dim=1)
+        else:
+            centres = losses.ego_circle_centres(torch.cat((target, candidates), dim=1))
+        for name, weight, penalty, geometry, mask in (
+            ("collision", collision_weight, losses.collision_penalty, "agents", "agent_mask"),
+            ("offroad", offroad_weight, losses.offroad_penalty, "lanes", "lane_mask"),
+        ):
+            if not weight:
+                continue
+            active = inputs[mask]
+            if pass_v2 and name == "collision" and metrics is not None:
+                followers = losses.following_agent_mask(inputs[geometry], active, perturb_pose=perturb_pose)
+                metrics["collision_follower_rows"] = followers.any(dim=1).sum()
+            if pass_v2 and name == "collision":
+                depth = penalty(centres, inputs[geometry], active, pass_v2=True, perturb_pose=perturb_pose)
+            elif pass_v2 and name == "offroad":
+                depth, coverage = penalty(centres, inputs[geometry], active, skip_full=True,
+                                          perturb_pose=perturb_pose, return_coverage=True)
+            else:
+                depth = penalty(centres, inputs[geometry], active)
+            masked = depth[:, 0].detach().amax(dim=-1) > LOGGED_TOLERANCE
+            if pass_v2 and name == "offroad" and metrics is not None:
+                # Count the evaluated predictions before and after the unsafe-target veto.
+                candidates_covered = coverage[:, 1:].flatten(1)
+                all_covered, any_covered = candidates_covered.all(1), candidates_covered.any(1)
+                metrics.update(offroad_coverage_full_rows=all_covered.sum(),
+                               offroad_coverage_partial_rows=(any_covered & ~all_covered).sum(),
+                               offroad_coverage_masked=(~any_covered).sum(),
+                               offroad_coverage_waypoints=candidates_covered.sum(),
+                               offroad_total_waypoints=all_covered.new_tensor(candidates_covered.numel(),
+                                                                            dtype=torch.long),
+                               offroad_supervised_rows=(any_covered & ~masked).sum(),
+                               offroad_supervised_waypoints=(candidates_covered & ~masked[:, None]).sum())
+            per_mode = depth[:, 1:].mean(dim=-1)
+            if aux_all_modes:
+                per_row = per_mode[rows, best] + aux_all_modes * per_mode.mean(dim=1)
+            else:
+                per_row = per_mode[:, 0]
+            value = per_row.masked_fill(masked, 0).mean()
+            loss = loss + weight * value
+            if metrics is not None:
+                metrics[name + "_loss"] = value.detach()
+                metrics[name + "_masked"] = masked.sum()
+    return loss, regression.detach(), classification.detach()

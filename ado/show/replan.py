@@ -18,15 +18,16 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def lane_pieces(map_name):
+def lane_pieces(map_name, *, pass_v2=False):
     """The planner's lanes of a town, read from its OpenDRIVE file as the driving car reads them from the world."""
     import carla
 
-    from ado.brain import scene, sim
+    from ado.brain import sim
     found = sorted((ROOT / ".local").glob(f"carla-*/**/{map_name}.xodr"))
     if not found:
         raise FileNotFoundError(f"No {map_name}.xodr under {ROOT / '.local'}")
-    return scene.lane_pieces(sim.lanes_from_map(carla.Map(map_name, found[0].read_text(encoding="utf8"))))
+    road_map = carla.Map(map_name, found[0].read_text(encoding="utf8"))
+    return sim.map_lane_pieces(road_map, pass_v2=pass_v2)
 
 
 def plans(header, seen, planner, pieces):

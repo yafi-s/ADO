@@ -26,6 +26,7 @@ LANES, LANE_POINTS = 48, 10            # centreline pieces of ten points
 CONTROLS, CONTROL_FEATURES = 8, 7      # x y red yellow green stop_sign on_route
 ROUTE_POINTS = 20
 FUTURE_STEPS, FUTURE_DT = 8, 0.5       # targets at 0.5 ... 4.0 s
+EGO_HALF_LENGTH, EGO_HALF_WIDTH = 2.4, 1.0  # nominal training footprint, measured from the box centre
 
 LANE_SPACING = 2.0                     # metres between lane points
 ROUTE_SPACING = 3.0                    # route stations at 3 ... 60 m along the route
@@ -119,11 +120,13 @@ def segment_distance(points, polyline):
     return np.hypot(delta[..., 0], delta[..., 1]).min(axis=1)
 
 
-def route_from_path(path, frame):
+def route_from_path(path, frame, *, route_station=None):
     """Route stations at 3 ... 60 m along `path`, measured from the ego's projection, in the ego frame.
 
     `path` is a world polyline that passes near the ego. Stations are by
     distance, never by time, so they say where to go and nothing about speed.
+    A tracked `route_station` can supply the box centre's projection in metres
+    from the first point, keeping the current branch where the route crosses itself.
     A path that ends early is extended along its last direction.
     """
     path, s = _stations(path)
@@ -131,12 +134,15 @@ def route_from_path(path, frame):
         return None
     keep = np.concatenate([[True], np.diff(s) > 1e-9])
     path, s = path[keep], s[keep]
-    a, b = path[:-1], path[1:]
-    ab = b - a
-    t = np.clip(((frame.origin - a) * ab).sum(axis=1) / np.maximum((ab * ab).sum(axis=1), 1e-12), 0.0, 1.0)
-    foot = a + t[:, None] * ab
-    i = int(np.hypot(*(frame.origin - foot).T).argmin())
-    start = s[i] + t[i] * (s[i + 1] - s[i])
+    if route_station is None:
+        a, b = path[:-1], path[1:]
+        ab = b - a
+        t = np.clip(((frame.origin - a) * ab).sum(axis=1) / np.maximum((ab * ab).sum(axis=1), 1e-12), 0.0, 1.0)
+        foot = a + t[:, None] * ab
+        i = int(np.hypot(*(frame.origin - foot).T).argmin())
+        start = s[i] + t[i] * (s[i + 1] - s[i])
+    else:
+        start = float(np.clip(route_station, 0.0, s[-1]))
     at = start + ROUTE_SPACING * np.arange(1, ROUTE_POINTS + 1)
     inside = np.minimum(at, s[-1])
     xy = np.column_stack([np.interp(inside, s, path[:, 0]), np.interp(inside, s, path[:, 1])])
@@ -222,19 +228,89 @@ def walk_route(lanes, frame, guide=None, length=66.0):
     return best
 
 
-def lane_pieces(lanes):
-    """Cut every lane into overlapping ten-point pieces. Returns (M, LANE_POINTS, 2) world points."""
-    pieces = []
-    for points, _ in lanes.values():
-        if len(points) < 2:
+def _overlay_lane(first, second):
+    """Union two directed centrelines if the second starts on the first and their overlap agrees."""
+    delta = np.diff(first, axis=0)
+    lengths = np.linalg.norm(delta, axis=1)
+    direction = delta / np.maximum(lengths[:, None], 1e-9)
+    along = np.clip(((second[0] - first[:-1]) * direction).sum(1), 0, lengths)
+    error = np.linalg.norm(first[:-1] + along[:, None] * direction - second[0], axis=1)
+    nearest = error.argmin()
+    tolerance = 0.16   # m, tolerates staggered sampling of a bend while keeping separate lane centres
+    if error[nearest] > tolerance:
+        return None
+    s = np.r_[0., lengths.cumsum()]
+    _, t = _stations(second)
+    start = s[nearest] + along[nearest]
+    overlap = min(s[-1] - start, t[-1])
+    if overlap < 1.0:
+        return None
+    # Compare both lines at every vertex from either sampling. Endpoints alone
+    # also match some true forks that later return to the same centreline.
+    knots = np.unique(np.r_[0., (s - start)[(s > start) & (s < start + overlap)],
+                             t[(t > 0.) & (t < overlap)], overlap])
+    a = np.column_stack([np.interp(start + knots, s, axis) for axis in first.T])
+    b = np.column_stack([np.interp(knots, t, axis) for axis in second.T])
+    if np.linalg.norm(a - b, axis=1).max() > tolerance:
+        return None
+    # Opposite or sharply departing tangents can be spatially close where the
+    # common interval is short. Never transfer their suffix onto this lane.
+    da, db = np.diff(a, axis=0), np.diff(b, axis=0)
+    aligned = (da * db).sum(1) >= math.cos(math.radians(8)) * np.linalg.norm(da, axis=1) * np.linalg.norm(db, axis=1)
+    if not aligned[np.diff(knots) > 0.01].all():
+        return None
+    return np.concatenate((first, second[t > overlap + 1e-6]))
+
+
+def _union_lanes(lines):
+    """Coalesce overlapping directed fragments before the local 48-token limit."""
+    merged, boxes = [], []
+    for line in lines:
+        line = np.asarray(line, dtype=np.float64)
+        if len(line) < 2:
             continue
-        for start in range(0, len(points) - 1, LANE_POINTS - 1):
-            piece = points[start:start + LANE_POINTS]
-            if len(piece) < 2:
+        line_low, line_high = line.min(0) - .16, line.max(0) + .16
+        index = 0
+        while index < len(merged):
+            other = merged[index]
+            low, high = boxes[index]
+            # At least one directed start must be inside the other line's bounds.
+            if ((line[0] >= low).all() and (line[0] <= high).all()):
+                union = _overlay_lane(other, line)
+            else:
+                union = None
+            if union is None and (other[0] >= line_low).all() and (other[0] <= line_high).all():
+                union = _overlay_lane(line, other)
+            if union is None:
+                index += 1
                 continue
-            if len(piece) < LANE_POINTS:
-                piece = np.vstack([piece, np.repeat(piece[-1:], LANE_POINTS - len(piece), axis=0)])
-            pieces.append(piece)
+            line = union
+            line_low, line_high = line.min(0) - .16, line.max(0) + .16
+            merged.pop(index)
+            boxes.pop(index)
+            index = 0    # the newly extended line can now cover an earlier fragment
+        merged.append(line)
+        boxes.append((line_low, line_high))
+    return merged
+
+
+def lane_pieces(lanes, *, pass_v2=False):
+    """Cut lanes into ten-point pieces, optionally coalescing directed overlaps before packing."""
+    def chunks(lines):
+        for line in lines:
+            for start in range(0, len(line) - 1, LANE_POINTS - 1):
+                yield line[start:start + LANE_POINTS]
+
+    fragments = chunks(points for points, _ in lanes.values())
+    if pass_v2:
+        # Work on pieces: two topology paths can agree for many tokens and
+        # diverge at a genuine fork. Keep the divergent tails independently.
+        fragments = chunks(_union_lanes(fragments))
+    pieces = []
+    for piece in fragments:
+        if len(piece) < LANE_POINTS:
+            piece = np.vstack([piece, np.repeat(piece[-1:], LANE_POINTS - len(piece), axis=0)])
+        pieces.append(piece)
     return np.stack(pieces) if pieces else np.zeros((0, LANE_POINTS, 2))
 
 

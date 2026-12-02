@@ -118,9 +118,11 @@ def run(world, args, planner=None):
                   scene_factory=scene_factory, crossing_delay=args.crossing_delay)
     started = time.time()
     if student:
+        pass_v2 = getattr(args, "pass_v2", False) or getattr(planner, "pass_v2", False) is True
+
         def observer():
             made["reader"] = sim.SceneReader(world, Course.made.ego, Course.made.route, readable=args.readable_lights,
-                                             hold=args.light_hold, eyes_reach=args.eyes_reach)
+                                             hold=args.light_hold, eyes_reach=args.eyes_reach, pass_v2=pass_v2)
             driver = sim.Driver(planner, made["reader"], sim.Follower(drag_by_speed=args.speed_drag, near_in_bends=args.near_in_bends,
                                              stop_where_planned=args.stop_where_planned))
             if args.record:
@@ -173,6 +175,7 @@ def pack(argv):
     parser.add_argument("--leave-out", nargs="*", type=int, default=[], help="seeds not to use at all (kept for testing)")
     parser.add_argument("--map", type=Path, default=next(Path(__file__).resolve().parents[2].glob(
         ".local/carla-1.0/**/Town03_Opt.xodr"), None), help="OpenDRIVE file of the course's map")
+    parser.add_argument("--pass-v2", action="store_true", help="deduplicate overlapping CARLA lane centre lines")
     parser.add_argument("--partial", type=float, metavar="SECONDS",
                         help="also use a failed drive, up to this long before the car last made progress")
     parser.add_argument("--tag", default="", help="word added to the output file names, to keep sets apart")
@@ -186,7 +189,8 @@ def pack(argv):
     parser.add_argument("--nudges", type=int, default=0,
                         help="extra copies of each moving tick with the car slightly off the driver's line and speed")
     args = parser.parse_args(argv)
-    pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", args.map.read_text(encoding="utf8"))))
+    road_map = carla.Map("Town03_Opt", args.map.read_text(encoding="utf8"))
+    pieces = sim.map_lane_pieces(road_map, pass_v2=args.pass_v2)
     if args.readable_lights:
         layout = json.loads(args.readable_lights.read_text(encoding="utf8"))
         lights_seen = (layout["lights"], layout["cameras"])
@@ -255,6 +259,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("driver", choices=("teacher", "student"))
     parser.add_argument("--model", type=Path, help="brain.onnx for the student")
+    parser.add_argument("--pass-v2", action="store_true", help="student: deduplicate overlapping CARLA lane centre lines")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=212)
     parser.add_argument("--schedule", default="continuous")

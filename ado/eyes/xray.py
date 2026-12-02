@@ -36,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ado.brain import scene, sim
+from ado.brain import sim
 
 from . import data, label, score, tape
 
@@ -108,7 +108,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     planner = Planner(args.brain)
     xodr = next(Path(__file__).resolve().parents[2].glob(".local/carla-1.0/**/Town03_Opt.xodr"))
-    pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))))
+    road_map = carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))
+    pieces = sim.map_lane_pieces(road_map, pass_v2=planner.pass_v2)
     random = np.random.default_rng(0)
     gaps = {name: [] for name in CUTS}
     worst = {name: [] for name in CUTS}

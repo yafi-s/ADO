@@ -80,7 +80,7 @@ def hide_exceeded_limits(inputs, future, over=1.1):
     return dict(inputs, ego=ego), hidden
 
 
-def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
+def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12, *, preserve=None, pass_v2=False, outcomes=None):
     """Move the ego frame sideways and rotate it for a share of samples.
 
     The logged path, seen from the displaced pose, then leads back to where the
@@ -88,6 +88,8 @@ def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
     """
     count, device = future.shape[0], future.device
     active = (torch.rand(count, device=device) < share).float()
+    if preserve is not None:
+        active.masked_fill_(preserve, 0)
     offset = (torch.rand(count, device=device) * 2 - 1) * shift * active
     angle = (torch.rand(count, device=device) * 2 - 1) * turn * active
     cos, sin = torch.cos(angle), torch.sin(angle)
@@ -97,6 +99,18 @@ def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
         x, y = values[..., 0], values[..., 1] - (offset.view(shape) if translate else 0)
         c, s = cos.view(shape), sin.view(shape)
         return torch.stack([c * x + s * y, -s * x + c * y], dim=-1)
+
+    if pass_v2:
+        from .pass_kinematics import REST_MPS, within_launch_bound
+        speed = inputs["ego"][:, 0]
+        # A pose perturbation can put even a parked target half a metre from the new origin.
+        # Keep the original pose if the perturbed launch would be physically impossible.
+        revert = active.bool() & (speed < REST_MPS) & ~within_launch_bound(move(future, True), speed)
+        offset = offset.masked_fill(revert, 0)
+        sin, cos = sin.masked_fill(revert, 0), cos.masked_fill(revert, 1)
+        if outcomes is not None:
+            outcomes["perturbed"] = offset != 0
+            outcomes["perturb_pose"] = torch.stack((offset, angle.masked_fill(revert, 0)), dim=-1)
 
     out = dict(inputs)
     agents = inputs["agents"].clone()
@@ -112,7 +126,7 @@ def perturb(inputs, future, share=0.5, shift=0.75, turn=0.12):
     return out, move(future, True)
 
 
-EGO_FRONT, STAND_OFF = 2.4, 3.0      # ego centre to front bumper, and the gap to leave, in metres
+EGO_FRONT, STAND_OFF = scene.EGO_HALF_LENGTH, 3.0  # metres from centre to bumper, and the gap to leave
 
 
 def _along(path, station):
@@ -132,21 +146,31 @@ def _along(path, station):
     return (points[:, 0], direction[:, 0]) if single else (points, direction)
 
 
-def turn_standing(inputs, share):
+def turn_standing(inputs, share, *, target=None):
     """Report a share of the standing road users as facing some other way; the target does not change.
 
-    A parked car is in the way whichever way it faces, and a detector reading sensors can get a standing
-    vehicle's heading wrong by half a turn. Half of the chosen ones are turned right round, the rest by any angle.
+    The legacy recipe uses half turns and arbitrary headings. With a target, limit the rotation to 30 degrees
+    and keep only examples whose swept path clears the resulting boxes.
     """
     agents = inputs["agents"]
     still = inputs["agent_mask"] & (agents[..., 4:6].norm(dim=-1) < 0.3)
     chosen = still & (torch.rand(still.shape, device=agents.device) < share)
-    angle = torch.where(torch.rand(still.shape, device=agents.device) < 0.5, math.pi,
-                        2.0 * math.pi * torch.rand(still.shape, device=agents.device))
+    if target is None:
+        angle = torch.where(torch.rand(still.shape, device=agents.device) < 0.5, math.pi,
+                            2.0 * math.pi * torch.rand(still.shape, device=agents.device))
+    else:
+        angle = (2 * torch.rand(still.shape, device=agents.device) - 1) * math.radians(30)
     cos, sin = torch.cos(angle), torch.sin(angle)
     facing = torch.stack([cos * agents[..., 2] - sin * agents[..., 3], sin * agents[..., 2] + cos * agents[..., 3]], dim=-1)
     out = agents.clone()
     out[..., 2:4] = torch.where(chosen[..., None], facing.to(agents.dtype), agents[..., 2:4])
+    if target is not None:
+        from .pass_targets import label_box_gaps
+        # Before designing a pass, jitter only boxes that the existing target still clears.
+        times = torch.arange(4 * target.shape[1] + 1, device=target.device) * (scene.FUTURE_DT / 4)
+        gaps = label_box_gaps(target.float(), times, out)
+        unsafe = chosen & (gaps < 0.2).any(dim=1)
+        out[..., 2:4] = torch.where(unsafe[..., None], agents[..., 2:4], out[..., 2:4])
     return dict(inputs, agents=out)
 
 
@@ -271,7 +295,7 @@ def add_bends(inputs, future, share, ease=2.0, sideways=BEND_SIDEWAYS, *, availa
 
 
 def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OFF, walker_stand_off=None, ease=0.0,
-                  slow=0.0, passable=None, *, available=None):
+                  slow=0.0, passable=None, *, available=None, outcomes=None, slots=None, draw=None):
     """Counterfactual training samples: a stationary car or pedestrian that was not in the recording.
 
     Recorded drivers brake early, so the data hardly ever shows a car arriving
@@ -286,7 +310,8 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     object's speed behind it, because a planner shown only standing objects drives into a crawling one.
     """
     count, device = future.shape[0], future.device
-    draw = torch.rand(count, device=device)
+    if draw is None:
+        draw = torch.rand(count, device=device)
     # A car that creeps or is about to pull away gets an obstacle three times as often, and half of those within
     # 10 m: in town its choice flipped between stopping and going round from tick to tick 2 to 8 m behind a cone,
     # a pedestrian or a car, and it lurched into them. About one row in a thousand had shown it that place.
@@ -344,9 +369,13 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     row[cone, 8] = 0.0                                                # a cone is a box of no kind
 
     agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
-    agents[touched, -1] = row[touched].to(agents.dtype)       # the last slot holds the farthest road user, if any
-    mask[touched, -1] = True
+    slot = -1 if slots is None else slots[touched]
+    agents[touched, slot] = row[touched].to(agents.dtype)
+    mask[touched, slot] = True
     out = dict(inputs, agents=agents, agent_mask=mask)
+    if outcomes is not None:
+        outcomes["stop"] = blocked
+        outcomes["stationary_obstacle"] = blocked & ~walker & (pace == 0)
 
     gap = torch.where(walker, stand_off if walker_stand_off is None else walker_stand_off, stand_off)
     seconds = scene.FUTURE_DT * torch.arange(1, scene.FUTURE_STEPS + 1, device=device)
@@ -358,7 +387,7 @@ def add_obstacles(inputs, future, on_route=0.15, beside=0.10, stand_off=STAND_OF
     return out, torch.where(blocked[:, None, None], held, future)
 
 
-EGO_HALF_WIDTH = 1.0
+EGO_HALF_WIDTH = scene.EGO_HALF_WIDTH
 ROOM, MOST_SHIFT = 0.75, 0.45        # m: the room to leave beside a small object, and the most to move over for it
 
 
@@ -387,6 +416,35 @@ def _route_coordinates(points, path, chunk=128):
         lateral = direction[:, None, :, 0] * delta[..., 1] - direction[:, None, :, 1] * delta[..., 0]
         stations.append((start[:, None] + along).gather(-1, closest).squeeze(-1))
         offsets.append(lateral.gather(-1, closest).squeeze(-1))
+    return torch.cat(stations), torch.cat(offsets)
+
+
+def _pass_coordinates(points, path, chunk=128):
+    """Project onto the same extended polyline using scalar components for the all-pairs search."""
+    stations, offsets = [], []
+    for xy, line in zip(points.float().split(chunk), path.float().split(chunk)):
+        start = line[:, :-1]
+        edge = line[:, 1:] - start
+        length = edge.norm(dim=-1)
+        direction = edge / length.clamp_min(1e-4)[..., None]
+        valid = length > 1e-4
+        first = valid.int().argmax(1)
+        last = valid.shape[1] - 1 - valid.flip((1,)).int().argmax(1)
+        index = torch.arange(valid.shape[1], device=line.device)
+        low = torch.zeros_like(length).masked_fill(index == first[:, None], -float("inf"))
+        high = length.masked_fill(index == last[:, None], float("inf"))
+        dx = xy[:, :, 0, None] - start[:, None, :, 0]
+        dy = xy[:, :, 1, None] - start[:, None, :, 1]
+        ux, uy = direction[:, None, :, 0], direction[:, None, :, 1]
+        along = (dx * ux + dy * uy).clamp(min=low[:, None], max=high[:, None])
+        distance = (dx - along * ux).square() + (dy - along * uy).square()
+        nearest = distance.masked_fill_(~valid[:, None], float("inf")).argmin(-1)
+        s = length.cumsum(1) - length
+        stations.append(s.gather(1, nearest) + along.gather(-1, nearest[..., None]).squeeze(-1))
+        foot = start.gather(1, nearest[..., None].expand(-1, -1, 2))
+        tangent = direction.gather(1, nearest[..., None].expand(-1, -1, 2))
+        delta = xy - foot
+        offsets.append(tangent[..., 0] * delta[..., 1] - tangent[..., 1] * delta[..., 0])
     return torch.cat(stations), torch.cat(offsets)
 
 
@@ -540,7 +598,7 @@ def _pass_point(path, station):
 
 
 def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane=None, stand_off=STAND_OFF,
-               ease=0.0, available=None):
+               ease=0.0, available=None, outcomes=None):
     """Put a stopped or crawling obstacle ahead and pass it if the beside lane is clear.
 
     Steer out before reaching the obstacle and back after clearing it. Behind a van parked off centre, just give
@@ -567,6 +625,8 @@ def add_passes(inputs, future, share, occupied=0.3, crawling=0.3, *, beside_lane
     chosen = torch.zeros_like(eligible).scatter_(0, selected, True) & eligible
     chosen = _claim_rows(chosen, available)
     passing, waiting = chosen & ~blocked, chosen & blocked
+    if outcomes is not None:
+        outcomes["pass"], outcomes["wait"] = passing, waiting
 
     distance = 8.0 + 20.0 * torch.rand(count, device=device)       # the pass is over within PASS_STRETCH
     cone_long, cone_wide = (CONE_BOX[0] + (CONE_BOX[1] - CONE_BOX[0]) * torch.rand(count, device=device) for _ in range(2))
@@ -1303,7 +1363,7 @@ def _require(*modules):
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", module])
 
 
-def export(model, path, example):
+def export(model, path, example, *, pass_v2=False):
     """Write the ONNX planner and return the largest difference from PyTorch on the example batch."""
     _require("onnx", "onnxruntime")
     import onnx
@@ -1321,6 +1381,9 @@ def export(model, path, example):
     for key, value in (("scene", scene.VERSION), ("config", json.dumps(model.config))):
         entry = proto.metadata_props.add()
         entry.key, entry.value = key, value
+    if pass_v2:
+        entry = proto.metadata_props.add()
+        entry.key, entry.value = "pass_v2", "1"  # select matching CARLA lane packing
     onnx.save(proto, str(path))
     session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     paths, logits = session.run(["paths", "logits"], {name: example[name].numpy() for name in INPUTS})
@@ -1330,7 +1393,333 @@ def export(model, path, example):
                float(np.abs(logits - expected_logits.numpy()).max()))
 
 
-def main(argv=None):
+def _pick_rows(mask, count):
+    """Draw at most count eligible rows without replacement."""
+    rows = mask.nonzero(as_tuple=True)[0]
+    if len(rows) <= count:
+        return mask.clone()
+    choice = torch.zeros_like(mask)
+    if count:
+        choice[rows[torch.randperm(len(rows), device=mask.device)[:count]]] = True
+    return choice
+
+
+def _use_rows(original, changed, mask):
+    """Commit matching scene tensors together, including all geometry moved by a warp."""
+    return {key: torch.where(mask.reshape(-1, *([1] * (value.ndim - 1))), changed[key], value)
+            if changed[key] is not value else value for key, value in original.items()}
+
+
+def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=None, lanes=None):
+    """Use mapped bends first, then bend certified straight proposals to fill the requested share."""
+    from . import pass_lanes, pass_targets
+    from .pass_bends import bend_proposals
+    from .pass_probes import _bends
+
+    original, recorded = inputs, future
+    if lanes is None:
+        lanes = pass_lanes.find_lanes(inputs, future, fallback=True)
+    eligible = available & lanes.usable.any(1)
+    wanted = min(int(eligible.sum()), max(0, round(args.passes * len(future))))
+    natural = eligible & lanes.same_way.any(1) & _bends(inputs["route"].float())
+    extra_bends = natural & extra_rows if extra_rows is not None else torch.zeros_like(natural)
+    quota = round(args.pass_bend_share * wanted)
+    chosen = _pick_rows(extra_bends, quota)
+    chosen |= _pick_rows(natural & ~chosen, quota - int(chosen.sum()))
+    remaining = quota - int(chosen.sum())
+    warped = torch.zeros_like(chosen)
+    if remaining:
+        straight_source = eligible & ~natural
+        if extra_rows is not None:
+            straight_source &= ~extra_rows  # keep the physical geometry of the simulator pack
+        inputs, future, warped, lanes = bend_proposals(inputs, future, straight_source, remaining, lanes)
+        chosen |= warped
+    chosen |= _pick_rows(eligible & ~chosen, wanted - int(chosen.sum()))
+    if args.pass_rooms:
+        inputs, _ = pass_lanes.make_passable(inputs, future, args.pass_rooms, corridors=lanes)
+    inputs, target, passing, waiting = pass_targets.design(
+        inputs, future, 1.0, args.passes_occupied, args.passes_crawling,
+        lanes=lanes, stand_off=args.stand_off, ease=args.ease, available=chosen)
+    made = passing | waiting
+    available.logical_and_(~made)
+    inputs = _use_rows(original, inputs, made)
+    target = torch.where(made[:, None, None], target, recorded)
+    if outcomes is not None:
+        outcomes.update(extra_bend_pass=extra_bends & passing, synthetic_bend_pass=warped & passing)
+    return inputs, target, passing, waiting
+
+
+CONTROL_QUEUE_GAP = 3.0  # metres from the stopped vehicle's nose to its own red light or stop line
+
+
+def _stationary_examples(original, staged, future, slots, lanes, args):
+    """Certify a pass, a traffic wait, or an ordinary stop for each newly proposed stationary box."""
+    from . import pass_targets
+    n, device = len(future), future.device
+    idx = torch.arange(n, device=device)
+    box = staged["agents"][idx, slots].float()
+    centre, heading = box[:, None, :2], box[:, None, 2:4]
+    time = future.new_zeros(1)
+    clearance = pass_targets.box_separation(centre, heading, time, original["agents"],
+                                            half_length=box[:, 6, None, None] / 2,
+                                            half_width=box[:, 7, None, None] / 2)
+    room = ~((clearance[:, 0] < .05) & original["agent_mask"]).any(1)
+    origin = torch.zeros_like(centre)
+    forward = torch.zeros_like(heading)
+    forward[..., 0] = 1.
+    room &= pass_targets.box_separation(origin, forward, time, box[:, None])[:, 0, 0] >= .05
+
+    route = torch.cat((torch.zeros_like(staged["route"][:, :1]), staged["route"]), dim=1)
+    half = heading * box[:, None, 6:7] / 2
+    station, _ = _pass_coordinates(torch.cat((centre - half, centre + half), dim=1), route)
+    line_gap = lanes.stop_at - station[:, 1:2]
+    queued = ((line_gap >= 0.) & (line_gap <= CONTROL_QUEUE_GAP)).any(1)
+    # A missing certificate can never license a stop. The queued vehicle must be at the
+    # actual control. An unrelated light farther along this road is irrelevant to its placement.
+    limit = (station[:, 0] - EGO_FRONT - args.stand_off).clamp_min(0)
+    speed = staged["ego"][:, 0].float()
+    stop = room & lanes.ordinary_road & (lanes.single_lane | queued) & (speed.square() <= 6. * limit)
+    goal = future.clone()
+    passable = room & lanes.eligible & lanes.usable.any(1) & ~stop
+    passing, waiting = torch.zeros_like(stop), torch.zeros_like(stop)
+    pick = passable.nonzero(as_tuple=True)[0]
+    if len(pick):
+        rows = {key: value[pick] for key, value in staged.items()}
+        _, paths, go, wait = pass_targets.design(rows, future[pick], 1.0, 0.0, 0.0, lanes=lanes.select(pick),
+                                                 blocker_index=slots[pick], stand_off=args.stand_off, ease=args.ease)
+        goal[pick], passing[pick], waiting[pick] = paths, go, wait
+
+    if stop.any():
+        logged = torch.cat((torch.zeros_like(future[stop, :1]), future[stop]), dim=1)
+        travelled = logged.diff(dim=1).norm(dim=-1).cumsum(1)
+        station = _ease_to(travelled, speed[stop], limit[stop], min(max(args.ease, 2.), 3.))
+        held, _ = _along(logged, station)
+        # A logged turn or offset can bring the corner into the box before the route station does.
+        times = torch.arange(4 * future.shape[1] + 1, device=device) * (scene.FUTURE_DT / 4)
+        idx = stop.nonzero(as_tuple=True)[0]
+        from . import losses
+        actors, seen = staged["agents"][idx], staged["agent_mask"][idx]
+        gap = pass_targets.label_box_gaps(held, times, actors)
+        x, y = held.unbind(-1)
+        stays_ahead = ((x.cummax(1).values.clamp_min(0) - x <= .25) & (y.abs() <= losses.LANE_HALF_WIDTH)).all(1)
+        following = losses.following_agent_mask(actors, seen) & stays_ahead[:, None]
+        clear = ~((gap <= .05) & (seen & ~following)[:, None]).any((1, 2))
+        goal[idx[clear]] = held[clear].to(goal.dtype)
+        stop[idx] = clear
+    return goal, passing, waiting, stop, stop & queued
+
+
+def obstacle_examples(inputs, future, args, available, *, outcomes=None, lanes=None):
+    """Stage pedestrian, moving and roadside examples. Commit stationary obstructions only with a reason."""
+    from . import pass_lanes, pass_targets
+    empty = torch.zeros_like(available)
+    stop_slot = torch.full_like(available, -1, dtype=torch.long)
+    draw = torch.rand(len(future), device=future.device)
+    chance = args.obstacles * (1. + 2. / 3) * torch.where(inputs["ego"][:, 0] < CREEP_SPEED, 3., 1.)
+    picked = (available & (draw < chance)).nonzero(as_tuple=True)[0]
+    if not len(picked):
+        if outcomes is not None:
+            outcomes.update(stop_slot=stop_slot, stationary_stop=empty, queued_stop=empty)
+        return inputs, future, empty, empty, empty
+
+    rows = {key: value[picked] for key, value in inputs.items()}
+    slots = pass_targets.actor_slot(rows)
+    active = slots >= 0
+    chosen = active.clone()
+    marks = {}
+    staged, target = add_obstacles(rows, future[picked], args.obstacles, args.obstacles * 2 / 3,
+                                   args.stand_off, args.walker_stand_off, ease=args.ease, slow=args.slow_leads,
+                                   available=chosen, outcomes=marks, slots=slots, draw=draw[picked])
+    keep = active & ~chosen
+    passing, waiting, stopping, queued = empty.clone(), empty.clone(), empty.clone(), empty.clone()
+    stopping[picked] = marks["stop"]
+    boxes = staged["agents"][torch.arange(len(slots), device=slots.device), slots]
+    parked_beside = keep & ~marks["stop"] & (boxes[:, 9] == 0) & (boxes[:, 4:6].norm(dim=1) < .01)
+    inspect = (marks["stationary_obstacle"] | parked_beside).nonzero(as_tuple=True)[0]
+    if len(inspect):
+        batch_rows = picked[inspect]
+        road = (pass_lanes.find_lanes({k: value[inspect] for k, value in staged.items()}, future[batch_rows], fallback=True)
+                if lanes is None else lanes.select(batch_rows))
+        # A kerbside parked box is also a fabricated obstruction on an uncertain junction or turn.
+        keep[inspect] &= ~parked_beside[inspect] | road.ordinary_road
+    static_in_panel = marks["stationary_obstacle"][inspect]
+    static = inspect[static_in_panel]
+    if len(static):
+        batch_rows = picked[static]
+        local = {key: value[static] for key, value in staged.items()}
+        original = {key: value[batch_rows] for key, value in inputs.items()}
+        paths, go, wait, stop, queue = _stationary_examples(original, local, future[batch_rows], slots[static],
+                                                           road.select(static_in_panel), args)
+        target[static], passing[batch_rows], waiting[batch_rows], stopping[batch_rows] = paths, go, wait, stop
+        queued[batch_rows] = queue
+        keep[static] = go | wait | stop
+
+    committed = picked[keep]
+    available[committed] = False
+    stop_slot[committed] = slots[keep]
+    if outcomes is not None:
+        stationary = empty.clone()
+        stationary[picked[static]] = stopping[picked[static]]
+        outcomes.update(stop_slot=stop_slot, stationary_stop=stationary, queued_stop=queued)
+    if not len(committed):
+        return inputs, future, passing, waiting, stopping
+    updated = dict(inputs)
+    updated["agents"] = inputs["agents"].index_copy(0, committed, staged["agents"][keep])
+    updated["agent_mask"] = inputs["agent_mask"].index_copy(0, committed, staged["agent_mask"][keep])
+    return updated, future.index_copy(0, committed, target[keep]), passing, waiting, stopping
+
+
+def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, extra_rows=None):
+    """Apply one recipe to a batch. Optional masks describe the targets handed to imitation."""
+    if args.stalls and clear_to_go is None:
+        clear_to_go = ~heading_onto_route(inputs)
+    if args.obeyed_limits:
+        inputs, _ = hide_exceeded_limits(inputs, future)
+    empty = torch.zeros(len(future), device=future.device, dtype=torch.bool)
+    passing = waiting = stopping = recovery = empty
+    if outcomes is not None:
+        outcomes.update({"pass": empty, "wait": empty, "stop": empty})
+    available, passable, source_lanes = None, None, None
+    if args.pass_v2:
+        from .pass_kinematics import limit_launch
+        from .pass_probes import offset_rows
+        # Place and orient the surrounding traffic before designing a manoeuvre through it.
+        if args.company:
+            inputs, future = add_company(inputs, future, args.company)
+        if args.headings:
+            inputs = turn_standing(inputs, args.headings, target=future)
+        available = torch.ones_like(empty)
+        if outcomes is not None:
+            outcomes.update(extra_bend_pass=empty, synthetic_bend_pass=empty, perturbed=empty, stationary_stop=empty,
+                            queued_stop=empty,
+                            perturb_pose=future.new_zeros((len(future), 2)),
+                            recovery_counts=dict(eligible=0, requested=0, selected=0, checked=0))
+        if args.passes > 0:
+            from . import pass_lanes
+            # Unclaimed rows retain their original lanes, route and controls throughout the recipe.
+            source_lanes = pass_lanes.find_lanes(inputs, future, fallback=True)
+            inputs, future, passing, waiting = pass_examples(inputs, future, args, available,
+                                                            extra_rows=extra_rows, outcomes=outcomes, lanes=source_lanes)
+    elif args.passes > 0:
+        available = torch.ones_like(empty)
+        recorded, made = inputs, None
+        if args.pass_rooms > 0:
+            inputs, made = make_passable(inputs, future, args.pass_rooms)
+        beside_lane = _pass_lanes(inputs, future)
+        passable = beside_lane.passable
+        inputs, future = add_passes(inputs, future, args.passes, args.passes_occupied, args.passes_crawling,
+                                    beside_lane=beside_lane, stand_off=args.stand_off, ease=args.ease,
+                                    available=available, outcomes=outcomes)
+        if made is not None:
+            back = made & available
+            inputs = dict(inputs, agent_mask=torch.where(back[:, None], recorded["agent_mask"], inputs["agent_mask"]),
+                          lanes=torch.where(back[:, None, None, None], recorded["lanes"], inputs["lanes"]),
+                          lane_mask=torch.where(back[:, None], recorded["lane_mask"], inputs["lane_mask"]))
+    pass_rows = passing | waiting if args.pass_v2 or available is None else ~available
+    if args.bends > 0:
+        inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0,
+                                   sideways=args.bend_sideways, available=available)
+    if args.stalls > 0:
+        inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go, args.bystanders,
+                                    available=available)
+    if args.red_lights > 0:
+        inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line,
+                                        available=available, yellow=args.yellow)
+    if args.left_ahead > 0:
+        inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
+                                        line=args.left_at_line, nose_to_line=args.nose_to_line,
+                                        line_any=args.left_line_any, setting_off=args.setting_off,
+                                        caution=args.left_caution, available=available)
+    if args.crossers > 0 or args.oncoming > 0:
+        inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
+                                      line=args.left_at_line, nose_to_line=args.nose_to_line,
+                                      linger=args.walkers_linger, available=available)
+    if args.margins > 0:
+        inputs, future = add_margins(inputs, future, args.margins, available=available)
+    if args.obstacles > 0:
+        if args.pass_v2:
+            inputs, future, go, wait, stopping = obstacle_examples(inputs, future, args, available,
+                                                                   outcomes=outcomes, lanes=source_lanes)
+            passing, waiting = passing | go, waiting | wait
+            pass_rows = passing | waiting
+            if outcomes is not None and extra_rows is not None and (extra_rows & go).any():
+                from .pass_probes import _bends
+                more = extra_rows & go & _bends(inputs["route"].float())
+                outcomes["extra_bend_pass"] = outcomes["extra_bend_pass"] | more
+        else:
+            inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
+                                           args.stand_off, args.walker_stand_off, ease=args.ease,
+                                           slow=args.slow_leads, passable=passable, available=available,
+                                           outcomes=outcomes)
+    if args.pass_v2:
+        # Give recovery its own stream. Changing its quota cannot shift the pass
+        # draws in this batch or a later batch trained with the same seed.
+        recovery_seed = torch.randint(2 ** 31, (), device="cpu").item()
+        if args.route_offsets:
+            generator = torch.Generator(device=future.device).manual_seed(recovery_seed)
+            counts = outcomes["recovery_counts"] if outcomes is not None else None
+            inputs, future, recovery = offset_rows(inputs, future, args.route_offsets, available=available,
+                                                   stats=counts, generator=generator)
+    preserve = pass_rows | recovery if args.pass_v2 else None
+    if args.limits > 0:
+        inputs, future = add_limits(inputs, future, args.limits, available=~preserve if args.pass_v2 else None)
+    if args.company > 0 and not args.pass_v2:
+        inputs, future = add_company(inputs, future, args.company)
+    if args.limit_view > 0:
+        inputs = limit_view(inputs, args.limit_view)
+    if args.pass_v2:
+        future = limit_launch(future, inputs["ego"][:, 0])
+    if not args.no_augment:
+        if args.pass_v2:
+            inputs, future = perturb(inputs, future, preserve=preserve, pass_v2=True, outcomes=outcomes)
+        else:
+            inputs, future = perturb(inputs, future, preserve=preserve)
+    if args.headings > 0 and not args.pass_v2:
+        inputs = turn_standing(inputs, args.headings)
+    if outcomes is not None:
+        if args.pass_v2:
+            outcomes.update({"pass": passing, "wait": waiting, "stop": stopping})
+        outcomes["recovery"] = recovery
+    return drop_limits(inputs, args.limit_dropout), future, pass_rows
+
+
+@torch.no_grad()
+def _pass_mask_counts(inputs, future, passing):
+    """Count designed passes masked by each training loss on the final augmented tensors."""
+    from . import losses
+    from .model import LOGGED_TOLERANCE
+    ix = passing.nonzero(as_tuple=True)[0]
+    if not len(ix):
+        return torch.zeros(3, dtype=torch.long, device=future.device)
+    centres = losses.ego_circle_centres(future[ix, None])
+    collision = losses.collision_penalty(centres, inputs["agents"][ix], inputs["agent_mask"][ix], pass_v2=True)
+    offroad = losses.offroad_penalty(centres, inputs["lanes"][ix], inputs["lane_mask"][ix], skip_full=True)
+    return torch.stack((passing.sum(), (collision.amax(dim=(1, 2)) > LOGGED_TOLERANCE).sum(),
+                        (offroad.amax(dim=(1, 2)) > LOGGED_TOLERANCE).sum()))
+
+
+@torch.no_grad()
+def _extra_bend_pool(data, main_count, weights, share):
+    """Reserve a fraction of the existing extra-data draw for mapped bends without increasing its total mass."""
+    from .pass_lanes import find_lanes
+    from .pass_probes import _bends
+    extra = weights[main_count:]
+    bends = torch.zeros_like(extra, dtype=torch.bool)
+    for start in range(0, len(extra), 512):
+        route = data["route"][main_count + start:main_count + start + 512].float()
+        local = _bends(route).nonzero(as_tuple=True)[0]
+        if len(local):
+            index = local + start + main_count
+            lanes = find_lanes(inputs_at(data, index), data["future"][index], fallback=True)
+            bends[local + start] = (lanes.usable & lanes.same_way).any(1)
+    total, mass = extra.sum(), extra[bends].sum()
+    if 0 < mass < share * total:
+        extra[bends] *= share * total / mass
+        extra[~bends] *= (1 - share) * total / (total - mass)
+    return int(bends.sum())
+
+
+def training_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -1348,6 +1737,13 @@ def main(argv=None):
                              "(two thirds as many more get one in the next lane)")
     parser.add_argument("--passes", type=float, default=0.0,
                         help="share of training samples given an obstacle to pass when the next lane is clear")
+    parser.add_argument("--pass-v2", action="store_true",
+                        help="design passes and waits using the mapped lanes, obstacle footprint and moving traffic")
+    parser.add_argument("--pass-bend-share", type=float, default=0.35,
+                        help="with --pass-v2, fraction of pass proposals sought on bends. Prefer mapped bends from "
+                             "--extra, then fill the shortage by bending certified straight main-data scenes")
+    parser.add_argument("--route-offsets", type=float, default=0.10,
+                        help="with --pass-v2, fraction of each batch to draw from eligible 2 to 6 m route recoveries")
     parser.add_argument("--passes-occupied", type=float, default=0.3,
                         help="share of the passing examples with a car put in the next lane so the ego waits")
     parser.add_argument("--passes-crawling", type=float, default=0.3,
@@ -1423,11 +1819,20 @@ def main(argv=None):
                         help="show a posted limit only where the recorded driver keeps to it (see hide_exceeded_limits)")
     parser.add_argument("--limit-dropout", type=float, default=0.15,
                         help="share of each training batch with its posted limit hidden")
+    parser.add_argument("--speed-dropout", type=float, default=0.0,
+                        help="probability of hiding the measured ego speed on a training sample")
+    parser.add_argument("--collision-weight", type=float, default=0.0,
+                        help="weight on predicted overlap with constant-velocity agent boxes")
+    parser.add_argument("--offroad-weight", type=float, default=0.0,
+                        help="weight on the ego footprint leaving the mapped lane corridors")
+    parser.add_argument("--aux-all-modes", type=float, default=0.1,
+                        help="additional fraction of each safety loss averaged over all candidate paths")
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--pass-rooms", type=float, default=0.0,
                         help="share of straight, clear-to-go samples that are given room for a made-up pass: the "
                              "route ahead cleared and a lane drawn beside it where the map has none. Use with "
-                             "--passes 1 so every such row gets the designed target")
+                             "--passes 1 so every such row gets the designed target. With --pass-v2, this offers "
+                             "standing starts on mapped same-direction lanes and keeps the actual road and traffic")
     parser.add_argument("--yellow", type=float, default=0.0,
                         help="share of the made-up red lights shown yellow, where the car can stop at 2.5 m/s2 or less")
     parser.add_argument("--limits", type=float, default=0.0,
@@ -1452,9 +1857,22 @@ def main(argv=None):
     parser.add_argument("--extra-share", type=float, default=0.3, help="share of each pass drawn from --extra")
     parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
     parser.add_argument("--device", default="auto")
+    return parser
+
+
+def main(argv=None):
+    parser = training_parser()
     args = parser.parse_args(argv)
+    if not 0 <= args.pass_bend_share <= 1:
+        parser.error("--pass-bend-share must be between 0 and 1")
+    if not 0 <= args.route_offsets <= 1:
+        parser.error("--route-offsets must be between 0 and 1")
     if not 0.0 <= args.limit_dropout <= 1.0:
         parser.error("--limit-dropout must be between 0 and 1")
+    if not 0 <= args.speed_dropout <= 1 or not 0 <= args.aux_all_modes <= 1:
+        parser.error("--speed-dropout and --aux-all-modes must be between 0 and 1")
+    if not all(math.isfinite(w) and w >= 0 for w in (args.collision_weight, args.offroad_weight)):
+        parser.error("--collision-weight and --offroad-weight must be finite and nonnegative")
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "metrics.json").unlink(missing_ok=True)     # its presence means this run finished
@@ -1486,7 +1904,7 @@ def main(argv=None):
              f"more scoring samples come from {args.extra}." if args.extra else ""), flush=True)
 
     model = Brain(dim=args.dim, heads=args.heads, layers=args.layers, decoder_layers=args.decoder_layers,
-                  modes=args.modes).to(device)
+                  modes=args.modes, speed_dropout=args.speed_dropout).to(device)
     if args.init:
         model.load_state_dict(torch.load(args.init, map_location=device)["state"])
     step_model = torch.compile(model) if args.compile else model
@@ -1526,15 +1944,19 @@ def main(argv=None):
     if args.give_way != 1.0:
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[train_groups["give_way"]] *= args.give_way
+    extra_bends = 0
     if count > main_count:
         # Draw the extra samples as a fixed share of every pass, however few of them there are.
         weights = torch.ones(count, device=device) if weights is None else weights
         weights[main_count:] *= (args.extra_share / (1.0 - args.extra_share)
                                  * weights[:main_count].sum() / weights[main_count:].sum())
+        if args.pass_v2 and args.passes > 0 and args.pass_bend_share > 0:
+            extra_bends = _extra_bend_pool(train, main_count, weights, args.pass_bend_share)
 
     clear_to_go = ~heading_onto_route(train) if args.stalls > 0 else None
 
     average = copy.deepcopy(model).eval().requires_grad_(False) if args.ema > 0 else None
+    use_aux = bool(args.collision_weight or args.offroad_weight)
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
     probed = saved = time.time()
@@ -1543,6 +1965,12 @@ def main(argv=None):
         order = (torch.randperm(count, device=device) if weights is None
                  else torch.multinomial(weights, count, replacement=True))
         running, batches, tick = 0.0, 0, time.time()
+        samples, imitation_sum = 0, 0.0
+        aux_totals = torch.zeros(5, dtype=torch.float64, device=device) if use_aux else None
+        if args.pass_v2:
+            target_counts = torch.zeros(11, dtype=torch.long, device=device)
+            exclusions = torch.zeros(8, dtype=torch.long, device=device)
+            recovery_requested = recovery_eligible = recovery_checked = 0
         first_passes = ""
         for start in range(0, count, args.batch):
             progress = (time.time() - begun) / budget if budget else step / total_steps
@@ -1553,70 +1981,22 @@ def main(argv=None):
             for group in optimizer.param_groups:
                 group["lr"] = rate * group["scale"]
             index = order[start:start + args.batch]
-            inputs, future = inputs_at(train, index), train["future"][index]
-            if args.obeyed_limits:
-                inputs, _ = hide_exceeded_limits(inputs, future)
-            available, passable = None, None
-            if args.passes > 0:
-                available = torch.ones(len(future), device=device, dtype=torch.bool)
-                recorded, made = inputs, None
-                if args.pass_rooms > 0:
-                    inputs, made = make_passable(inputs, future, args.pass_rooms)
-                beside_lane = _pass_lanes(inputs, future)
-                passable = beside_lane.passable
-                # Passes take their rows first: a row given room for one has lost road users its recorded target
-                # may have slowed for, so it must get the designed target and no other.
-                inputs, future = add_passes(inputs, future, args.passes, args.passes_occupied, args.passes_crawling,
-                                            beside_lane=beside_lane, stand_off=args.stand_off, ease=args.ease,
-                                            available=available)
-                if made is not None:                        # a row given room that got no pass goes back as recorded
-                    back = made & available
-                    inputs = dict(inputs, agent_mask=torch.where(back[:, None], recorded["agent_mask"], inputs["agent_mask"]),
-                                  lanes=torch.where(back[:, None, None, None], recorded["lanes"], inputs["lanes"]),
-                                  lane_mask=torch.where(back[:, None], recorded["lane_mask"], inputs["lane_mask"]))
-                if start == 0:
-                    first_passes = f"  pass rows {int((~available).sum())}/{len(future)} in first batch"
-            if args.bends > 0:
-                inputs, future = add_bends(inputs, future, args.bends, ease=args.ease or 2.0,
-                                           sideways=args.bend_sideways, available=available)
-            if args.stalls > 0:
-                inputs, future = add_stalls(inputs, future, args.stalls, clear_to_go[index], args.bystanders,
-                                            available=available)
-            if args.red_lights > 0:
-                inputs, future = add_red_lights(inputs, future, args.red_lights, nose_to_line=args.nose_to_line,
-                                                available=available, yellow=args.yellow)
-            if args.left_ahead > 0:
-                inputs, future = add_left_waits(inputs, future, args.left_ahead, ease=args.ease or 2.0,
-                                                line=args.left_at_line, nose_to_line=args.nose_to_line,
-                                                line_any=args.left_line_any, setting_off=args.setting_off,
-                                                caution=args.left_caution, available=available)
-            if args.crossers > 0 or args.oncoming > 0:
-                inputs, future = add_crossers(inputs, future, args.crossers, turning=args.oncoming, ease=args.ease,
-                                              line=args.left_at_line, nose_to_line=args.nose_to_line,
-                                              linger=args.walkers_linger, available=available)
-            if args.margins > 0:
-                inputs, future = add_margins(inputs, future, args.margins, available=available)
-            if args.obstacles > 0:
-                inputs, future = add_obstacles(inputs, future, args.obstacles, args.obstacles * 2 / 3,
-                                               args.stand_off, args.walker_stand_off, ease=args.ease,
-                                               slow=args.slow_leads, passable=passable, available=available)
-            if args.limits > 0:
-                # On top of whatever else a row was given: a limit only ever slows the target along its own path.
-                # Taking only rows no other practice had claimed left about one row in a hundred that showed a
-                # limit mattering, and the planner went on ignoring it.
-                inputs, future = add_limits(inputs, future, args.limits)
-            if args.company > 0:
-                inputs, future = add_company(inputs, future, args.company)
-            if args.limit_view > 0:
-                inputs = limit_view(inputs, args.limit_view)
-            if not args.no_augment:
-                inputs, future = perturb(inputs, future)
-            if args.headings > 0:
-                inputs = turn_standing(inputs, args.headings)
-            inputs = drop_limits(inputs, args.limit_dropout)
+            outcomes = {} if args.pass_v2 else None
+            inputs, future, pass_rows = training_examples(inputs_at(train, index), train["future"][index], args,
+                                                          clear_to_go=clear_to_go[index] if args.stalls > 0 else None,
+                                                          outcomes=outcomes,
+                                                          extra_rows=(index >= main_count) if args.pass_v2 else None)
+            if args.passes > 0 and start == 0:
+                first_passes = f"  pass rows {int(pass_rows.sum())}/{len(future)} in first batch"
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 paths, logits = step_model(**inputs)
-            loss, _, _ = planning_loss(paths.float(), logits.float(), future, args.sideways)
+            measured = {} if use_aux else None
+            geometry = dict(pass_v2=True) if args.pass_v2 else {}
+            if args.pass_v2 and not args.no_augment:
+                geometry.update(perturbed=outcomes["perturbed"], perturb_pose=outcomes["perturb_pose"])
+            loss, _, _ = planning_loss(paths.float(), logits.float(), future, args.sideways, inputs=inputs,
+                                       collision_weight=args.collision_weight, offroad_weight=args.offroad_weight,
+                                       aux_all_modes=args.aux_all_modes, metrics=measured, **geometry)
             if not torch.isfinite(loss):
                 # Never train on a broken batch. If it keeps happening, go back to the best weights and slow down.
                 skipped += 1
@@ -1638,7 +2018,30 @@ def main(argv=None):
                 with torch.no_grad():
                     for kept, fresh in zip(average.parameters(), model.parameters()):
                         kept.lerp_(fresh.detach(), 1.0 - keep)
-            running, batches, step = running + float(loss.detach()), batches + 1, step + 1
+            batch_loss = float(loss.detach())
+            running, batches, step = running + batch_loss, batches + 1, step + 1
+            samples += len(future)
+            if use_aux:
+                batch_terms = torch.stack((measured["imitation_loss"], measured["collision_loss"], measured["offroad_loss"]))
+                aux_totals[:3].add_(batch_terms, alpha=len(future))
+                aux_totals[3:] += torch.stack((measured["collision_masked"], measured["offroad_masked"]))
+            else:
+                imitation_sum += batch_loss * len(future)
+            if args.pass_v2:
+                target_counts[:3] += _pass_mask_counts(inputs, future, outcomes["pass"])
+                target_counts[3:8] += torch.stack([outcomes[key].sum() for key in
+                                                   ("wait", "stop", "recovery", "extra_bend_pass", "synthetic_bend_pass")])
+                target_counts[8] += (outcomes["pass"] & inputs["lane_mask"].all(1)).sum()
+                target_counts[9] += outcomes["stationary_stop"].sum()
+                target_counts[10] += outcomes["queued_stop"].sum()
+                recovery_requested += outcomes["recovery_counts"]["requested"]
+                recovery_eligible += outcomes["recovery_counts"]["eligible"]
+                recovery_checked += outcomes["recovery_counts"]["checked"]
+                if use_aux:
+                    exclusions += torch.stack([measured[key] for key in (
+                        "collision_follower_rows", "offroad_coverage_masked", "offroad_coverage_partial_rows",
+                        "offroad_coverage_full_rows", "offroad_coverage_waypoints", "offroad_total_waypoints",
+                        "offroad_supervised_rows", "offroad_supervised_waypoints")]).long()
         if not batches:
             break
         epoch += 1
@@ -1647,23 +2050,63 @@ def main(argv=None):
         top, every = predict(judged, val, amp=amp)
         ade = float(_ade(top, val["future"]).mean())
         min_ade = float(_ade(every, val["future"][:, None]).min(dim=1).values.mean())
-        history.append(dict(epoch=epoch, loss=running / batches, val_ade=ade, val_min_ade=min_ade,
-                            seconds=time.time() - tick))
+        imitation, collision, offroad, collision_masked, offroad_masked = (
+            (aux_totals / samples).tolist() if use_aux else (imitation_sum / samples, 0., 0., 0., 0.))
+        history.append(dict(epoch=epoch, loss=running / batches, samples=samples,
+                            imitation_loss=imitation, collision_loss=collision, offroad_loss=offroad,
+                            collision_masked_fraction=collision_masked if args.collision_weight else None,
+                            offroad_masked_fraction=offroad_masked if args.offroad_weight else None,
+                            val_ade=ade, val_min_ade=min_ade, seconds=time.time() - tick))
         score, note = ade, ""
         if extra_val is not None:
             extra_ade = float(_ade(predict(judged, extra_val, amp=amp)[0], extra_val["future"]).mean())
             history[-1]["extra_val_ade"] = extra_ade
             score, note = 0.5 * (ade + extra_ade), f"  extra ADE {extra_ade:.3f} m"
-        print(f"epoch {epoch:3d}  loss {running / batches:.4f}  val ADE {ade:.3f} m  "
+        aux_note = f"  collision {collision:.4f} m  offroad {offroad:.4f} m"
+        if use_aux:
+            aux_note = f"  imitation {imitation:.4f}" + aux_note
+        if args.collision_weight:
+            aux_note += f"  collision masked {collision_masked:.1%}"
+        if args.offroad_weight:
+            aux_note += f"  offroad masked {offroad_masked:.1%}"
+        print(f"epoch {epoch:3d}  loss {running / batches:.4f}{aux_note}  val ADE {ade:.3f} m  "
               f"best-of-{args.modes} {min_ade:.3f} m{note}  {time.time() - tick:.1f} s{first_passes}", flush=True)
         if average is not None or score < best:        # with averaging, the latest average is the model
             best, best_state = score, copy.deepcopy(judged.state_dict())
-        if time.time() - probed > args.probe_minutes * 60:
+        if args.pass_v2 or time.time() - probed > args.probe_minutes * 60:
             probe = obstacle_probe(judged, val, amp=amp, limit=2000)
             history[-1]["probe"] = probe
             print("  obstacle probe: " + json.dumps({k: round(v, 3) for k, v in probe.items()
                                                     if isinstance(v, float)}), flush=True)
             probed = time.time()
+        if args.pass_v2:
+            from .pass_probes import pass_probe
+            (n, collision_bad, offroad_bad, waits, stops, recovered,
+             extra_passes, bent_passes, full_lanes, static_stops, queued_stops) = target_counts.tolist()
+            history[-1]["pass_targets"] = dict(passes=n, waits=waits, stops=stops, stationary_obstacle_stops=static_stops,
+                                               queued_stops=queued_stops, single_lane_stops=static_stops - queued_stops,
+                                               stationary_stops_per_pass=static_stops / n if n else None,
+                                               route_recoveries=recovered,
+                                               recovery_candidates_checked=recovery_checked,
+                                               eligible_recoveries=recovery_eligible, requested_recoveries=recovery_requested,
+                                               extra_bend_pool=extra_bends, extra_bend_passes=extra_passes,
+                                               synthetic_bend_passes=bent_passes, full_lane_passes=full_lanes,
+                                               collision_masked_fraction=collision_bad / n if n else None,
+                                               offroad_masked_fraction=offroad_bad / n if n else None)
+            if use_aux:
+                (followers, uncovered, partial, complete, covered_points, total_points,
+                 supervised, supervised_points) = exclusions.tolist()
+                history[-1]["collision_follower_fraction"] = followers / samples if args.collision_weight else None
+                history[-1]["offroad_coverage_masked_fraction"] = uncovered / samples if args.offroad_weight else None
+                history[-1]["offroad_rows_with_coverage_fraction"] = (complete + partial) / samples if args.offroad_weight else None
+                history[-1]["offroad_waypoints_with_coverage_fraction"] = covered_points / total_points if total_points else None
+                history[-1]["offroad_supervised_fraction"] = supervised / samples if args.offroad_weight else None
+                history[-1]["offroad_supervised_waypoint_fraction"] = supervised_points / total_points if total_points else None
+                weighted = args.collision_weight * collision + args.offroad_weight * offroad
+                history[-1]["auxiliary_fraction_of_loss"] = weighted / (imitation + weighted) if imitation + weighted else 0.
+            history[-1]["pass_probe"] = pass_probe(judged, val, amp=amp)
+            print("  pass targets: " + json.dumps(history[-1]["pass_targets"]), flush=True)
+            print("  pass probe: " + json.dumps(history[-1]["pass_probe"]), flush=True)
         if time.time() - saved > 300:       # keep something scoreable if the session dies mid-run
             torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
             (args.out / "progress.json").write_text(json.dumps(history) + "\n", encoding="utf8")
@@ -1671,6 +2114,8 @@ def main(argv=None):
             model.load_state_dict(best_state)
             interim = evaluate(model, held, amp=amp)
             interim["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
+            if args.pass_v2:
+                interim["pass_probe"] = pass_probe(model, held, amp=amp)
             interim.update(epoch=epoch, minutes=(time.time() - begun) / 60, selection_ade=best)
             model.load_state_dict(current)
             (args.out / "checkpoint-metrics.json").write_text(json.dumps(interim, indent=2) + "\n", encoding="utf8")
@@ -1683,13 +2128,16 @@ def main(argv=None):
     model.eval()
     metrics = evaluate(model, held, amp=amp)
     metrics["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
+    if args.pass_v2:
+        metrics["pass_probe"] = pass_probe(model, held, amp=amp)
     metrics["scored_on_separate_shards"] = separate
     if extra_val is not None:
         metrics["extra"] = evaluate(model, extra_val, amp=amp)["model"]
         metrics["extra"]["samples"] = len(extra_val["ego"])
 
     torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
-    parity = export(model, args.out / "brain.onnx", inputs_at(val, slice(0, 32)))
+    export_options = dict(pass_v2=True) if args.pass_v2 else {}
+    parity = export(model, args.out / "brain.onnx", inputs_at(val, slice(0, 32)), **export_options)
     if parity > 1e-2:
         raise SystemExit(f"ONNX export differs from PyTorch by {parity:.4f}.")
     manifest = args.data / "manifest.json"

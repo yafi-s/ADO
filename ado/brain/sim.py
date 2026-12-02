@@ -55,10 +55,10 @@ def mirror(points):
     return points * np.array([1.0, -1.0])
 
 
-def build_sample(frame, speed, agents, lights, pieces, route_path, limit_mps=None):
+def build_sample(frame, speed, agents, lights, pieces, route_path, limit_mps=None, *, route_station=None):
     """frame: ego_frame(). agents: agent_row() rows. lights: (state, x, y) with CARLA world stop points.
     pieces: scene.lane_pieces() of right-handed lanes. route_path: right-handed world polyline. Returns a sample or None."""
-    route = scene.route_from_path(route_path, frame)
+    route = scene.route_from_path(route_path, frame, route_station=route_station)
     if route is None:
         return None
     controls = [(name, float(x), -float(y)) for name, x, y in lights]
@@ -67,7 +67,7 @@ def build_sample(frame, speed, agents, lights, pieces, route_path, limit_mps=Non
     return sample
 
 
-def lanes_from_map(road_map, spacing=scene.LANE_SPACING):
+def lanes_from_map(road_map, spacing=scene.LANE_SPACING, *, pass_v2=False):
     """Every driving-lane centre of a carla.Map as {id: (right-handed points every `spacing` m, exit ids)}.
 
     Junction connectors are lanes too, as in Waymo's maps. Works on a map
@@ -77,6 +77,11 @@ def lanes_from_map(road_map, spacing=scene.LANE_SPACING):
     lanes, starts = {}, []
     for index, (start, end) in enumerate(segments):
         key = (start.road_id, start.section_id, start.lane_id)
+        # A topology edge can end before the next waypoint with the same lane key.
+        # In that case appending its endpoint after the overshoot creates a backwards piece.
+        direction = 0
+        if pass_v2 and start.road_id == end.road_id:
+            direction = (end.s > start.s) - (end.s < start.s)
         points, at = [start], start
         for _ in range(5000):
             onward = at.next(spacing)
@@ -84,6 +89,8 @@ def lanes_from_map(road_map, spacing=scene.LANE_SPACING):
                 break
             at = onward[0]
             if (at.road_id, at.section_id, at.lane_id) != key:
+                break
+            if direction and direction * (at.s - end.s) >= 0.0:
                 break
             points.append(at)
         xy = [(p.transform.location.x, p.transform.location.y) for p in points]
@@ -100,6 +107,13 @@ def lanes_from_map(road_map, spacing=scene.LANE_SPACING):
     return {index: (line, exits) for index, (line, exits) in lanes.items()}
 
 
+def map_lane_pieces(road_map, *, pass_v2=False):
+    """Prepare one CARLA map for repeated packing of planner samples."""
+    if pass_v2:
+        return scene.lane_pieces(lanes_from_map(road_map, pass_v2=True), pass_v2=True)
+    return scene.lane_pieces(lanes_from_map(road_map))
+
+
 def actor_kind(type_id, wheels=4):
     if type_id.startswith("walker."):
         return "pedestrian"
@@ -110,13 +124,15 @@ def actor_kind(type_id, wheels=4):
     return None
 
 
-def pack(raw, offset, pieces, path):
-    """One tick as SceneReader.raw() wrote it (CARLA numbers) -> a planner sample, or None off the route."""
+def pack(raw, offset, pieces, path, *, route_station=None):
+    """Pack a raw tick against the recorded route, or a local path with an explicit station."""
     x, y, yaw, vx, vy = raw["ego"]
     frame = ego_frame(x, y, yaw, *offset)
     limit_kmh = raw.get("posted_limit_kmh", (raw.get("planner") or {}).get("posted_limit_kmh"))
+    if route_station is None:
+        route_station = raw.get("route_station_m")
     return build_sample(frame, math.hypot(vx, vy), [agent_row(*row) for row in raw["actors"]], raw["lights"], pieces,
-                        path, limit_mps=None if limit_kmh is None else float(limit_kmh) / 3.6)
+                        path, limit_mps=None if limit_kmh is None else float(limit_kmh) / 3.6, route_station=route_station)
 
 
 def readable_lights(lights, ego, table, cameras):
@@ -237,8 +253,9 @@ def stop_location(waypoint, short=3.0):
 class SceneReader:
     """Reads the live world. This is the only part that touches simulator objects."""
     REACH = 100.0
+    route_station = None         # optional tracked projection from the first point of self.path
 
-    def __init__(self, world, ego, route, road_map=None, readable=False, hold=0.0, eyes_reach=False):
+    def __init__(self, world, ego, route, road_map=None, readable=False, hold=0.0, eyes_reach=False, *, pass_v2=False):
         self.world, self.ego, self.eyes_reach = world, ego, eyes_reach
         self.table = self.cameras = None
         # With readable lights: seconds a light stays listed, in the colour last read, after it was last readable.
@@ -248,8 +265,10 @@ class SceneReader:
         if readable:                      # list only the lights a camera on the car could read
             from ado.eyes.record import light_table, rig_layout
             self.table, self.cameras = light_table(world), rig_layout()["cameras"]
-        self.map_name = (road_map or world.get_map()).name.rsplit("/", 1)[-1]
-        self.pieces = scene.lane_pieces(lanes_from_map(road_map or world.get_map()))
+        road_map = road_map or world.get_map()
+        self.map_name = road_map.name.rsplit("/", 1)[-1]
+        self.pieces = map_lane_pieces(road_map, pass_v2=pass_v2)
+        self.pass_v2 = pass_v2
         self.route = [(round(p.x, 3), round(p.y, 3)) for p in route]
         self.path = mirror(self.route)
         self.lights = []
@@ -301,7 +320,7 @@ class SceneReader:
         return lights + [[name, x, y] for (x, y), (name, _) in self._read.items() if (x, y) not in listed]
 
     def sample(self):
-        return pack(self.raw(), self.offset, self.pieces, self.path)
+        return pack(self.raw(), self.offset, self.pieces, self.path, route_station=self.route_station)
 
 
 class Follower:
@@ -412,6 +431,8 @@ class Recorder:
         reader = self._reader
         first = dict(header, map=reader.map_name, dt=dt, offset=list(reader.offset), route=reader.route,
                      scene=scene.VERSION)
+        if getattr(reader, "pass_v2", False) is True:
+            first["pass_v2"] = True
         with gzip.open(path, "wt", encoding="utf8") as stream:
             for row in (first, *self.rows):
                 stream.write(json.dumps(row))
@@ -431,7 +452,10 @@ def nudged(raw, sideways, turn_deg, faster):
     x, y = x + sideways * math.sin(heading), y - sideways * math.cos(heading)      # CARLA's +y is the car's right
     speed = max(0.0, math.hypot(vx, vy) + faster)
     yaw -= turn_deg                                                              # CARLA yaw grows clockwise
-    return dict(raw, ego=[x, y, yaw, speed * math.cos(math.radians(yaw)), speed * math.sin(math.radians(yaw))])
+    moved = dict(raw, ego=[x, y, yaw, speed * math.cos(math.radians(yaw)), speed * math.sin(math.radians(yaw))])
+    if sideways or turn_deg:
+        moved.pop("route_station_m", None)          # the caller can project the changed pose on the known branch
+    return moved
 
 
 RETURN = 1.0 - np.clip(np.arange(1, scene.FUTURE_STEPS + 1) / 6.0, 0.0, 1.0) ** 2 * (
@@ -443,15 +467,38 @@ class Route:
 
     def __init__(self, points):
         self.points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-        self.along = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(self.points, axis=0).T))])
+        self._segments = np.diff(self.points, axis=0)
+        self.along = np.concatenate([[0.0], np.cumsum(np.hypot(*self._segments.T))])
 
     def station(self, x, y):
         """Distance along the line of the point on it nearest to (x, y)."""
-        a, ab = self.points[:-1], np.diff(self.points, axis=0)
+        a, ab = self.points[:-1], self._segments
         t = np.clip(((np.array([x, y]) - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9), 0.0, 1.0)
         gap = np.hypot(*(a + t[:, None] * ab - np.array([x, y])).T)
         best = int(gap.argmin())
         return float(self.along[best] + t[best] * (self.along[best + 1] - self.along[best]))
+
+    def station_near(self, x, y, station, reach):
+        """Project onto the portion of the route within `reach` of a known station."""
+        along = self.along
+        lo, hi = max(0.0, station - reach), min(along[-1], station + reach)
+        first = max(0, int(np.searchsorted(along, lo, side="left")) - 1)
+        last = min(len(along) - 1, int(np.searchsorted(along, hi, side="right")))
+        segments = slice(first, last)
+        start = along[segments]
+        length = along[first + 1:last + 1] - start
+        a, ab = self.points[segments], self._segments[segments]
+        relative = np.array([x, y]) - a
+        safe_length = np.maximum(length, 1e-9)
+        fraction = np.clip((relative * ab).sum(axis=1) / np.maximum((ab * ab).sum(axis=1), 1e-12),
+                           np.maximum(lo - start, 0.0) / safe_length,
+                           np.minimum(hi - start, length) / safe_length)
+        projected = start + fraction * length
+        delta = fraction[:, None] * ab - relative
+        gap_squared = (delta * delta).sum(axis=1)
+        # Coincident projections stay on the branch closest to the known station.
+        best = np.lexsort((np.abs(projected - station), gap_squared))[0]
+        return float(projected[best])
 
     def at(self, station):
         """(x, y, yaw in degrees) on the line at a distance along it."""
@@ -497,19 +544,26 @@ def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=
     for index in range(max(0, len(rows) - stride * scene.FUTURE_STEPS)):
         if keep is not None and not keep[index]:
             continue
-        sample = pack(rows[index], offset, pieces, path)
+        raw = rows[index]
+        route_station = raw.get("route_station_m")
+        sample = pack(raw, offset, pieces, path)
         if sample is None:
             continue
         ahead = centres[index + stride:index + stride * scene.FUTURE_STEPS + 1:stride]
         samples.append(sample)
         futures.append(sample["frame"].points(ahead).astype(np.float32))
         indices.append(index)
-        speed = math.hypot(*rows[index]["ego"][3:5])
+        speed = math.hypot(*raw["ego"][3:5])
         if speed < 0.5 and random.random() < set_back:
-            x, y = rows[index]["ego"][:2]
-            stood, back = line.station(x, y), random.uniform(3.0, 16.0)
-            if stood - back > 1.0 and line.clear(stood - back - 6.0, stood - 1.0, rows[index]["actors"]):
-                moved = dict(rows[index], ego=[*line.at(stood - back), 0.0, 0.0])
+            x, y = raw["ego"][:2]
+            reach = max(1.0, 1.5 * math.hypot(*offset))
+            stood = line.station(x, y) if route_station is None else line.station_near(x, y, route_station, reach)
+            back = random.uniform(3.0, 16.0)
+            if stood - back > 1.0 and line.clear(stood - back - 6.0, stood - 1.0, raw["actors"]):
+                moved = dict(raw, ego=[*line.at(stood - back), 0.0, 0.0])
+                if route_station is not None:
+                    centre = box_centre(*moved["ego"][:3], *offset)
+                    moved["route_station_m"] = line.station_near(*centre, stood - back, reach)
                 other = pack(moved, offset, pieces, path)
                 if other is not None:
                     start = mirror([box_centre(*moved["ego"][:3], *offset)])
@@ -532,19 +586,22 @@ def training_samples(header, rows, pieces, keep=None, nudges=0, seed=0, stalled=
             if along[-1] >= 6.0:
                 reached = np.minimum(along[stride::stride], 0.5 * PULL_AWAY * seconds ** 2)
                 answer = np.column_stack([np.interp(reached, along, trail[:, 0]), np.interp(reached, along, trail[:, 1])])
-                other = pack(nudged(rows[index], 0.0, 0.0, -speed), offset, pieces, path)
+                other = pack(nudged(raw, 0.0, 0.0, -speed), offset, pieces, path)
                 if other is not None:
                     samples.append(other)
                     futures.append(other["frame"].points(answer).astype(np.float32))
                     indices.append(index)
         for _ in range(nudges):
             reach = 0.7 if speed >= 4.0 else 0.35
-            moved = nudged(rows[index], random.uniform(-reach, reach), float(np.clip(random.normal(0.0, 3.0), -6.0, 6.0)),
+            moved = nudged(raw, random.uniform(-reach, reach), float(np.clip(random.normal(0.0, 3.0), -6.0, 6.0)),
                            random.uniform(-0.3, 0.3) * speed)
+            centre = box_centre(*moved["ego"][:3], *offset)
+            shift = mirror([centre])[0] - centres[index]
+            if route_station is not None:
+                moved["route_station_m"] = line.station_near(*centre, route_station, 1.5 * float(np.linalg.norm(shift)))
             other = pack(moved, offset, pieces, path)
             if other is None:
                 continue
-            shift = mirror([box_centre(*moved["ego"][:3], *offset)])[0] - centres[index]
             samples.append(other)
             futures.append(other["frame"].points(ahead + RETURN[:, None] * shift).astype(np.float32))
             indices.append(index)

@@ -11,14 +11,13 @@ import cv2
 import numpy as np
 import carla
 
-from . import scene, sim
+from . import sim
 from .runtime import Planner
 
 folder, model, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 W, H, FOV = 1920, 1080, 78.0
 focal = W / (2.0 * math.tan(math.radians(FOV) / 2.0))
 xodr = next(Path(__file__).resolve().parents[2].glob(".local/carla-1.0/**/Town03_Opt.xodr"))
-pieces = scene.lane_pieces(sim.lanes_from_map(carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))))
 header, rows = sim.load_recording(folder / "scenes.jsonl.gz")
 with gzip.open(folder / "trace.jsonl.gz", "rt", encoding="utf8") as f:
     trace = [json.loads(line) for line in f]
@@ -26,6 +25,8 @@ frames = {row["camera_frame"]: row for row in json.loads((folder / "chase-frames
 summary = json.loads((folder / "summary.json").read_text(encoding="utf8"))
 path, offset = sim.mirror(header["route"]), header["offset"]
 planner = Planner(model)
+road_map = carla.Map("Town03_Opt", xodr.read_text(encoding="utf8"))
+pieces = sim.map_lane_pieces(road_map, pass_v2=header.get("pass_v2", planner.pass_v2))
 first, last = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) > 5 else (0, len(trace))
 
 

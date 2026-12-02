@@ -238,7 +238,8 @@ def main(argv=None):
             world.set_weather(carla.WeatherParameters.ClearNoon)
             summary, trace = roam.drive(
                 world, tm, planner, args.seed, args.length, args.vehicles, args.walkers, args.hazards, tow=args.tow,
-                make_reader=lambda world, ego, points: live.Reader(world, ego, points, args.eyes, args.lamps),
+                make_reader=lambda world, ego, points: live.Reader(world, ego, points, args.eyes, args.lamps,
+                                                                 pass_v2=planner.pass_v2),
                 on_start=keeper.on_start, on_tick=keeper.on_tick)
             kept = keeper.close(summary, args.tow)
     except BaseException:

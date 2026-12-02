@@ -3449,6 +3449,36 @@ def _scored_passing_hazards(rows):
             and (row["actor_missing_at_s"] is None or row["passed"])]
 
 
+class _RouteProgress:
+    """Track the hero along a route in ground metres, with a bounded projection on each tick."""
+
+    def __init__(self, points):
+        self.route = sim.Route(points)
+        self.station = 0.0
+        self._position = self.route.points[0]
+        self._speed = 0.0
+
+    def step(self, x, y, speed, dt):
+        position = np.array([x, y])
+        moved = float(np.linalg.norm(position - self._position))
+        # Bound a pose jump by speed and allow 10 m/s² for acceleration between measurements.
+        travel = min(moved, (max(speed, self._speed) + 5.0 * dt) * dt)
+        self._position, self._speed = position, speed
+        if travel > 0.0:
+            # A car cutting inside a bend may travel less than the lane centre line.
+            self.station = self.route.station_near(x, y, self.station, 1.5 * travel)
+        return self.station
+
+    def planner_path(self, mirrored, x, y, yaw, offset):
+        """Return a window, its origin and the box centre's absolute station in ground metres."""
+        along = self.route.along
+        first = max(0, int(np.searchsorted(along, self.station - 4.0)) - 1)
+        last = min(len(along), int(np.searchsorted(along, self.station + 80.0)) + 1)
+        centre = sim.box_centre(x, y, yaw, *offset)
+        station = self.route.station_near(*centre, self.station, max(1.0, 1.5 * math.hypot(*offset)))
+        return mirrored[first:last], float(along[first]), station
+
+
 def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, hazards=6, readable=True, hold=2.0,
           eyes_reach=True, record=None, make_reader=None, on_tick=None, kinds=HAZARDS, say=print, tow=60.0,
           on_start=None, *, rules_engine=None):
@@ -3466,11 +3496,10 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
     # scored to end: the car arrives there driving, not creeping up to the end of its line.
     wps = choose_route(road_map, rng, length + 80.0)
     points = [wp.transform.location for wp in wps]
-    route = sim.Route([(p.x, p.y) for p in points])
-    # One measure of distance along the route everywhere: STEP per route point, the map's own lane coordinate.
-    # (Points are up to 15% nearer or further apart on the ground. Until 29 November the scorer placed stop lines
-    # by ground distance and the car by this one, up to 55 m apart on a 1.2 km route, so red lights were judged
-    # at the wrong place and the red-light counts before that date mean nothing.)
+    progress = _RouteProgress([(p.x, p.y) for p in points])
+    route = sim.Route(progress.route.points)
+    # Keep the scorer, hazard placements and trace in the map's STEP-per-waypoint coordinate.
+    # Tracking motion and sampling the planner path use the actual ground distances separately.
     route.along = np.arange(len(route.points)) * STEP
     finish = float(route.along[-1]) - 80.0
     staged, extras, ego, score, city = [], [], None, None, None
@@ -3492,13 +3521,16 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         if make_reader is not None:
             reader = make_reader(world, ego, points)
         else:
-            reader = CityReader(world, ego, points, readable=readable, hold=hold, eyes_reach=eyes_reach)
+            reader = CityReader(world, ego, points, readable=readable, hold=hold, eyes_reach=eyes_reach,
+                                pass_v2=getattr(planner, "pass_v2", False) is True)
         if on_start is not None:                            # e.g. a recorder that mounts its own camera on the car
             on_start(dict(world=world, ego=ego, reader=reader, route=[(p.x, p.y, p.z) for p in points], staged=staged,
                           seed=seed, town=road_map.name.rsplit("/", 1)[-1]))
         follower = sim.Follower(drag_by_speed=True, near_in_bends=True, stop_where_planned=True)
         score = Score(world, ego, wps, route)
-        whole = sim.mirror(reader.route)
+        anchored_reader = isinstance(reader, sim.SceneReader)
+        whole = sim.mirror(progress.route.points if anchored_reader else reader.route)
+        reader_offset = reader.offset if anchored_reader else (0.0, 0.0)
         dt = world.get_settings().fixed_delta_seconds
         rows, trace, station, moved_at, outcome = [], [], 0.0, 0.0, "time limit"
         over = dict(agents=0, lights=0, lanes=0)
@@ -3517,14 +3549,15 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
                 raise MemoryError(f"the drive's process committed {committed_gb():.1f} GB at tick {tick}: stopped")
             pose, velocity = ego.get_transform(), ego.get_velocity()
             speed = math.hypot(velocity.x, velocity.y)
-            # The route may cross itself, so the car is placed on it by searching only near where it last was,
-            # and the planner is shown only the stretch from 40 m behind to 200 m ahead.
-            low, high = max(int((station - 40) / STEP), 0), min(int((station + 200) / STEP) + 2, len(wps))
-            near = sim.Route(route.points[low:high])
-            near.along = np.arange(len(near.points)) * STEP
-            station = low * STEP + near.station(pose.location.x, pose.location.y)
-            reader.path = whole[low:high]
+            x, y, yaw = pose.location.x, pose.location.y, pose.rotation.yaw
+            ground_station = progress.step(x, y, speed, dt)
+            station = float(np.interp(ground_station, progress.route.along, route.along))
+            reader.path, route_origin, route_station = progress.planner_path(whole, x, y, yaw, reader_offset)
             raw = reader.raw()
+            if anchored_reader:
+                reader.route_station = max(0.0, route_station - route_origin)
+                if record is not None or on_tick is not None:
+                    raw = dict(raw, route_station_m=route_station)
             keep, reader.raw = reader.raw, (lambda: raw)
             try:
                 sample = reader.sample()
@@ -3641,8 +3674,11 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
             "simulator list" if make_reader is None else "from the eyes")
         if record is not None:
             record.parent.mkdir(parents=True, exist_ok=True)
-            first = dict(seed=seed, kind="roam", map=reader.map_name, dt=dt, offset=list(reader.offset), route=reader.route,
+            recorded_route = progress.route.points.tolist() if anchored_reader else reader.route
+            first = dict(seed=seed, kind="roam", map=reader.map_name, dt=dt, offset=list(reader.offset), route=recorded_route,
                          scene=getattr(sim.scene, "VERSION", ""))
+            if getattr(reader, "pass_v2", False) is True:
+                first["pass_v2"] = True
             with gzip.open(record, "wt", encoding="utf8") as stream:
                 for row in (first, *rows):
                     stream.write(json.dumps(row) + "\n")
@@ -3728,7 +3764,7 @@ def run(args):
         from ado.eyes import live
 
         def make_reader(world, ego, points):
-            return live.Reader(world, ego, points, args.eyes, args.lamps)
+            return live.Reader(world, ego, points, args.eyes, args.lamps, pass_v2=planner.pass_v2)
     quality = dict(quality="Low") if args.eyes else dict(physics_only=True)
     with runtime.simulator(args.port, map_name=args.town, with_manager=True, **quality) as (world, tm):
         if args.eyes:
