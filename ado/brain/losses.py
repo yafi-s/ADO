@@ -303,7 +303,8 @@ def footprint_on_lanes(centres, lanes, lane_mask, *, tol=.005):
     lower = probes.amin(2) - reach
     possible = ((lower[:, :, None] <= high[:, None]) & (low[:, None] <= upper[:, :, None])).all(-1)
     row, knot, piece = possible.nonzero(as_tuple=True)
-    accepted = torch.zeros((batch * modes * steps, 9), dtype=torch.bool, device=centres.device)
+    # uint8, not bool: CUDA has no "amax" scatter-reduce for bool tensors.
+    accepted = torch.zeros((batch * modes * steps, 9), dtype=torch.uint8, device=centres.device)
     chunk = max(1, _PAIR_BUDGET // (9 * (lanes.shape[2] - 1)))
     for first in range(0, len(row), chunk):
         selected = slice(first, first + chunk)
@@ -316,8 +317,8 @@ def footprint_on_lanes(centres, lanes, lane_mask, *, tol=.005):
         depth = torch.linalg.vector_norm(displacement, dim=-1) - (LANE_HALF_WIDTH + LANE_MARGIN)
         inside = ((depth <= tol) & valid[b, p, None]).any(-1)
         index = (b * (modes * steps) + k)[:, None].expand_as(inside)
-        accepted.scatter_reduce_(0, index, inside, "amax")
-    return accepted.all(-1).reshape(batch, modes, steps)
+        accepted.scatter_reduce_(0, index, inside.to(torch.uint8), "amax")
+    return accepted.bool().all(-1).reshape(batch, modes, steps)
 
 
 def _inside_measured_polygon(x, y, vertices, valid):
