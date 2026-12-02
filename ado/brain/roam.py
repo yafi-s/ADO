@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
@@ -771,7 +772,7 @@ LARGE = dict(CITY, name="city-large", oversize=0.4)
 OVERSIZE_PACE = 20.0            # % under the limit at least, for an oversize vehicle
 PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-12-01 y"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-12-01 z"   # changes with the city's behaviour; the world audit records it
 LIGHT_CLEAR_M, LIGHT_MEMORY_S = 5.0, 120.0
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
@@ -1051,6 +1052,7 @@ class KerbRecoveryError(Exception):
 @dataclass
 class _ReadLight:
     light: object
+    light_id: int
     seen: float
     stop: object = None
     lane_key: tuple | None = None
@@ -1061,29 +1063,29 @@ class _ReadLight:
 class _CityLights:
     """Keep the last associated signal through the short gap between its trigger and the junction."""
 
-    def __init__(self, road_map):
-        self.map = road_map
+    def __init__(self, road_map, stats):
+        self.map, self.stats = road_map, stats
         self.reads, self.stops, self.previous_poses = {}, {}, {}
         self.unavailable_stops = set()
         self.entries = []
 
-    def _stop(self, light, lane_key, pose, previous):
-        stops = self.stops.get(light.id)
+    def _stop(self, read, lane_key, pose):
+        stops = self.stops.get(read.light_id)
         if stops is None:
-            if light.id in self.unavailable_stops:
-                return previous
+            if read.light_id in self.unavailable_stops:
+                return read.stop
             try:
-                stops = light.get_stop_waypoints()
-            except RuntimeError:
+                stops = read.light.get_stop_waypoints()
+            except (AttributeError, TypeError, RuntimeError):
                 stops = ()
             if not stops:
-                self.unavailable_stops.add(light.id)  # retry next tick, once per signal
-                return previous
-            self.stops[light.id] = stops
+                self.unavailable_stops.add(read.light_id)  # retry next tick, once per signal
+                return read.stop
+            self.stops[read.light_id] = stops
         options = [wp for wp in stops if (wp.road_id, wp.lane_id) == lane_key]
         if not options:
-            if previous is not None:
-                return previous                     # a connector past the stop can have another road ID
+            if read.stop is not None:
+                return read.stop                    # a connector past the stop can have another road ID
             options = [wp for wp in stops if abs(
                 (wp.transform.rotation.yaw - pose.rotation.yaw + 180.0) % 360.0 - 180.0) < 90.0]
         if options:
@@ -1113,7 +1115,7 @@ class _CityLights:
         if not associated and read.lane_key is not None:
             key = read.lane_key                     # retry missing stop geometry on the last observed approach
         if read.stop is None or (associated and key is not None and read.lane_key != key):
-            read.stop = self._stop(read.light, key, pose, read.stop)
+            read.stop = self._stop(read, key, pose)
             read.lane_key = key
         if read.stop is None:
             return False
@@ -1123,6 +1125,22 @@ class _CityLights:
         read.cleared = past > LIGHT_CLEAR_M
         states = _carla().TrafficLightState
         return not associated and past < LIGHT_CLEAR_M and phase in (states.Red, states.Yellow)
+
+    def _sample(self, light, light_type, phases):
+        if light is None:
+            return None
+        try:
+            # A vehicle's association can return a plain CARLA Actor.
+            if isinstance(light, light_type) and light.is_alive and callable(get_state := light.get_state):
+                light_id = light.id
+                if light_id not in phases:
+                    phases[light_id] = get_state()
+                return light_id, phases[light_id]
+        except (AttributeError, TypeError, RuntimeError):
+            # The handle or its native binding can disappear during these reads.
+            pass
+        self.stats["invalid_light_handles"] += 1
+        return None
 
     def update(self, cars, poses, lanes, now, hero, control):
         previous, self.reads = self.reads, {}
@@ -1140,28 +1158,29 @@ class _CityLights:
                     read = None
                 if current is None and read is None:
                     continue
-                light = current if current is not None else read.light
-                if not light.is_alive:
+                sample = self._sample(current, carla.TrafficLight, phases)
+                associated = sample is not None
+                if not associated and read is not None and read.light is not current:
+                    sample = self._sample(read.light, carla.TrafficLight, phases)
+                if sample is None:
                     continue
-                if light.id not in phases:
-                    phases[light.id] = light.get_state()
-                phase = phases[light.id]
+                light_id, phase = sample
                 if phase == carla.TrafficLightState.Green:
                     continue
                 pose = poses[v.id]
                 lane = lanes[v.id] if v.id in lanes else self.map.get_waypoint(
                     pose.location, project_to_road=False, lane_type=carla.LaneType.Driving)
-                if read is None or light.id != read.light.id:
-                    read = _ReadLight(light, now)
-                associated = current is not None
                 if associated:
-                    read.seen = now
+                    if read is None or light_id != read.light_id:
+                        read = _ReadLight(current, light_id, now)
+                    else:
+                        read.light, read.seen = current, now
                 if self._entered(read, lane, associated, before.get(v.id)):
                     if phase == carla.TrafficLightState.Red and v.id != hero:
                         self.entries.append(dict(t=round(now, 2), vehicle_id=v.id, vehicle_type=v.type_id,
-                                                 vehicle_mps=round(speed, 2), light_id=light.id))
+                                                 vehicle_mps=round(speed, 2), light_id=light_id))
                 if control and self._hold(read, associated, phase, lane, v, pose):
-                    holds[v.id] = light.id
+                    holds[v.id] = light_id
                 # Past the control cutoff only the pending junction observation needs this light.
                 if read.cleared and not associated:
                     read.stop = read.lane_key = None
@@ -1195,8 +1214,6 @@ class City:
         rules_engine, self._native = _preflight_rules_engine(rules_engine, self.rules)
         self.rules["rules_engine"] = rules_engine
         self.map = world.get_map()
-        self._lights = _CityLights(self.map)
-        self.red_entries = self._lights.entries
         self.vehicles, self.walkers, self.brains, self.pairs = [], [], [], []
         self.pace, self.held, self.last_cmd, self.merging = {}, {}, {}, {}
         self.goal, self.paused, self.trail, self.still = {}, {}, {}, {}
@@ -1206,7 +1223,11 @@ class City:
         self.released = {}             # released walker id -> approach velocity until it starts moving again
         self.waiting, self.waited = {}, {}      # vehicle id -> time waiting for this walker, and for any walker
         self.closures = {}
-        self.stats = dict(rules_engine=rules_engine, yield_ticks=0, walker_holds=0, merges=0, closure_holds=0, retargets=0)
+        self._vehicle_passes = {}      # driver id -> the closure it was sent around
+        self.stats = dict(rules_engine=rules_engine, yield_ticks=0, walker_holds=0, merges=0, closure_holds=0,
+                          retargets=0, invalid_light_handles=0)
+        self._lights = _CityLights(self.map, self.stats)
+        self.red_entries = self._lights.entries
         self.crossings = crossing_polygons(self.map)
         self._markings = [_MarkedCrossing(p) for p in self.crossings]
         self._crossing_stops = set()     # reachable crossing stops still being made for the same walker
@@ -1466,7 +1487,7 @@ class City:
         everyone = fleet
         if active:
             everyone = fleet + sorted(_live_actors(self.world.get_actors().filter("vehicle.*")), key=lambda v: v.id)
-        cars, poses = [], {}
+        cars, poses, staged_poses = [], {}, {}
         for v in _live_actors(everyone):
             try:
                 tf, vel, extent = v.get_transform(), v.get_velocity(), v.bounding_box.extent
@@ -1476,8 +1497,10 @@ class City:
                 raise
             if v.id in mine:
                 poses[v.id] = tf
-            cars.append((v, tf.location.x, tf.location.y, tf.rotation.yaw, math.hypot(vel.x, vel.y),
-                         extent.x, extent.y))
+            speed = math.hypot(vel.x, vel.y)
+            if v.id in staged_ids:
+                staged_poses[v.id] = (tf, speed)
+            cars.append((v, tf.location.x, tf.location.y, tf.rotation.yaw, speed, extent.x, extent.y))
         commanded = mine.intersection(row[0].id for row in cars)
         if not active:
             self._lights.update(cars, poses, {}, now, self._hero, control=False)
@@ -1496,12 +1519,15 @@ class City:
         priority = self._crossing_waits(cars, commanded, want, now)
         if rules["walkers_look"] and (people or self.kerb_waits):
             self._look(cars, people, now, priority)
+        pass_requests = {}
         if rules["merge_at_closures"]:
-            self._closures(cars, commanded, staged, want, now)
+            pass_requests = self._closures(cars, commanded, staged, want, now, staged_poses=staged_poses)
+            previous_stops.update(vid for vid, kind in pass_requests.items() if self.why.get(vid) in (
+                "closure stalled", "closure double-parked", f"keeping clear of {kind}"))
         if rules.get("curve_speed"):
             self._bends(cars, commanded, want)
         if rules.get("keep_clear"):
-            self._guard(cars, commanded, staged, want)
+            self._guard(cars, commanded, staged, want, refresh=bool(pass_requests))
         self._out_now = set()
         lanes = {}
         if rules.get("gap_acceptance"):
@@ -1539,13 +1565,13 @@ class City:
         if rules["keep_walking"] and self._tick % 10 == 0:
             self._keep_walking(now)
 
-    def _guard(self, cars, commanded, staged, want):
+    def _guard(self, cars, commanded, staged, want, *, refresh=False):
         """No vehicle drives into anything standing or slower on its path: the car under test wherever it stands
         (centred, angled, half over a line), a staged car or van, a cone, another vehicle. The Traffic Manager's own
         following misses some of these (it crept into a car standing centred in its lane at 2 m/s, seed 9 of the
         planner's city drives), so each vehicle is held to a speed from which it can stop GUARD_GAP short.
         Vehicles crossing its path on the move are left to the Traffic Manager's junction rules."""
-        if self._tick % 2 == 0:                     # every other tick (0.2 s); the last answer holds between
+        if self._tick % 2 == 0 and not refresh:     # recheck every obstacle before releasing a car to change lanes
             for vid, (target, why) in self._guarded.items():
                 if vid in commanded and target < want.get(vid, float("inf")):
                     want[vid], self.why[vid] = target, why
@@ -2813,19 +2839,92 @@ class City:
         self.stats["walk_off_requests"] = self.stats.get("walk_off_requests", 0) + 1
 
     # -- lane closures ---------------------------------------------------------------------------------------
-    def _closure(self, hazard, actors):
-        """The closed lane's centre line for 60 m before the obstruction, and the open lane beside it."""
+    @staticmethod
+    def _adjacent(wp, side):
+        if side not in ("left", "right"):
+            return None
+        other = wp.get_left_lane() if side == "left" else wp.get_right_lane()
+        if other is not None and other.lane_type == _carla().LaneType.Driving and same_way(wp, other):
+            return other
+        return None
+
+    @staticmethod
+    def _vehicle_box(actor, pose):
+        box = actor.bounding_box
+        if hasattr(box, "get_world_vertices"):
+            return np.array([(p.x, p.y) for p in box.get_world_vertices(pose)])
+        # Planar snapshots can supply just half-extents; keep the CARLA corner ordering.
+        fwd = np.array(_yaw_vectors(pose.rotation.yaw))
+        at = np.array((pose.location.x, pose.location.y))
+        return np.array([at + a * box.extent.x * fwd + b * box.extent.y * _side(fwd)
+                         for a in (-1, 1) for b in (-1, 1) for _ in (0, 1)])
+
+    @staticmethod
+    def _blocks_lane(body, wp):
+        pose = wp.transform
+        right = pose.get_right_vector()
+        cross = np.array((pose.location.x, pose.location.y)) + np.outer(
+            (-0.5, 0.5), (right.x * wp.lane_width, right.y * wp.lane_width))
+        return _footprint_gap(cross, body, (0., 0.)) <= 1e-6
+
+    def _closure(self, hazard, actors, observation=None):
+        """Use the parked body's observed footprint. A spawn handle can precede its first settled pose."""
         key = (id(hazard), tuple(a.id for a in actors))
-        if key in self.closures:
-            return self.closures[key]
-        carla = _carla()
+        cached = self.closures.get(key)
         wp = hazard.wp
-        fwd = wp.transform.get_forward_vector()
-        first, tip = min(((a, a.get_location()) for a in actors), key=lambda row: (
-            (row[1].x - wp.transform.location.x) * fwd.x + (row[1].y - wp.transform.location.y) * fwd.y))
-        if first.type_id.startswith("vehicle."):
-            tip = tip - fwd * first.bounding_box.extent.x
         side = hazard.beside if hazard.beside in ("left", "right") else None
+        parked = actors[0] if hazard.kind in ("stalled", "double-parked") and actors[0].type_id.startswith("vehicle.") else None
+        if parked is None:
+            if cached is None:
+                cached = self._closure_lanes(wp, side, False)
+                at, fwd = wp.transform.location, wp.transform.get_forward_vector()
+                cached["tip_back"] = max((at.x - p.x) * fwd.x + (at.y - p.y) * fwd.y
+                                         for p in (a.get_location() for a in actors))
+                self.closures[key] = cached
+            return cached
+
+        if observation is None:
+            velocity = parked.get_velocity()
+            observation = parked.get_transform(), math.hypot(velocity.x, velocity.y)
+        pose, speed = observation
+        if speed > 0.5:
+            return None
+        body = self._vehicle_box(parked, pose)
+        at = pose.location
+        z = getattr(at, "z", 0.0)
+        if cached is not None and cached.get("height") == z and np.array_equal(cached["body"], body):
+            return cached
+        # A double-parked van can straddle the lane edge. Keep its assigned lane if the box
+        # spans that cross-section; a car that rolled farther before stopping uses its actual lane.
+        if not self._blocks_lane(body, wp):
+            carla = _carla()
+            wp = self.map.get_waypoint(carla.Location(at.x, at.y, z), project_to_road=True,
+                                       lane_type=carla.LaneType.Driving)
+            if wp is None or wp.is_junction or not self._blocks_lane(body, wp):
+                return None
+            side = lane_beside(wp)
+        if cached is None or cached["wp"].id != wp.id:
+            cached = self._closure_lanes(wp, side, True)
+            self.closures[key] = cached
+        centre = wp.transform.location
+        stations = (body - (centre.x, centre.y)) @ np.array(_yaw_vectors(wp.transform.rotation.yaw))
+        cached.update(height=z, blocker=parked.id, blocker_type=parked.type_id, body=body,
+                      tip_back=-float(stations.min()), side=None)
+        passage = cached["return"]
+        if passage is not None:
+            # The passing lane must continue alongside the whole body without being occupied by it.
+            lo, hi = -float(stations.max()), cached["tip_back"]
+            near = passage["beside"]
+            near = near[(near[:, 2] >= lo - 2.) & (near[:, 2] <= hi + 2.)]
+            if (len(near) >= 2 and near[0, 2] <= lo and near[-1, 2] >= hi and
+                    all(_footprint_gap(near[i:i+2, :2], body, (0., 0.)) >= passage["half_width"]
+                        for i in range(len(near) - 1))):
+                cached["side"] = side
+        return cached
+
+    def _closure_lanes(self, wp, side, parked):
+        """Sample the approach once; a staged vehicle also needs the two lanes beyond it for a return."""
+        carla = _carla()
         # Back up the lane to the last junction (hazard sites have at least 30 m of plain road before them).
         chain, frontier = [], [(wp, 0.0)]
         seen = set()
@@ -2841,18 +2940,69 @@ class City:
                     seen.add(name)
                     frontier.append((earlier, back + 2.0))
         open_line = []
-        if side is not None:
+        opposite = self._adjacent(wp, side) if parked else None
+        if parked and opposite is not None:
+            # A lane-change opportunity farther back must lead all the way to the parked car.
+            approach = self._paired_lanes(wp, opposite, side, upstream=True)
+            open_line = [other for _, other in islice(approach, int(CLOSURE_REACH_M / 2) + 1)]
+        elif not parked and side is not None:
             for x, y, back, here in chain:
-                other = here.get_left_lane() if side == "left" else here.get_right_lane()
-                if other is not None and other.lane_type == carla.LaneType.Driving and same_way(here, other):
+                other = self._adjacent(here, side)
+                if other is not None:
                     at = other.transform.location
                     open_line.append((at.x, at.y, back))
-        # Distance along the closed lane from the obstruction's waypoint to its first actor (cones start at it).
-        tip_back = (wp.transform.location.x - tip.x) * fwd.x + (wp.transform.location.y - tip.y) * fwd.y
         closure = dict(chain=np.array([[x, y, b] for x, y, b, _ in chain]), open=np.array(open_line) if open_line else None,
-                       side=side, tip_back=tip_back, yaw=wp.transform.rotation.yaw, wp=wp)
-        self.closures[key] = closure
+                       side=side, yaw=wp.transform.rotation.yaw, wp=wp)
+        if parked:
+            closure["return"] = None
+            if opposite is not None and open_line:
+                # Same layout as the outward merge: on the way back "open" is the original lane.
+                # Downstream stations are negative distances before the obstruction.
+                passage = dict(chain=np.empty((0, 3)), open=closure["chain"],
+                               beside=np.array(sorted(open_line, key=lambda p: p[2])),
+                               side="left" if side == "right" else "right", half_width=opposite.lane_width / 2,
+                               ahead=self._paired_lanes(wp, opposite, side), bounds=(0., float(closure["chain"][:, 2].max())))
+                self._extend_passage(passage)
+                if len(passage["chain"]) >= 2:
+                    closure["return"] = passage
         return closure
+
+    @classmethod
+    def _paired_lanes(cls, here, other, side, *, upstream=False):
+        """Follow this pair only while both lanes continue without a fork or junction."""
+        seen, back = set(), 0.0
+        while not here.is_junction and not other.is_junction:
+            sample = (here.road_id, here.section_id, here.lane_id, round(here.s))
+            if sample in seen:
+                return
+            seen.add(sample)
+            a, b = here.transform.location, other.transform.location
+            yield (a.x, a.y, back), (b.x, b.y, back)
+            if upstream:
+                a_next, b_next = here.previous(2.0), other.previous(2.0)
+            else:
+                a_next, b_next = here.next(2.0), other.next(2.0)
+            if len(a_next) != 1 or len(b_next) != 1:
+                return
+            here = a_next[0]
+            other = cls._adjacent(here, side)
+            if other is None or (other.road_id, other.lane_id) != (b_next[0].road_id, b_next[0].lane_id):
+                return
+            back += 2.0 if upstream else -2.0
+
+    @staticmethod
+    def _extend_passage(passage):
+        # A car waiting to return may travel farther than the original look-ahead distance.
+        count = int(CLOSURE_REACH_M / 2)
+        chunk = list(islice(passage["ahead"], count))
+        if len(chunk) < count:
+            passage["ahead"] = None
+        if chunk:
+            home, passing = map(np.asarray, zip(*chunk))
+            passage["chain"] = np.vstack((passage["chain"], passing))
+            passage["open"] = np.vstack((passage["open"], home))
+            passage["beside"] = np.vstack((passing[::-1], passage["beside"]))
+            passage["bounds"] = (home[-1, 2], passage["bounds"][1])
 
     @staticmethod
     def _on_line(line, x, y, width=1.4):
@@ -2863,31 +3013,43 @@ class City:
         best = int(gap.argmin())
         return float(line[best, 2]) if gap[best] < width else None
 
-    def _closures(self, cars, commanded, staged, want, now):
+    def _closures(self, cars, commanded, staged, want, now, *, staged_poses=None):
         """Drivers in a lane closed ahead merge into the lane beside when it has room, and wait short of the
         obstruction when it has not; drivers in the open lane do not change into the closed one."""
-        closures = self._active_closures(staged)
-        if self._native is None:
-            self._closures_python(cars, commanded, closures, want, now)
-        else:
-            self._closures_native(cars, commanded, closures, want, now)
+        active = []
+        try:
+            active.extend(self._active_closures(staged, staged_poses))
+        finally:
+            # Apply the gathered closures even if a later staged actor disappeared.
+            if self._native is None:
+                self._closures_python(cars, commanded, active, want, now)
+            elif active and commanded:
+                self._apply_closure_actions(cars, commanded, active, want, now)
+        self._return_after_pass(cars, commanded, active, want, now)
         # Vehicles that have left a closure behind get their own lane-change habit back.
         for vid, (state, since) in list(self.merging.items()):
-            if now - since > 12.0:
+            if vid not in self._vehicle_passes and now - since > 12.0:
                 actor = self.world.get_actor(vid)
                 if actor is not None and actor.is_alive and self.rules["auto_lane_change"] is not False:
                     self.tm.auto_lane_change(actor, True if self.rules["auto_lane_change"] is None else self.rules["auto_lane_change"])
                 del self.merging[vid]
+        return {vid: c["blocker_type"] for vid, c in self._vehicle_passes.items() if self.merging.get(vid) == ("merge", now)}
 
-    def _active_closures(self, staged):
+    def _active_closures(self, staged, staged_poses=None):
         for hazard in staged:
             if hazard.kind not in ("stalled", "double-parked", "cones") or not hazard.actors:
                 continue
             actors = list(_live_actors(hazard.actors))
             if not actors:
                 continue
-            closure = self._closure(hazard, actors)
-            yield hazard.kind, closure, {a.id for a in actors}
+            if staged_poses is not None and actors[0].type_id.startswith("vehicle."):
+                if actors[0].id not in staged_poses:
+                    continue                         # the spawned vehicle has no world snapshot yet
+                closure = self._closure(hazard, actors, staged_poses[actors[0].id])
+            else:
+                closure = self._closure(hazard, actors)
+            if closure is not None:
+                yield hazard.kind, closure, {a.id for a in actors}
 
     def _closures_python(self, cars, commanded, closures, want, now):
         for kind, closure, mine in closures:
@@ -2912,7 +3074,7 @@ class City:
                     self.tm.auto_lane_change(v, False)
                     if (gap > CLOSURE_MERGE_M and not self._boxed_in(cars, v, x, y, yaw, half_len)
                             and self._room(cars, v, closure, back, speed, half_len)):
-                        self._closure_merge(v, closure, now)
+                        self._closure_merge(v, closure, now, want)
                         continue
                 # Wait short of the obstruction until the merge is made.
                 room = max(gap - CLOSURE_WAIT_M, 0.0)
@@ -2920,15 +3082,6 @@ class City:
                 target = 0.0 if target < 1.0 else target
                 if target < speed + 0.5:
                     self._closure_hold(v.id, kind, target, want)
-
-    def _closures_native(self, cars, commanded, closures, want, now):
-        active = []
-        try:
-            active.extend(closures)
-        finally:
-            # Apply the gathered closures even if a later staged actor disappeared.
-            if active and commanded:
-                self._apply_closure_actions(cars, commanded, active, want, now)
 
     def _apply_closure_actions(self, cars, commanded, active, want, now):
         open_lane, disable_wait, force_merge = 1, 3, 4  # cr_closure_action in rules.h
@@ -2946,7 +3099,7 @@ class City:
                 if action >= disable_wait:
                     self.tm.auto_lane_change(v, False)
                 if action == force_merge:
-                    self._closure_merge(v, closure, now)
+                    self._closure_merge(v, closure, now, want)
                 elif cap < math.inf:
                     self._closure_hold(v.id, kind, float(cap), want)
 
@@ -2960,12 +3113,62 @@ class City:
         state = self.merging.get(vid)
         return state is not None and state[0] == "merge" and now - state[1] < 4.0
 
-    def _closure_merge(self, vehicle, closure, now):
-        if not vehicle.is_alive:
+    def _closure_merge(self, vehicle, closure, now, want):
+        if not vehicle.is_alive or ("blocker" in closure and want.get(vehicle.id) == 0.0):
             return
         self.tm.force_lane_change(vehicle, closure["side"] == "right")
+        if "blocker" in closure:
+            self._vehicle_passes[vehicle.id] = closure
         self.merging[vehicle.id] = ("merge", now)
         self.stats["merges"] += 1
+
+    def _return_after_pass(self, cars, commanded, active, want, now):
+        if not self._vehicle_passes:
+            return
+        parked = {c["blocker"]: c for _, c, _ in active if "blocker" in c}
+        subjects = {row[0].id: row for row in cars if row[0].id in commanded}
+        for vid, closure in list(self._vehicle_passes.items()):
+            if vid not in subjects:
+                del self._vehicle_passes[vid]
+                continue
+            home = closure["return"]
+            v, x, y, yaw, speed, hl, _ = subjects[vid]
+            back = self._on_line(home["chain"], x, y)
+            if back is not None and home["ahead"] is not None and back - home["bounds"][0] < CLOSURE_REACH_M / 2:
+                self._extend_passage(home)
+            if back is None:
+                # Keep the intent through a slow merge or a wait beside the parked car.
+                # Finish when back in the original lane downstream, or off this pair of lanes.
+                original = self._on_line(home["open"], x, y)
+                wide = closure["wp"].lane_width
+                gone = closure["blocker"] not in parked and not self._closure_merging(vid, now)
+                if ((original is not None and (original < 0.0 or gone)) or
+                        all(self._on_line(home[line], x, y, wide) is None for line in ("open", "beside"))):
+                    del self._vehicle_passes[vid]
+                continue
+            if (back >= 0.0 or self._closure_merging(vid, now) or want.get(vid) == 0.0 or not v.is_alive
+                    or back - home["chain"][-1, 2] <= hl + MERGE_ROOM_M):
+                continue
+            pose = v.get_transform()
+            carla = _carla()
+            lane = self.map.get_waypoint(carla.Location(x, y, getattr(pose.location, "z", 0.0)),
+                                         project_to_road=False, lane_type=carla.LaneType.Driving)
+            target = self._adjacent(lane, home["side"]) if lane is not None and not lane.is_junction else None
+            if target is None or target.is_junction or abs((yaw - lane.transform.rotation.yaw + 180.) % 360. - 180.) > 60.:
+                continue
+            at = target.transform.location
+            target_back = self._on_line(home["open"], at.x, at.y)
+            if target_back is None or abs(target_back - back) > 2.0:
+                continue                            # this adjacent lane must actually be the original lane
+            if any(c is not closure and self._on_line(c["chain"], at.x, at.y) is not None for _, c, _ in active):
+                continue                            # do not cut back into the next closure
+            forward = np.array(_yaw_vectors(lane.transform.rotation.yaw))
+            rear = (self._vehicle_box(v, pose) @ forward).min()
+            body = parked.get(closure["blocker"], closure)["body"]
+            if rear - (body @ forward).max() <= MERGE_ROOM_M:
+                continue
+            if not self._boxed_in(cars, v, x, y, yaw, hl) and self._room(cars, v, home, target_back, speed, hl, at):
+                self._closure_merge(v, home, now, want)
 
     def _closure_hold(self, vid, kind, target, want):
         if target < want.get(vid, float("inf")):
@@ -2987,20 +3190,30 @@ class City:
                 return True
         return False
 
-    def _room(self, cars, me, closure, back, speed, half_len):
+    def _room(self, cars, me, closure, back, speed, half_len, returning_at=None):
         """True when the open lane beside has a gap for this vehicle: nothing alongside, nothing close behind."""
         if closure["open"] is None:
             return False
         for v, x, y, yaw, other_speed, other_len, _ in cars:
             if v.id == me.id:
                 continue
+            front_gap = half_len + other_len + 3.0 + 0.5 * speed
+            rear_gap = half_len + other_len + 4.0 + 1.5 * other_speed
             there = self._on_line(closure["open"], x, y, width=2.6)      # anything with part of itself in that lane
             if there is None:
+                if returning_at is not None:
+                    # Near the ends of the sampled road an unlocated car could be just past
+                    # the last waypoint. Defer only if it is close enough to affect this gap.
+                    lo, hi = closure["bounds"]
+                    distance = math.hypot(x - returning_at.x, y - returning_at.y)
+                    if ((back - lo < front_gap and distance <= front_gap + 2.6) or
+                            (hi - back < rear_gap and distance <= rear_gap + 2.6)):
+                        return False
                 continue
             ahead = back - there              # > 0: the other is further on than me
-            if ahead > 0 and ahead < half_len + other_len + 3.0 + 0.5 * speed:
+            if ahead > 0 and ahead < front_gap:
                 return False
-            if ahead <= 0 and -ahead < half_len + other_len + 4.0 + 1.5 * other_speed:
+            if ahead <= 0 and -ahead < rear_gap:
                 return False
         return True
 

@@ -1151,6 +1151,10 @@ class Town10RememberedLight(unittest.TestCase):
         from tests.test_city_native import light_associations
         light_associations(self, self.road, "python")
 
+    def test_invalid_current_and_remembered_light_handles(self):
+        from tests.test_city_native import invalid_light_handles
+        invalid_light_handles(self, self.road, "python")
+
     def test_stopped_ambulance_expires_on_time_and_clears_by_physical_front(self):
         from tests.test_city_native import stationary_light
         stationary_light(self, self.road, "python")
@@ -2126,6 +2130,11 @@ class Town10Kerb(unittest.TestCase):
     def test_walker_435_crosses_the_town10hd_seam_in_front_of_the_mustang(self):
         from tests.test_city_native import town10_kerb_wait
         town10_kerb_wait(self, self.road, "python")
+
+    def test_audi_merges_around_the_stalled_mini_and_waits_for_room_to_return(self):
+        from tests.test_city_native import seed33_vehicle_merge, seed33_vehicle_waits
+        seed33_vehicle_merge(self, self.road, "python")
+        seed33_vehicle_waits(self, self.road, "python")
 
     def test_sprinter_waits_for_a_walker_beside_its_rear_half(self):
         from tests.test_city_native import sprinter_side

@@ -228,8 +228,8 @@ class LightReplay:
     def light(self, ident, stop):
         # Put a parallel lane's stop first, upstream enough to give the opposite clearance decision.
         wrong, = stop.get_right_lane().previous(8.0)
-        return SimpleNamespace(id=ident, is_alive=True, get_stop_waypoints=lambda: [wrong, stop],
-                               get_state=Mock(return_value=self.carla.TrafficLightState.Red))
+        return Mock(spec=self.carla.TrafficLight, id=ident, is_alive=True, get_stop_waypoints=lambda: [wrong, stop],
+                    get_state=Mock(return_value=self.carla.TrafficLightState.Red))
 
     @staticmethod
     def associate(car, lamp):
@@ -334,6 +334,62 @@ def light_associations(test, road, engine):
     replay.lamp.get_state.return_value = green
     tick(1.5, None, [("vehicle_percentage_speed_difference", 779, 7.0)])
     return result
+
+
+def invalid_light_handles(test, road, engine):
+    replay = LightReplay(test, road, engine)
+    city, vid = replay.city, replay.car.id
+    red, green = replay.carla.TrafficLightState.Red, replay.carla.TrafficLightState.Green
+    plain = Mock(spec=replay.carla.Actor, id=11, is_alive=True)
+    duck = Mock(spec=replay.carla.Actor, id=11, is_alive=True, get_state=Mock(return_value=red))
+    missing_state = replay.light(11, replay.stop)
+    del missing_state.get_state
+    noncallable = replay.light(11, replay.stop)
+    noncallable.get_state = red
+    dead = replay.light(11, replay.stop)
+    dead.is_alive = False
+    destroyed = replay.light(11, replay.stop)
+    destroyed.get_state.side_effect = RuntimeError("trying to operate on a destroyed actor")
+    bad_binding = replay.light(11, replay.stop)
+    bad_binding.get_state.side_effect = TypeError("unusable traffic-light binding")
+
+    test.assertEqual(replay.tick(1.0), [])
+    test.assertEqual(city.stats["invalid_light_handles"], 0)
+    bad = (plain, duck, missing_state, noncallable, dead, destroyed, bad_binding)
+    for count, lamp in enumerate(bad, start=1):
+        test.assertEqual(replay.tick(1.0 + count / 10, lamp), [])
+        test.assertEqual(city.stats["invalid_light_handles"], count)
+        test.assertNotIn(vid, city._lights.reads)
+        test.assertNotIn(vid, city.held)
+        test.assertNotIn(vid, city.why)
+    duck.get_state.assert_not_called()
+    dead.get_state.assert_not_called()
+
+    hold = [("set_desired_speed", vid, 0.0)]
+    release = [("vehicle_percentage_speed_difference", vid, 13.0)]
+    test.assertEqual(replay.tick(2.0, replay.lamp), [])
+    test.assertEqual(replay.tick(2.1, plain), hold)
+    test.assertEqual(city.stats["invalid_light_handles"], len(bad) + 1)
+    test.assertEqual(city._lights.reads[vid].seen, 2.0)
+    test.assertIs(city._lights.reads[vid].light, replay.lamp)
+    replay.lamp.get_state.return_value = green
+    test.assertEqual(replay.tick(2.2), release)
+
+    replay.lamp.get_state.return_value = red
+    test.assertEqual(replay.tick(2.3, replay.lamp), [])
+    test.assertEqual(replay.tick(2.4), hold)
+    city._lights.reads[vid].light = plain
+    test.assertEqual(replay.tick(2.5), release)
+    test.assertNotIn(vid, city._lights.reads)
+    test.assertNotIn(vid, city.held)
+    test.assertNotIn(vid, city.why)
+    test.assertEqual(city.stats["invalid_light_handles"], len(bad) + 2)
+
+    replay.pose(83.10, 24.91, 4.21)
+    test.assertEqual(replay.tick(2.6, plain), [])
+    test.assertEqual(replay.tick(2.7), [])
+    test.assertEqual(city.red_entries, [])
+    test.assertEqual(city.stats["invalid_light_handles"], len(bad) + 3)
 
 
 def stationary_light(test, road, engine):
@@ -803,6 +859,188 @@ def closure_step(city, now, staged, log):
                 reasons=dict(city.why), merging=dict(city.merging), stats=dict(city.stats))
 
 
+class Seed33Closure:
+    """Command replay on the Town10 bend. The recorded Audi disappeared from its original lane at 131.3 s."""
+
+    def __init__(self, test, road, engine):
+        from tests.city_rules_benchmark import Actor
+        self.test, self.road = test, road
+        self.audi = Actor(767, "vehicle.ue4.audi.tt", [], None, extent=(2.09, 1.00))
+        self.mini = Actor(917, "vehicle.mini.cooper", [], None, extent=(2.28, 1.05))
+        self.hero = Actor(744, "vehicle.lincoln.mkz", [], None, extent=(2.45, 0.92))
+        self.pose(self.hero, (-21.32, -64.70, -179.0))
+        self.pose(self.audi, (-45.16, -40.21, -89.6))
+        self.settled = (-96.73, -54.49, 134.9)
+        self.pose(self.mini, self.settled)
+        self.site = road.get_waypoint(self.mini.get_location())
+        test.assertEqual((self.site.road_id, self.site.lane_id, self.site.get_right_lane().lane_id), (6, 1, 2))
+        self.hazard = SimpleNamespace(kind="stalled", actors=[self.mini], wp=self.site,
+                                      beside=roam.lane_beside(self.site))
+        test.assertEqual(self.hazard.beside, "right")
+        self.city, self.commands = make_city(engine, road, [self.audi, self.hero, self.mini], 33)
+        self.city.vehicles = [self.audi]
+        self.staged = [self.hazard]
+        self.trace = []
+
+    @staticmethod
+    def pose(actor, pose, speed=0.0):
+        carla = roam._carla()
+        x, y, yaw = pose
+        rotation = carla.Rotation(yaw=yaw)
+        actor.transform = carla.Transform(carla.Location(x, y), rotation)
+        actor.velocity = rotation.get_forward_vector() * speed
+
+    def tick(self, now):
+        self.commands.clear()
+        self.city.step(now, hero=self.hero, staged=self.staged)
+        self.test.assertEqual(self.city.stats.get("lost_commands", 0), 0)
+        self.test.assertTrue(all(row[1] == self.audi.id for row in self.commands))
+        self.trace.append((now, list(self.commands), dict(self.city.last_cmd), dict(self.city.why),
+                           dict(self.city.merging), dict(self.city.stats)))
+        return list(self.commands)
+
+
+def seed33_vehicle_merge(test, road, engine):
+    replay = Seed33Closure(test, road, engine)
+    # Inject a cold first actor read. The recording's first visible Mini pose (16.1 s) is already settled.
+    replay.pose(replay.mini, (0, 0, 0))
+    replay.tick(16.0)
+    replay.pose(replay.mini, replay.settled)
+    replay.tick(16.1)
+    out = ("force_lane_change", 767, True)
+    back = ("force_lane_change", 767, False)
+    replay.pose(replay.audi, (-67.51, -66.43, -179.6), 7.65)
+    test.assertNotIn(out, replay.tick(36.7))
+    replay.pose(replay.audi, (-68.28, -66.41, 179.4), 7.66)   # first safe command, 30.85 m centre to centre
+    test.assertIn(out, replay.tick(36.8))
+    test.assertNotEqual(replay.city.last_cmd.get(767), 0.0)
+    # The subsequent poses are prescribed. The live Audi never made it around the Mini.
+    replay.pose(replay.audi, waypoint_pose(replay.site.get_right_lane()), 2.0)
+    test.assertNotIn(back, replay.tick(40.0))
+    test.assertNotIn(back, replay.tick(53.0))   # time alone cannot permit a return beside its body
+    test.assertNotEqual(replay.city.last_cmd.get(767), 0.0)
+    just_past, = replay.site.next(10.0)
+    replay.pose(replay.audi, waypoint_pose(just_past.get_right_lane()), 4.0)
+    test.assertNotIn(back, replay.tick(54.0))   # centre past the Mini, rear still inside its return margin
+    clear, = replay.site.next(20.0)
+    replay.pose(replay.audi, waypoint_pose(clear.get_right_lane()), 4.0)
+    replay.pose(replay.hero, waypoint_pose(clear))   # original lane is occupied
+    test.assertNotIn(back, replay.tick(56.0))
+    rear, = clear.previous(10.0)
+    replay.pose(replay.hero, waypoint_pose(rear), 9.0)   # fast rear approach in the original lane
+    test.assertNotIn(back, replay.tick(56.1))
+    replay.pose(replay.hero, (-21.32, -64.70, -179.0))
+    test.assertIn(back, replay.tick(56.2))
+    replay.pose(replay.audi, waypoint_pose(clear), 4.0)
+    commands = replay.tick(56.3)
+    test.assertNotIn(out, commands)
+    test.assertNotIn(back, commands)
+    return replay.trace
+
+
+def seed33_double_parked_van(test, road, engine):
+    from tests.city_rules_benchmark import Actor
+    # Seed 33's second vehicle closure stood against the other kerb. Use a prescribed follower
+    # on this road to exercise the opposite pair of Traffic Manager lane-change directions.
+    van = Actor(921, "vehicle.sprinter.mercedes", [], None, extent=(2.96, 0.99))
+    Seed33Closure.pose(van, (-115.0, 88.79, 81.0))
+    site = road.get_waypoint(van.get_location())
+    test.assertEqual((site.road_id, site.lane_id, roam.lane_beside(site)), (5, 2, "left"))
+    hazard = SimpleNamespace(kind="double-parked", actors=[van], wp=site, beside="left")
+    car = Actor(1, "vehicle.test", [], None)
+    city, log = make_city(engine, road, [car, van], 33)
+    city.vehicles = [car]
+    before, = site.previous(22.0)
+    Seed33Closure.pose(car, waypoint_pose(before), 7.0)
+    test.assertIn(("force_lane_change", 1, False), closure_step(city, 1.0, [hazard], log)["commands"])
+    Seed33Closure.pose(car, waypoint_pose(site.get_left_lane()), 3.0)
+    test.assertNotIn(("force_lane_change", 1, True), closure_step(city, 6.0, [hazard], log)["commands"])
+    past, = site.next(20.0)
+    Seed33Closure.pose(car, waypoint_pose(past.get_left_lane()), 4.0)
+    # Even if it is towed during the pass, the driver can finish returning to its original lane.
+    van.is_alive = False
+    test.assertIn(("force_lane_change", 1, True), closure_step(city, 10.0, [], log)["commands"])
+
+
+def seed33_vehicle_waits(test, road, engine):
+    replay = Seed33Closure(test, road, engine)
+    # Put the hero in the destination lane alongside the Audi. These two Audi poses are real.
+    replay.pose(replay.audi, (-81.83, -64.03, 163.5), 7.65)
+    here = road.get_waypoint(replay.audi.get_location())
+    replay.pose(replay.hero, waypoint_pose(here.get_right_lane()))
+    commands = replay.tick(38.6)
+    test.assertFalse(any(name == "force_lane_change" for name, *_ in commands))
+    test.assertLess(replay.city.last_cmd[767], 7.65)
+    replay.pose(replay.hero, (-21.32, -64.70, -179.0))
+    test.assertIn(("force_lane_change", 767, True), replay.tick(38.7))
+    # Stop the Audi at its recorded 39.5 s position, where it still has room to change lanes.
+    # Opening the gap must release an actual zero-speed command on the same tick as the force.
+    replay = Seed33Closure(test, road, engine)
+    replay.pose(replay.audi, (-86.97, -61.93, 155.2))
+    here = road.get_waypoint(replay.audi.get_location())
+    replay.pose(replay.hero, waypoint_pose(here.get_right_lane()))
+    test.assertIn(("set_desired_speed", 767, 0.0), replay.tick(39.5))
+    replay.pose(replay.hero, (-21.32, -64.70, -179.0))
+    release = replay.tick(39.6)
+    test.assertIn(("force_lane_change", 767, True), release)
+    test.assertIn(("vehicle_percentage_speed_difference", 767, 0.0), release)
+    test.assertNotIn(767, replay.city.held)
+
+    replay = Seed33Closure(test, road, engine)
+    # Half a body over the marking into the passing lane: the adjacent waypoint still exists,
+    # but it is not a clear lane past the car.
+    at = replay.site.transform.location + 1.4 * replay.site.transform.get_right_vector()
+    replay.pose(replay.mini, (at.x, at.y, replay.settled[2]))
+    replay.pose(replay.audi, (-77.39, -65.23, 168.9), 7.67)
+    test.assertFalse(any(cmd[0] == "force_lane_change" for cmd in replay.tick(38.0)))
+    test.assertEqual(replay.city.why[767], "closure stalled")
+    replay.pose(replay.mini, replay.settled)
+    test.assertIn(("force_lane_change", 767, True), replay.tick(38.1))
+    # At 120 s the real hero stood 8.46 m behind the stationary Audi. The Audi's bumper was
+    # too near the Mini for a safe forced change, even with the adjacent lane empty.
+    replay = Seed33Closure(test, road, engine)
+    replay.pose(replay.hero, (-83.67, -62.66, 167.5))
+    replay.pose(replay.audi, (-91.34, -59.10, 145.3))
+    commands = replay.tick(120.0)
+    test.assertFalse(any(name == "force_lane_change" for name, *_ in commands))
+    test.assertEqual(replay.city.last_cmd[767], 0.0)
+
+    single = Seed33Closure(test, road, engine)
+    site = road.get_waypoint(roam._carla().Location(69.98, 66.34))
+    test.assertEqual((site.road_id, site.lane_id, roam.lane_beside(site)), (11, -1, "oncoming"))
+    single.hazard.wp, single.hazard.beside = site, roam.lane_beside(site)
+    single.pose(single.mini, waypoint_pose(site))
+    before, = site.previous(12.0)
+    single.pose(single.audi, waypoint_pose(before), 6.0)
+    commands = single.tick(1.0)
+    test.assertFalse(any(name == "force_lane_change" for name, *_ in commands))
+    test.assertEqual(single.city.last_cmd[767], 0.0)
+
+
+def seed33_merge_keeps_obstacle_stops(test, road, engine):
+    from tests.city_rules_benchmark import Actor
+    for kind, reason in (("hero", "keeping clear of vehicle.lincoln.mkz"), ("walker", "pedestrian 901"),
+                         ("prop", "keeping clear of static.prop.trafficcone01")):
+        with test.subTest(engine=engine, blocker=kind):
+            replay = Seed33Closure(test, road, engine)
+            replay.pose(replay.audi, (-77.39, -65.23, 168.9), 7.67)
+            test.assertIn(("force_lane_change", 767, True), replay.tick(38.0))
+            ahead = offset((-77.39, -65.23, 168.9), 4.2, 0.0)
+            if kind == "hero":
+                replay.pose(replay.hero, ahead)
+            else:
+                type_id = "walker.pedestrian.0001" if kind == "walker" else "static.prop.trafficcone01"
+                actor = Actor(901, type_id, [], None)
+                replay.pose(actor, ahead)
+                site = road.get_waypoint(actor.get_location())
+                replay.staged.append(SimpleNamespace(kind="jaywalker" if kind == "walker" else "cones",
+                                                     wp=site, beside=roam.lane_beside(site), actors=[actor]))
+            replay.tick(38.1)
+            replay.tick(38.2)   # the guard samples on alternating ticks
+            test.assertEqual(replay.city.last_cmd[767], 0.0)
+            test.assertEqual(replay.city.why[767], reason)
+
+
 def kerb_approach(city, vehicle, pace):
     """Find a non-road point one stride from real carriageway, within the look rule's reach."""
     _, x, y, yaw, *_ = vehicle.row
@@ -1042,6 +1280,11 @@ class CityNativeParity(unittest.TestCase):
         expected = light_associations(self, self.road, "python")
         self.assertEqual(light_associations(self, self.road, "native"), expected)
         stationary_light(self, self.road, "native")
+
+    def test_invalid_current_and_remembered_light_handles(self):
+        for engine in ("python", "native"):
+            with self.subTest(engine=engine):
+                invalid_light_handles(self, self.road, engine)
 
     def test_every_fixed_mapbar_placement(self):
         counts = {}
@@ -1486,6 +1729,19 @@ class CityNativeParity(unittest.TestCase):
         self.assertIn("go_to_location", walker_commands)
         for name in kernels:
             self.assertTrue(any(getattr(spy, name).called for spy in spies), f"City.step did not call native {name}")
+
+    def test_seed33_stalled_mini_merge_and_safe_return(self):
+        results = [seed33_vehicle_merge(self, self.road, engine) for engine in ("python", "native")]
+        assert_decisions(self, *results, where="seed 33 lane changes")
+        for engine in ("python", "native"):
+            with self.subTest(engine=engine):
+                seed33_double_parked_van(self, self.road, engine)
+
+    def test_seed33_vehicle_closure_blocked_lane_and_independent_holds(self):
+        for engine in ("python", "native"):
+            with self.subTest(engine=engine):
+                seed33_vehicle_waits(self, self.road, engine)
+                seed33_merge_keeps_obstacle_stops(self, self.road, engine)
 
     def test_closure_commands_cooldown_and_expiry(self):
         # Isolate closure commands inside City.step. A stationary fixture actor can be observed
