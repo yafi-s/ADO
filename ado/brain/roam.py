@@ -3329,9 +3329,14 @@ class CityReader(sim.SceneReader):
         for row in raw["actors"]:
             if row[0] == "pedestrian" and (row[1], row[2]) in moved:
                 row[4], row[5] = (round(v, 3) for v in moved[(row[1], row[2])])
+        for row in raw.get("world_actors", ()):             # [id, kind, x, y, ...]: the same walker velocities
+            if row[1] == "pedestrian" and (row[2], row[3]) in moved:
+                row[5], row[6] = (round(v, 3) for v in moved[(row[2], row[3])])
         x, y = raw["ego"][:2]
         parked = [list(row) for row in self.parked if math.hypot(row[1] - x, row[2] - y) <= self.REACH]
         raw["actors"] += sim.within_reach(parked, raw["ego"]) if self.eyes_reach else parked
+        if "world_actors" in raw:                           # parked vehicles are part of the map: no actor id
+            raw["world_actors"] += [[-1, *row] for row in parked]
         return raw
 
 
@@ -3529,6 +3534,8 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         follower = sim.Follower(drag_by_speed=True, near_in_bends=True, stop_where_planned=True)
         score = Score(world, ego, wps, route)
         anchored_reader = isinstance(reader, sim.SceneReader)
+        if anchored_reader and record is not None:
+            reader.record_world = True          # a recording also keeps the whole world near the car, for replay
         whole = sim.mirror(progress.route.points if anchored_reader else reader.route)
         reader_offset = reader.offset if anchored_reader else (0.0, 0.0)
         dt = world.get_settings().fixed_delta_seconds

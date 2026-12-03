@@ -254,6 +254,7 @@ class SceneReader:
     """Reads the live world. This is the only part that touches simulator objects."""
     REACH = 100.0
     route_station = None         # optional tracked projection from the first point of self.path
+    record_world = False         # also list every road user and signal within REACH, with ids (see raw)
 
     def __init__(self, world, ego, route, road_map=None, readable=False, hold=0.0, eyes_reach=False, *, pass_v2=False):
         self.world, self.ego, self.eyes_reach = world, ego, eyes_reach
@@ -281,10 +282,14 @@ class SceneReader:
         self.front = box.extent.x          # box centre to front bumper; compare with EGO_FRONT_TRAINED
 
     def raw(self):
-        """Everything the planner's sample is built from, as plain CARLA numbers that can be saved and repacked."""
+        """Everything the planner's sample is built from, as plain CARLA numbers that can be saved and repacked.
+
+        With record_world set, two more lists are kept for replaying the world with the car somewhere else:
+        world_actors, every road user within REACH as [id, kind, x, y, ...] before the detector's box is applied,
+        and world_lights, every signal stop within REACH as [light id, state, x, y] before the cameras' view is."""
         pose, velocity = self.ego.get_transform(), self.ego.get_velocity()
         here = pose.location
-        actors = []
+        actors, everyone = [], []
         for actor in self.world.get_actors():
             if actor.id == self.ego.id or getattr(actor, "parent", None) is not None:
                 continue                # the ego itself, and anything mounted on a vehicle
@@ -298,11 +303,16 @@ class SceneReader:
             actors.append([kind, *(round(v, 3) for v in (
                 at.location.x, at.location.y, at.rotation.yaw, speed.x, speed.y,
                 box.extent.x, box.extent.y, box.location.x, box.location.y))])
-        lights = []
+            if self.record_world:
+                everyone.append([actor.id, *actors[-1]])
+        lights, every_light = [], []
         for light, stops in self.lights:
             name = LIGHTS.get(str(light.get_state()).rsplit(".", 1)[-1])
             if name:
-                lights.extend([name, x, y] for x, y in stops if math.hypot(x - here.x, y - here.y) <= self.REACH)
+                near = [[name, x, y] for x, y in stops if math.hypot(x - here.x, y - here.y) <= self.REACH]
+                lights.extend(near)
+                if self.record_world:
+                    every_light.extend([light.id, *row] for row in near)
         ego = [round(v, 3) for v in (here.x, here.y, pose.rotation.yaw, velocity.x, velocity.y)]
         if self.eyes_reach:
             actors = within_reach(actors, ego)
@@ -310,7 +320,10 @@ class SceneReader:
             lights = readable_lights(lights, ego, self.table, self.cameras)
             if self.hold > 0:
                 lights = self._held(lights, self.world.get_snapshot().timestamp.elapsed_seconds)
-        return dict(ego=ego, actors=actors, lights=lights, posted_limit_kmh=float(self.ego.get_speed_limit()))
+        raw = dict(ego=ego, actors=actors, lights=lights, posted_limit_kmh=float(self.ego.get_speed_limit()))
+        if self.record_world:
+            raw.update(world_actors=everyone, world_lights=every_light)
+        return raw
 
     def _held(self, lights, now):
         for name, x, y in lights:

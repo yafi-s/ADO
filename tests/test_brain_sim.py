@@ -173,6 +173,36 @@ class Conversion(unittest.TestCase):
         reader.offset, reader.pieces, reader.path = (0, 0), scene.lane_pieces(lanes), lanes[1][0]
         np.testing.assert_array_equal(reader.sample()["ego"], [5, 15, 1])
 
+    def test_a_recording_can_keep_the_whole_world_near_the_car(self):
+        def body(number, kind, x, y):
+            at = SimpleNamespace(location=SimpleNamespace(x=x, y=y), rotation=SimpleNamespace(yaw=0.0))
+            box = SimpleNamespace(extent=SimpleNamespace(x=2.3, y=1.0), location=SimpleNamespace(x=0.0, y=0.0))
+            return SimpleNamespace(id=number, type_id=kind, attributes={"number_of_wheels": 4}, bounding_box=box,
+                                   parent=None, get_transform=lambda: at,
+                                   get_velocity=lambda: SimpleNamespace(x=0.0, y=0.0))
+
+        reader = sim.SceneReader.__new__(sim.SceneReader)
+        reader.ego = Mock(id=1)
+        reader.ego.get_transform.return_value = SimpleNamespace(location=SimpleNamespace(x=10, y=0),
+                                                                 rotation=SimpleNamespace(yaw=0))
+        reader.ego.get_velocity.return_value = SimpleNamespace(x=5, y=0)
+        reader.ego.get_speed_limit.return_value = 54
+        ahead, aside = body(7, "vehicle.a.b", 30.0, 0.0), body(9, "vehicle.a.b", 10.0, 80.0)
+        light = Mock(id=3)
+        light.get_state.return_value = "TrafficLightState.Red"
+        reader.world = SimpleNamespace(get_actors=lambda: [ahead, aside])
+        reader.lights, reader.eyes_reach, reader.table = [(light, [(40.0, 0.0)])], True, None
+        plain = reader.raw()
+        self.assertEqual(sorted(plain), ["actors", "ego", "lights", "posted_limit_kmh"])
+        self.assertEqual(len(plain["actors"]), 1)                   # the detector's box leaves the one 80 m aside out
+        reader.record_world = True
+        kept = reader.raw()
+        self.assertEqual(kept["actors"], plain["actors"])
+        self.assertEqual(kept["lights"], plain["lights"])
+        self.assertEqual([row[0] for row in kept["world_actors"]], [7, 9])      # ids, and nobody left out
+        self.assertEqual(kept["world_actors"][0][1:], plain["actors"][0])
+        self.assertEqual(kept["world_lights"], [[3, "red", 40.0, 0.0]])
+
     def test_same_scene_described_both_ways_gives_the_same_sample(self):
         lanes = turn_left_road()
         pieces = scene.lane_pieces(lanes)
