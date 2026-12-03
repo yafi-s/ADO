@@ -12,6 +12,8 @@ import zipfile
 
 import numpy as np
 
+from .contact_geometry import box, distance
+
 
 DT = 0.1
 EVAL_SEEDS = tuple(range(1, 13))
@@ -90,6 +92,52 @@ _LIGHT_FIELDS = {
     "light_id": (np.int32, (), -1),
 }
 _START_CACHE_LIMIT = 8
+_BOX_PAIRS_PER_CHUNK = 16384
+
+
+def _near_actor_ticks(ego, offset, half, actors, kinds, tick_ok):
+    """Closed physical boxes within 15 cm, including edge crossings and corner-to-edge gaps."""
+    unsafe = np.zeros(len(ego), bool)
+    if not actors.shape[1]:
+        return unsafe
+    ego_radius = np.hypot(*half.astype(np.float64))
+    chunk = max(1, _BOX_PAIRS_PER_CHUNK // actors.shape[1])
+    for start in range(0, len(ego), chunk):
+        rows, slots = np.nonzero((kinds[start:start + chunk] != 0) & tick_ok[start:start + chunk, None])
+        if not len(rows):
+            continue
+        index = rows + start
+        poses = ego[start:start + chunk]
+        # Masked rows can have missing poses. Transform only the occupied valid rows.
+        active, inverse = np.unique(rows, return_inverse=True)
+        ego_boxes = box(poses[active], offset, np.broadcast_to(half, (len(active), 2)))
+        a = actors[index, slots]
+        delta = a[:, :2] - ego_boxes[0][inverse]
+        # Half an input coordinate ULP covers float32 rounding of a box placed
+        # exactly on the inclusive boundary (e.g. a face at x=103.15).
+        magnitude = np.maximum(np.abs(a[:, :2]), np.abs(poses[rows, :2])).max(axis=1)
+        threshold = .15 + .5 * np.spacing(magnitude).astype(np.float64) + 1.e-12
+        actor_half = a[:, 5:7].astype(np.float64)
+        actor_offset = a[:, 7:9].astype(np.float64)
+        bound = ego_radius + np.hypot(*actor_half.T) + np.hypot(*actor_offset.T) + threshold
+        nearby = np.square(delta).sum(axis=1) <= bound ** 2
+        if not nearby.any():
+            continue
+        vehicle = tuple(part[inverse[nearby]] for part in ego_boxes)
+        road_user = box(a[nearby], actor_offset[nearby], actor_half[nearby])
+        close = distance(vehicle, road_user) <= threshold[nearby]
+        unsafe[index[nearby][close]] = True
+    return unsafe
+
+
+def _start_mask(ego, offset, half, controls, actors, kinds, tick_ok):
+    unsafe = _near_actor_ticks(ego, offset, half, actors, kinds, tick_ok)
+    speed = np.hypot(ego[:, 3], ego[:, 4])
+    stalled = (speed < .05) & (controls[:, 1] >= .3) & (controls[:, 2] == 0)
+    changes = np.flatnonzero(np.diff(stalled, prepend=False, append=False)).reshape(-1, 2)
+    for begin, end in changes[changes[:, 1] - changes[:, 0] >= 10]:
+        unsafe[begin:end] = True
+    return tick_ok & ~unsafe
 
 
 def _scenario_meta(data):
@@ -129,7 +177,8 @@ class Scenario:
     Perceived actors and readable lights were available at the recorded ego pose.
     Resampling at another pose cannot reveal unseen actors or reconstruct occlusion.
     The capture producer marks warm-up, tow windows and missing ego rows in tick_ok.
-    Replay uses that mask as stored.
+    The separate start mask excludes close boxes and pinned vehicle spells
+    from release poses and recorded warm-ups.
     """
 
     path: Path
@@ -152,7 +201,18 @@ class Scenario:
     light_state: np.ndarray
     light_id: np.ndarray
     route_signals: np.ndarray
+    light_seen: np.ndarray | None = None
+    start_ok: np.ndarray = field(init=False, repr=False)
     _start_cache: OrderedDict = field(default_factory=OrderedDict, init=False, repr=False)
+
+    def __post_init__(self):
+        if self.light_seen is None:
+            # Original captures packed the recorded phase for both light scopes.
+            object.__setattr__(self, "light_seen", self.light_state)
+        safe = _start_mask(self.ego, self.ego_offset, self.ego_half, self.controls,
+                           self.actors, self.actor_kind, self.tick_ok)
+        safe.setflags(write=False)
+        object.__setattr__(self, "start_ok", safe)
 
     @classmethod
     def load(cls, path):
@@ -173,6 +233,14 @@ class Scenario:
                     values[name] = _array(data, name, dtype, (len(ego), *shape))
             values.update(_slot_arrays(data, len(ego), _ACTOR_FIELDS))
             values.update(_slot_arrays(data, len(ego), _LIGHT_FIELDS))
+            if "light_seen" in data.files:
+                states = values["light_state"]
+                seen = _array(data, "light_seen", np.int8, states.shape)
+                if np.any((seen < 0) | (seen > 3)):
+                    raise ValueError("light_seen must contain codes in 0..3")
+                if meta["scope_lights"] == "readable" and not np.array_equal(seen, states):
+                    raise ValueError("light_seen must equal light_state for readable scope")
+                values["light_seen"] = seen
             values.update(route_xy=route, ego_offset=offset, ego_half=half, route_signals=signals)
             if len(route) < 2 or not np.isfinite(route).all() or not np.any(route[1:] != route[:-1]):
                 raise ValueError("route_xy must contain a finite polyline with at least two distinct points")
@@ -195,7 +263,10 @@ class Scenario:
                 codes = values[code]
                 if np.any((codes < 0) | (codes > last)):
                     raise ValueError(f"{code} must contain codes in 0..{last}")
-                if np.any((codes > 0) & ~np.isfinite(values[key]).all(axis=-1)):
+                occupied = codes > 0
+                if key == "lights" and "light_seen" in values:
+                    occupied |= values["light_seen"] > 0
+                if np.any(occupied & ~np.isfinite(values[key]).all(axis=-1)):
                     raise ValueError(f"{key} must be finite in occupied slots")
                 if np.any(values[ids] < -1):
                     raise ValueError(f"{ids} must be a nonnegative ID or -1")
@@ -228,23 +299,34 @@ class Scenario:
     actor_scope = scope_actors
     light_scope = scope_lights
 
-    def valid_starts(self, length_ticks):
-        """Return starts whose next `length_ticks` transitions have recorded endpoints."""
-        if isinstance(length_ticks, (bool, np.bool_)) or not isinstance(length_ticks, Integral) or length_ticks < 0:
-            raise ValueError("length_ticks must be a nonnegative integer")
-        cached = self._start_cache.get(length_ticks)
+    def valid_starts(self, episode_ticks=None, warmup_ticks=0, *, length_ticks=None):
+        """Return release ticks with a safe recorded warm-up and valid endpoints through the horizon."""
+        if length_ticks is not None:  # Original keyword for the scored horizon.
+            if episode_ticks is not None:
+                raise ValueError("supply only one of episode_ticks and length_ticks")
+            episode_ticks = length_ticks
+        for name, value in (("episode_ticks (length_ticks)", episode_ticks), ("warmup_ticks", warmup_ticks)):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        episode, warmup = int(episode_ticks), int(warmup_ticks)
+        key = episode, warmup
+        cached = self._start_cache.get(key)
         if cached is not None:
-            self._start_cache.move_to_end(length_ticks)
+            self._start_cache.move_to_end(key)
             return cached
-        if length_ticks >= len(self):
-            return np.empty(0, np.intp)
-        window = int(length_ticks) + 1
-        bad = np.empty(len(self) + 1, np.int64)
-        bad[0] = 0
-        np.cumsum(~self.tick_ok, out=bad[1:])
-        starts = np.flatnonzero(bad[window:] == bad[:-window])
+        window = warmup + episode + 1
+        if window > len(self):
+            starts = np.empty(0, np.intp)
+        else:
+            bad = np.empty(len(self) + 1, np.int64)
+            bad[0] = 0
+            np.cumsum(~self.tick_ok, out=bad[1:])
+            usable = bad[window:] == bad[:-window]
+            np.cumsum(~self.start_ok, out=bad[1:])
+            usable &= bad[warmup + 1:len(self) + 1 - episode] == bad[:len(usable)]
+            starts = np.flatnonzero(usable) + warmup
         starts.setflags(write=False)
-        self._start_cache[length_ticks] = starts
+        self._start_cache[key] = starts
         if len(self._start_cache) > _START_CACHE_LIMIT:
             self._start_cache.popitem(last=False)
         return starts
@@ -309,6 +391,7 @@ class FrameBatch:
     lights: np.ndarray
     light_state: np.ndarray
     light_id: np.ndarray
+    light_seen: np.ndarray | None = None
 
 
 def _batch_indices(value, name):
@@ -350,6 +433,7 @@ class ScenarioBank:
         for fields, width in ((_ACTOR_FIELDS, self.actor_slots), (_LIGHT_FIELDS, self.light_slots)):
             for name, (dtype, shape, pad) in fields.items():
                 batch[name] = np.full((size, width, *shape), pad, dtype=dtype)
+        batch["light_seen"] = np.zeros((size, self.light_slots), dtype=np.int8)
         if not size:
             return FrameBatch(**batch)
         order = np.argsort(ids, kind="stable")
@@ -367,4 +451,5 @@ class ScenarioBank:
                 for name in fields:
                     source = getattr(scenario, name)
                     batch[name][rows, :source.shape[1]] = source[group_ticks]
+            batch["light_seen"][rows, :scenario.light_seen.shape[1]] = scenario.light_seen[group_ticks]
         return FrameBatch(**batch)

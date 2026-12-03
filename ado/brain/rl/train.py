@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from ..replay import MapPack, ReplayEnv
+from ..replay.fitted_response import FITTED_RESPONSE_NAME
 from ..replay.runner import _load_checkpoint
 from ..train import export
 from .checkpoint import (capture_rng, latest, replay_state, restore_replay, restore_rng,
@@ -33,7 +34,9 @@ def parser():
     p.add_argument("--resume", action="store_true", help="restore the latest completed iteration in --out")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--envs", type=int, default=512)
-    p.add_argument("--horizon", type=int, default=64)
+    p.add_argument("--horizon", type=int, default=64, help="physical vector steps per collection")
+    p.add_argument("--warmup-ticks", type=int, default=20, help="unscored replay ticks before each release")
+    p.add_argument("--hold-ticks", type=int, default=1, help="scored ticks per sampled collection choice")
     p.add_argument("--iters", type=int, required=True, help="total iterations including those already completed")
     p.add_argument("--threads", type=int, default=2, help="intra-op CPU threads")
     p.add_argument("--seed", type=int, default=17)
@@ -47,7 +50,8 @@ def parser():
                    help="progress measure for the eligibility floor, ranking and tiebreaks")
     p.add_argument("--min-progress-fraction", type=float, default=.9)
     p.add_argument("--lane-version", choices=("v1", "v2"), help="specify for older checkpoints without lane metadata")
-    p.add_argument("--response", type=Path, help="optional fitted replay response JSON")
+    p.add_argument("--response", default=FITTED_RESPONSE_NAME,
+                   help="ado-ego-response-1, follower-table, or a response parameter JSON file")
     p.add_argument("--reward", type=Path, help="JSON overrides of the packaged reward settings")
     p.add_argument("--episode-ticks", type=int, help="override the reward config's episode length")
     p.add_argument("--supervised", type=Path, help="optional folder of logged train-*.npz imitation batches")
@@ -158,8 +162,10 @@ def _export_planners(out, observation, lane, threads):
 
 
 def run(args):
-    if min(args.envs, args.horizon, args.threads, args.eval_every, args.eval_batch) < 1 or args.iters < 0:
-        raise ValueError("batch sizes, threads and intervals must be positive and iters nonnegative")
+    if min(args.envs, args.horizon, args.hold_ticks, args.threads, args.eval_every, args.eval_batch) < 1:
+        raise ValueError("batch sizes, threads, hold-ticks and intervals must be positive")
+    if args.iters < 0 or args.warmup_ticks < 0:
+        raise ValueError("iters and warmup-ticks must be nonnegative")
     if args.seed < 0 or not 0 <= args.min_progress_fraction <= 1:
         raise ValueError("seed must be nonnegative and min-progress-fraction in [0, 1]")
     if not args.resume and args.init is None:
@@ -197,14 +203,18 @@ def run(args):
         learner = Learner(brain, cfg, args.device)
         pools = load_pools(args.bank, args.map, args.eval_starts, args.train_seeds, args.eval_seeds)
         town = MapPack.load(args.map)
-        common = dict(episode_ticks=reward.episode_ticks, split="train", pass_v2=lane, response=args.response)
+        common = dict(episode_ticks=reward.episode_ticks, warmup_ticks=args.warmup_ticks, split="train",
+                      pass_v2=lane, response=args.response)
         env = ReplayEnv(pools.training, town, args.envs, sampler="uniform", seed=args.seed, **common)
         test = ReplayEnv(pools.evaluation, town, min(args.eval_batch, len(pools.pairs)), **common)
         tracker = TrackReturns(args.envs)
         supervised = SupervisedBatches(args.supervised, cfg.minibatch) if args.supervised else None
-        settings = dict(format_version=1, ppo=asdict(cfg), reward=asdict(reward), inputs=pools.manifest,
-                        map=archive_id(args.map),
-                        response=json.loads(args.response.read_text(encoding="utf-8-sig")) if args.response else None,
+        response = args.response
+        if response not in (FITTED_RESPONSE_NAME, "follower-table"):
+            response = json.loads(Path(response).read_text(encoding="utf-8-sig"))
+        settings = dict(format_version=2, ppo=asdict(cfg), reward=asdict(reward), inputs=pools.manifest,
+                        map=archive_id(args.map), response=response, warmup_ticks=args.warmup_ticks,
+                        hold_ticks=args.hold_ticks,
                         supervised={p.name: archive_id(p) for p in sorted(args.supervised.glob("train-*.npz"))}
                         if args.supervised else None, device=args.device, threads=args.threads, seed=args.seed,
                         envs=args.envs, horizon=args.horizon, lane_v2=lane, eval_batch=args.eval_batch,
@@ -252,9 +262,9 @@ def run(args):
         baseline_file.replace(out / "baseline.json")
         for iteration in range(completed + 1, args.iters + 1):
             start = perf_counter()
-            samples, row = collect(env, learner, args.horizon, reward, tracker=tracker)
+            samples, row = collect(env, learner, args.horizon, reward, tracker=tracker, hold_ticks=args.hold_ticks)
             learning = perf_counter()
-            if row["valid_ticks"]:
+            if row["decision_count"]:
                 stats = learner.update(samples, supervised)
             else:
                 stats = dict.fromkeys(("policy_loss", "value_loss", "supervised_loss", "clip_fraction",
@@ -263,9 +273,10 @@ def run(args):
             if learner.device.type == "cuda":
                 torch.cuda.synchronize(learner.device)
             elapsed = perf_counter() - start
-            row.update(stats, iteration=iteration, learn_seconds=elapsed - (learning - start), train_seconds=elapsed,
+            row.update(stats, iteration=iteration, collection_seconds=learning - start,
+                       learn_seconds=elapsed - (learning - start), train_seconds=elapsed,
                        env_ticks_per_second=row["valid_ticks"] / elapsed,
-                       physical_env_ticks_per_second=(args.envs * args.horizon) / elapsed)
+                       physical_env_ticks_per_second=row["physical_ticks"] / elapsed)
             del samples
             if iteration % args.eval_every == 0:
                 evaluating = perf_counter()
@@ -281,7 +292,8 @@ def run(args):
             if best_iteration == iteration:
                 update_best(out, path)
             _append(out / "metrics.jsonl", row)
-            print(f"iteration {iteration}  {row['env_ticks_per_second']:.1f} ticks/s  "
+            print(f"iteration {iteration}  {row['env_ticks_per_second']:.1f} scored ticks/s  "
+                  f"{row['physical_env_ticks_per_second']:.1f} total ticks/s  "
                   f"contacts {row['contacts']}  red lights {row['red_lights']}  best {best_iteration}", flush=True)
         if not args.no_export:
             _export_planners(out, env.observe(), lane, args.threads)

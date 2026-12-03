@@ -1,9 +1,9 @@
 """Deterministic, simulator-free fixtures for exercising the replay format.
 
-These are scripted drives on two invented roads, using the default table
-response to produce the logged ego motion. Traffic is scripted independently
-of ego. Perceived actors use the recorder's detector reach, and readable
-lights use a scripted visibility aperture.
+These are scripted drives on two invented roads. The scalar simulator follower
+and the fitted replay response produce the logged ego motion. Traffic is
+scripted independently of ego. Perceived actors use the recorder's detector
+reach. A camera with a scripted aperture can briefly hold a previous color.
 """
 
 from dataclasses import dataclass
@@ -15,7 +15,7 @@ import numpy as np
 
 from .. import scene, sim
 from .data import DT, seed_split
-from .dynamics import TableResponse
+from .dynamics import load_response
 
 
 IDLE_TICKS = 20
@@ -151,7 +151,7 @@ def _primary_signal(tick):
     return 2 if tick < 39 else 1
 
 
-def _make_trajectory(road, speed, ticks):
+def _make_trajectory(road, speed, ticks, response):
     route_xy = _route_line(road).astype(np.float32)
     route = sim.Route(route_xy)
     stop = route.station(*road.point(FIRST_STOP_X))
@@ -170,7 +170,6 @@ def _make_trajectory(road, speed, ticks):
     station = np.empty(ticks)
     paths = np.zeros((ticks, scene.FUTURE_STEPS, 2))
     follower = sim.Follower(dt=DT, drag_by_speed=True, near_in_bends=True, stop_where_planned=True)
-    response = TableResponse()
     state = response.initial_state(1)
     for tick in range(ticks):
         x, y, yaw, vx, vy = ego[tick]
@@ -193,15 +192,15 @@ def _make_trajectory(road, speed, ticks):
     return route_xy, route_signals, ego[:-1], station, controls, paths
 
 
-def recorded_paths(seed, ticks=96):
+def recorded_paths(seed, ticks=96, *, response=None):
     """Return (T, 8, 2) scripted, right-handed body-centre paths for fixture checks.
 
-    Paths are deliberately outside the file format. Tick 20 is a legal replay
-    start with zero follower steer and carry on an unmasked fixture. Starting
-    while the car is moving resets the follower and can alter its first actions.
+    The driver begins moving from a fresh follower at tick 20. The next 20
+    recorded frames can warm up a fresh follower before release at tick 40.
+    A finite window begun later may lose the integral carry from earlier ticks.
     """
     road, variation = _settings(seed, ticks)
-    return _make_trajectory(road, 6.8 + variation, ticks)[-1]
+    return _make_trajectory(road, 6.8 + variation, ticks, load_response(response))[-1]
 
 
 def _traffic(road, tick, variation, hazard_x, tow_tick):
@@ -281,8 +280,31 @@ def _archive_json(value):
     return np.asarray(json.dumps(value, separators=(",", ":"), sort_keys=True))
 
 
-def _write_scenario(path, seed, road, ticks, variation, scope, light_scope, missing, tow):
-    route, signals, ego, station, controls, _ = _make_trajectory(road, 6.8 + variation, ticks)
+def _light_slots(points, ids, tick, width, ego, scope, hold):
+    phase = tick % 110
+    junction = 3 if phase < 70 else 2 if phase < 75 else 1
+    truth = np.array([_primary_signal(tick), junction, 1], np.int8)
+    observed = truth.copy()
+    # The signal briefly drops out of recognition at both phase changes.
+    if hold and 35 <= tick < 44:
+        observed[0] = _primary_signal(34)
+    if hold and 60 <= tick < 65:
+        observed[0] = _primary_signal(59)
+    visible_points, visible_states, visible_ids = _recorded_slots(
+        points, observed, ids, width, ego, readable=True)
+    if scope == "readable":
+        return visible_points, visible_states, visible_ids, visible_states
+    points, truth_states, truth_ids = _recorded_slots(points, truth, ids, width, ego)
+    present = visible_states > 0
+    seen = np.zeros(width, np.int8)
+    for signal_id, color in zip(visible_ids[present], visible_states[present]):
+        seen[truth_ids == signal_id] = color
+    return points, truth_states, truth_ids, seen
+
+
+def _write_scenario(path, seed, road, ticks, variation, scope, light_scope, missing, tow,
+                    response, include_light_seen):
+    route, signals, ego, station, controls, _ = _make_trajectory(road, 6.8 + variation, ticks, response)
     ego = ego.astype(np.float32)
     offset = np.asarray(EGO_OFFSET, np.float32)
     signal_points = np.vstack([signals[:, 1:], road.cross(9.0, -0.5 * LANE_WIDTH)])
@@ -310,6 +332,7 @@ def _write_scenario(path, seed, road, ticks, variation, scope, light_scope, miss
     ids = np.full((ticks, actor_width), -1, np.int32)
     lights = np.zeros((ticks, light_width, 2), np.float32)
     states = np.zeros((ticks, light_width), np.int8)
+    seen = np.zeros_like(states)
     light_id = np.full((ticks, light_width), -1, np.int32)
     missing_tick = min(IDLE_TICKS + 9, ticks - 1) if missing else -1
     for tick in range(ticks):
@@ -317,33 +340,32 @@ def _write_scenario(path, seed, road, ticks, variation, scope, light_scope, miss
             ego[tick], station[tick], limit[tick], tick_ok[tick] = np.nan, np.nan, np.nan, False
             continue
         traffic = _traffic(road, tick, variation, hazard_x, tow_tick)
-        # Vary the junction phase while the nearer light completes its own cycle.
-        phase = tick % 110
-        junction_signal = 3 if phase < 70 else 2 if phase < 75 else 1
-        light_rows = (signal_points, np.array([_primary_signal(tick), junction_signal, 1]), light_ids)
         actors[tick], kinds[tick], ids[tick] = _recorded_slots(
             *traffic, actor_width, ego[tick], perceived=scope == "perceived")
-        lights[tick], states[tick], light_id[tick] = _recorded_slots(
-            *light_rows, light_width, ego[tick], readable=light_scope == "readable")
+        lights[tick], states[tick], light_id[tick], seen[tick] = _light_slots(
+            signal_points, light_ids, tick, light_width, ego[tick], light_scope, include_light_seen)
 
     meta = dict(format="ado-replay-1", source="synthetic", city_version="synthetic-v1", model="scripted-path",
                 map="synthetic-town10", seed=int(seed), dt=DT, scope_actors=scope, scope_lights=light_scope)
     recorded = dict(contacts=[], red_crossings=[], outcome="fixture")
+    optional = {"light_seen": seen} if include_light_seen else {}
     np.savez_compressed(path, meta=_archive_json(meta), hazards=_archive_json(hazards), recorded=_archive_json(recorded),
                         route_xy=route, route_signals=signals, ego=ego, ego_offset=offset,
                         ego_half=np.asarray(EGO_HALF, np.float32), station=station.astype(np.float32),
                         limit_kmh=limit, controls=controls.astype(np.float32), chosen=np.zeros(ticks, np.int8),
                         actors=actors, actor_kind=kinds, actor_id=ids, lights=lights,
-                        light_state=states, light_id=light_id, tick_ok=tick_ok)
+                        light_state=states, light_id=light_id, tick_ok=tick_ok, **optional)
 
 
-def write_synthetic(folder, seeds=(13, 14), ticks=96, *, scope="world", light_scope=None, missing=False, tow=False):
+def write_synthetic(folder, seeds=(13, 14), ticks=96, *, scope="world", light_scope=None, missing=False, tow=False,
+                    response=None, include_light_seen=True):
     """Write scenario archives and their shared map. Return (scenario paths, map path).
 
     Odd seeds use the straight road and even seeds the bent road. The loader
     assigns seeds 1 through 12 to evaluation. The first two seconds are excluded in both
     scopes, and optional tow and missing observations add exclusions. Captures
     with scope='perceived' use readable lights unless overridden.
+    Use response='follower-table' and include_light_seen=False for the original fixture.
     """
     if scope not in ("world", "perceived"):
         raise ValueError("scope must be 'world' or 'perceived'")
@@ -354,6 +376,7 @@ def write_synthetic(folder, seeds=(13, 14), ticks=96, *, scope="world", light_sc
     settings = [(seed, *_settings(seed, ticks)) for seed in seeds]
     if not settings or len({seed for seed, _, _ in settings}) != len(settings):
         raise ValueError("provide distinct capture seeds")
+    response = load_response(response)
 
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -362,6 +385,7 @@ def write_synthetic(folder, seeds=(13, 14), ticks=96, *, scope="world", light_sc
     scenarios = []
     for seed, road, variation in settings:
         path = folder / f"synthetic-{seed:03d}.npz"
-        _write_scenario(path, seed, road, ticks, variation, scope, light_scope, missing, tow)
+        _write_scenario(path, seed, road, ticks, variation, scope, light_scope, missing, tow,
+                        response, include_light_seen)
         scenarios.append(path)
     return tuple(scenarios), map_path

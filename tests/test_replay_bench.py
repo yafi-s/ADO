@@ -21,14 +21,28 @@ class ReplayBenchTests(unittest.TestCase):
                 batches.append(len(observation["ego"]))
                 return np.zeros((batches[-1], scene.FUTURE_STEPS, 2), np.float32)
 
-        args = options(["--warmup", "1", "--ticks", "2", "--repeats", "2", "--episode-ticks", "2"])
+        args = options(["--warmup", "1", "--ticks", "2", "--repeats", "2", "--episode-ticks", "2",
+                        "--warmup-ticks", "2"])
         with TemporaryDirectory() as tmp:
             paths, map_path = write_synthetic(Path(tmp), seeds=(13,), ticks=48)
             bank = ScenarioBank([Scenario.load(paths[0])])
-            run = run_case(bank, MapPack.load(map_path), CountingPolicy(), 3, args)
+            map_pack = MapPack.load(map_path)
+            run = run_case(bank, map_pack, CountingPolicy(), 3, args)
+            args.warmup_ticks = 0
+            rollback = run_case(bank, map_pack, None, 3, args)
         self.assertEqual(batches, [3] * 5)
         self.assertEqual(run["env_ticks"], 12)
-        self.assertGreaterEqual(run["reset_slots"], 6)
+        self.assertEqual(run["reset_slots"], 3)
+        self.assertEqual(run["warmup_ticks"], 6)
+        self.assertEqual(run["scored_ticks"], 6)
+        self.assertEqual(run["scored_fraction"], .5)
+        self.assertAlmostEqual(run["scored_ticks_per_s"], 6 / run["wall_s"])
+        self.assertEqual(rollback["scored_ticks"], rollback["env_ticks"])
+        self.assertEqual(rollback["warmup_ticks"], 0)
+        self.assertEqual(rollback["reset_slots"], 6)
+        self.assertAlmostEqual(run["nonmodel_ms_per_vector_step"] +
+                               run["policy_transfer_model_argmax_ms_per_vector_step"], run["mean_vector_step_ms"])
+        self.assertEqual(run["legal_release_ranges"][0]["seed"], 13)
         self.assertEqual([sample["env_ticks"] for sample in run["samples"]], [6, 6])
         self.assertAlmostEqual(sum(run["phase_s"].values()), run["wall_s"])
         self.assertAlmostEqual(sum(run["phase_pct"].values()), 100)

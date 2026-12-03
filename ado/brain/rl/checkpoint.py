@@ -9,71 +9,57 @@ import numpy as np
 import torch
 
 
+# Protocol 2 encodes b"" through GLOBAL bytes, which weights-only loading rejects.
+_EMPTY_BYTES = "__ado_checkpoint_empty_bytes_v1__"
+
+
+def _escaped_tuple(value):
+    return bool(value) and isinstance(value[0], str) and value[0] == _EMPTY_BYTES
+
+
 def _pack(value):
     """Convert NumPy state (including nested dictionary keys) to weights-only data."""
     if isinstance(value, np.ndarray):
         if value.dtype.hasobject:
             raise ValueError("object arrays cannot be checkpointed")
-        return {"array_bytes": value.tobytes(), "dtype": value.dtype.str, "shape": value.shape}
+        return {"array_bytes": value.tobytes() or None, "dtype": value.dtype.str, "shape": value.shape}
     if isinstance(value, np.generic):
-        return value.item()
+        return _pack(value.item())
+    if isinstance(value, bytes) and not value:
+        return (_EMPTY_BYTES,)
     if isinstance(value, dict):
         return {_pack(k): _pack(v) for k, v in value.items()}
-    if isinstance(value, (tuple, list)):
-        return type(value)(_pack(v) for v in value)
+    if isinstance(value, tuple):
+        items = tuple(_pack(v) for v in value)
+        return (_EMPTY_BYTES, items) if _escaped_tuple(items) else items
+    if isinstance(value, list):
+        return [_pack(v) for v in value]
     return value
 
 
 def _unpack(value):
     if isinstance(value, dict):
         if value.keys() == {"array_bytes", "dtype", "shape"}:
-            return np.frombuffer(value["array_bytes"], dtype=value["dtype"]).reshape(value["shape"]).copy()
-        return {k: _unpack(v) for k, v in value.items()}
+            return np.frombuffer(value["array_bytes"] or b"", dtype=value["dtype"]).reshape(value["shape"]).copy()
+        return {_unpack(k): _unpack(v) for k, v in value.items()}
+    if isinstance(value, tuple) and _escaped_tuple(value):
+        if len(value) == 1:
+            return b""
+        if len(value) == 2 and isinstance(value[1], tuple):
+            return tuple(_unpack(v) for v in value[1])
     if isinstance(value, (tuple, list)):
         return type(value)(_unpack(v) for v in value)
     return value
 
 
-_SCORER_FIELDS = ("slow", "history", "tracks", "next_key", "has_anonymous", "recorded_approaches")
-
-
-def _setup(env):
-    return (env.batch_size, env.episode_ticks, env.split, env.pass_v2)
-
-
 def replay_state(env):
-    """Snapshot mutable state. Recorded frames and spatial indexes come from the reopened bank."""
-    arrays = {k: v for k, v in vars(env).items() if isinstance(v, np.ndarray) and k != "_slots"}
-    arrays["response_state"] = env.response_state
-    return _pack(dict(setup=_setup(env), arrays=arrays, timings=env.timings,
-                      follower={k: v for k, v in vars(env.follower).items() if isinstance(v, np.ndarray)},
-                      scorer={k: getattr(env.scorer, k) for k in _SCORER_FIELDS},
-                      rng=env.rng.bit_generator.state))
+    """Encode the public replay snapshot for a weights-only trainer checkpoint."""
+    return _pack(env.snapshot())
 
 
 def restore_replay(env, state):
-    """Restore onto an environment constructed with the same bank, response and sampler."""
-    state = _unpack(state)
-    if state["setup"] != _setup(env):
-        raise ValueError("checkpoint replay batch, horizon, split or lane mode differs")
-    ids, ticks = state["arrays"]["scenario_ids"], state["arrays"]["ticks"]
-    live = ids >= 0
-    # Uninitialized slots cannot be observed or stepped until explicitly reset.
-    frame = env.bank.gather(np.where(live, ids, 0), np.where(live, ticks, 0)) if live.any() else None
-    for name, value in state["arrays"].items():
-        current = getattr(env, name, None)
-        if current is not None and not isinstance(current, np.ndarray):
-            raise ValueError(f"checkpoint replay field {name!r} is not a live array")
-        if value is not None and (not isinstance(value, np.ndarray) or len(value) != env.batch_size):
-            raise ValueError(f"checkpoint replay field {name!r} must have one row per slot")
-        setattr(env, name, value)
-    for name, value in state["follower"].items():
-        setattr(env.follower, name, value)
-    for name in _SCORER_FIELDS:
-        setattr(env.scorer, name, state["scorer"][name])
-    env.timings = state["timings"]
-    env.rng.bit_generator.state = state["rng"]
-    env._frame = frame
+    """Restore the public replay snapshot from a weights-only trainer checkpoint."""
+    env.restore(_unpack(state))
 
 
 def capture_rng(device):

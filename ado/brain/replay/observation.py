@@ -20,15 +20,17 @@ def _box_centres(xy, cos, sin, offsets):
 
 def _route_distance(xy, route, rows):
     """Point-to-polyline distance for selected (row, slot) pairs."""
-    end = route[rows].astype(np.float64)
+    end = route.astype(np.float64)
     start = np.empty_like(end)
     start[:, 0] = 0.0
     start[:, 1:] = end[:, :-1]
-    segment = end - start
-    rel = xy[:, None] - start
-    t = np.clip((rel * segment).sum(-1) / np.maximum((segment * segment).sum(-1), 1.e-12), 0., 1.)
-    delta = xy[:, None] - (start + t[..., None] * segment)
-    return np.hypot(delta[..., 0], delta[..., 1]).min(axis=1)
+    sx, sy = (end - start).transpose(2, 0, 1)
+    length2 = np.maximum(sx * sx + sy * sy, 1.e-12)
+    sx, sy = sx[rows], sy[rows]
+    x, y = start[rows, :, 0], start[rows, :, 1]
+    px, py = xy[:, 0, None], xy[:, 1, None]
+    t = np.clip(((px - x) * sx + (py - y) * sy) / length2[rows], 0., 1.)
+    return np.hypot(px - (x + t * sx), py - (y + t * sy)).min(axis=1)
 
 
 def _slots(order, valid, capacity):
@@ -47,6 +49,8 @@ class _LaneIndex:
 
     def __init__(self, pieces):
         self.pieces = np.asarray(pieces, dtype=np.float64)
+        self.low = self.pieces.min(axis=1)
+        self.high = self.pieces.max(axis=1)
         self.cells = {}
         if len(pieces) > self.small_map:
             keys = np.floor(self.pieces / self.cell_m).astype(np.int64).reshape(-1, 2)
@@ -67,16 +71,15 @@ class _LaneIndex:
                     found.append(self.cells[x, y])
         return np.unique(np.concatenate(found)) if found else np.empty(0, dtype=np.intp)
 
-    def _pack_group(self, batch_rows, pieces, centre, rotation, out, mask):
-        if not len(pieces):
-            return
+    def _pack_small_map(self, centre, rotation, out, mask):
+        pieces = self.pieces
         behind, ahead, side = scene.LANE_WINDOW
         chunk = max(1, self.pairs_per_chunk // len(pieces))
         points = pieces.reshape(-1, 2)
-        for first in range(0, len(batch_rows), chunk):
-            group = batch_rows[first:first + chunk]
+        for first in range(0, len(centre), chunk):
+            group = slice(first, first + chunk)
             local = ((points - centre[group, None]) @ rotation[group]).reshape(
-                len(group), -1, scene.LANE_POINTS, 2)
+                len(centre[group]), -1, scene.LANE_POINTS, 2)
             x, y = local[..., 0], local[..., 1]
             inside = ((x >= behind) & (x <= ahead) & (np.abs(y) <= side)).any(axis=-1)
             # Only surviving pieces need a full distance reduction.
@@ -84,53 +87,111 @@ class _LaneIndex:
             distances = np.full(inside.shape, np.inf)
             distances[rows, cols] = np.hypot(x[rows, cols], y[rows, cols]).min(axis=-1)
             rows, dst, src = _slots(np.argsort(distances, axis=1, kind="stable"), inside, scene.LANES)
-            out[group[rows], dst] = local[rows, src]
-            mask[group[rows], dst] = True
+            out[first + rows, dst] = local[rows, src]
+            mask[first + rows, dst] = True
+
+    def _pack_pairs(self, group, ids, centre, rotation, out, mask):
+        """Cull against the window's world bounds before transforming ten vertices."""
+        behind, ahead, side = scene.LANE_WINDOW
+        axes = rotation[group]
+        middle = centre[group] + ((ahead + behind) / 2) * axes[:, :, 0]
+        # One metre of broad-phase slack preserves inclusive boundary points.
+        extent = ((ahead - behind) / 2) * np.abs(axes[:, :, 0]) + side * np.abs(axes[:, :, 1]) + 1.
+        low, high = middle - extent, middle + extent
+        nearby = ((ids >= 0) & (self.low[:, 0][ids] <= high[:, 0, None])
+                  & (self.high[:, 0][ids] >= low[:, 0, None])
+                  & (self.low[:, 1][ids] <= high[:, 1, None])
+                  & (self.high[:, 1][ids] >= low[:, 1, None]))
+        rows, cols = np.nonzero(nearby)
+        pieces = self.pieces[ids[rows, cols]]
+        pieces[..., 0] -= centre[group[rows], 0, None]
+        pieces[..., 1] -= centre[group[rows], 1, None]
+        local = pieces @ axes[rows]
+        x, y = local[..., 0], local[..., 1]
+        inside = ((x >= behind) & (x <= ahead) & (np.abs(y) <= side)).any(axis=1)
+        # Every piece passing the broad phase already has local coordinates.
+        # Evaluate vertex distances before selection to avoid copying them twice.
+        dist = np.hypot(x, y).min(axis=1)
+        distances = np.full(ids.shape, np.inf)
+        distances[rows, cols] = np.where(inside, dist, np.inf)
+        order = np.argsort(distances, axis=1, kind="stable")[:, :scene.LANES]
+        selected, dest = np.nonzero(np.isfinite(np.take_along_axis(distances, order, axis=1)))
+        lookup = np.empty(ids.shape, np.intp)
+        lookup[rows, cols] = np.arange(len(rows))
+        out[group[selected], dest] = local[lookup[selected, order[selected, dest]]]
+        mask[group[selected], dest] = True
 
     def pack(self, centre, rotation, out, mask):
+        if not len(self.pieces):
+            return
         if len(self.pieces) <= self.small_map:
-            self._pack_group(np.arange(len(centre)), self.pieces, centre, rotation, out, mask)
+            self._pack_small_map(centre, rotation, out, mask)
             return
         tiles = np.floor(centre / self.cell_m).astype(np.int64)
         cells, inverse = np.unique(tiles, axis=0, return_inverse=True)
-        for i, (x, y) in enumerate(cells):
-            idx = self.candidates(x, y)
-            self._pack_group(np.flatnonzero(inverse == i), self.pieces[idx], centre, rotation, out, mask)
+        candidates = [self.candidates(x, y) for x, y in cells]
+        # Keep the padded coarse candidates bounded even if one map cell is
+        # much denser than every other cell in the same batch.
+        width = max(map(len, candidates))
+        if not width:
+            return
+        cell_chunk = max(1, self.pairs_per_chunk // width)
+        for first in range(0, len(cells), cell_chunk):
+            selected = candidates[first:first + cell_chunk]
+            local_width = max(map(len, selected))
+            if not local_width:
+                continue
+            pools = np.full((len(selected), local_width), -1, dtype=np.intp)
+            for i, ids in enumerate(selected):
+                pools[i, :len(ids)] = ids
+            rows = np.flatnonzero((inverse >= first) & (inverse < first + len(selected)))
+            chunk = max(1, self.pairs_per_chunk // local_width)
+            for offset in range(0, len(rows), chunk):
+                group = rows[offset:offset + chunk]
+                self._pack_pairs(group, pools[inverse[group] - first], centre, rotation, out, mask)
 
 
 def _pack_actors(frames, ego, centre, rotation, yaw, world, out):
-    a = np.asarray(frames.actors, dtype=np.float64)
+    a = frames.actors
     kind = frames.actor_kind
     if not a.shape[1]:
         return
+    # Contiguous coordinate planes keep the repeated slotwise operations short.
+    ax, ay, heading_deg, vx, vy, half_length, half_width, ox, oy = np.ascontiguousarray(a.transpose(2, 0, 1), dtype=np.float64)
     ok = (kind != 0) & np.isfinite(a).all(axis=-1)
     if world.any():
         # sim.within_reach uses actor origins, before box offsets.
-        dx = a[..., 0] - ego[:, None, 0]
-        dy = a[..., 1] - ego[:, None, 1]
+        dx = ax - ego[:, None, 0]
+        dy = ay - ego[:, None, 1]
         cos, sin = rotation[:, 0, 0, None], rotation[:, 0, 1, None]
         along, across = dx * cos + dy * sin, -dx * sin + dy * cos
         behind, ahead, side = sim.EYES_REACH
         ok &= ~world[:, None] | ((along >= -behind) & (along <= ahead) & (np.abs(across) <= side))
-    heading = np.deg2rad(a[..., 2])
-    centres = _box_centres(a[..., :2], np.cos(heading), np.sin(heading), a[..., 7:9])
-    xy = (centres * _MIRROR - centre[:, None]) @ rotation
+    heading = np.deg2rad(heading_deg)
+    c, s = np.cos(heading), np.sin(heading)
+    points = np.empty((*kind.shape, 2), dtype=np.float64)
+    points[..., 0] = (ax + ox * c - oy * s) - centre[:, 0, None]
+    points[..., 1] = -(ay + ox * s + oy * c) - centre[:, 1, None]
+    xy = points @ rotation
     distance = np.hypot(xy[..., 0], xy[..., 1])
     ok &= distance <= scene.AGENT_RANGE
     prop_rows, prop_slots = np.nonzero(ok & (kind == 4))
-    last = np.zeros_like(ok)
     if len(prop_rows):
+        last = np.zeros_like(ok)
         last[prop_rows, prop_slots] = (_route_distance(xy[prop_rows, prop_slots], out["route"], prop_rows)
                                       > scene.PROP_SIDE)
-    order = np.lexsort((distance, last, ~ok), axis=1)
+        order = np.lexsort((distance, last, ~ok), axis=1)
+    else:
+        order = np.argsort(np.where(ok, distance, np.inf), axis=1, kind="stable")
     rows, dst, src = _slots(order, ok, scene.AGENTS)
     packed = out["agents"]
     packed[rows, dst, :2] = xy[rows, src]
     relative_heading = yaw[rows] - heading[rows, src]
     packed[rows, dst, 2] = np.cos(relative_heading)
     packed[rows, dst, 3] = np.sin(relative_heading)
-    packed[rows, dst, 4:6] = ((a[..., 3:5] * _MIRROR) @ rotation)[rows, src]
-    sizes = a[rows, src, 5:7] * 2.
+    points[..., 0], points[..., 1] = vx, -vy
+    packed[rows, dst, 4:6] = (points @ rotation)[rows, src]
+    sizes = np.column_stack((half_length[rows, src], half_width[rows, src])) * 2.
     selected = kind[rows, src]
     pedestrian = selected == 2
     sizes[pedestrian] = np.maximum(sizes[pedestrian], sim.PEDESTRIAN_BOX)
@@ -141,9 +202,8 @@ def _pack_actors(frames, ego, centre, rotation, yaw, world, out):
 
 
 def _pack_lights(frames, centre, rotation, out):
-    # World captures have state and stop positions but lack camera/head geometry.
-    # Both scopes pack the listed states under the planner's own range and cap.
-    state = frames.light_state
+    # A held colour can differ from the phase used to score a crossing.
+    state = frames.light_seen if frames.light_seen is not None else frames.light_state
     if not state.shape[1]:
         return
     xy = (frames.lights * _MIRROR - centre[:, None]) @ rotation

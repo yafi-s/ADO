@@ -8,12 +8,12 @@ the episode. Indistinguishable motion is reported separately. These estimates
 describe sampled poses, not impulses or a continuous collision simulation.
 """
 
-from bisect import bisect_right
-
 import numpy as np
 
 from ..contacts import PAIR_WINDOW_S
 from ..roam import RED_PAST, RIGHT_ON_RED_PACE, RIGHT_ON_RED_STOP_WITHIN, RIGHT_TURN_DEG
+from .contact_geometry import box as _box, gaps as _gaps, impact, nearest_gap, overlap_side
+from .contact_tracks import TouchedTracks, previous_slots
 from .data import DT
 
 
@@ -43,106 +43,70 @@ def combine_reward(terms, weights):
     return np.where(terms["out_of_recording"], 0., reward)
 
 
-def _box(pose, offsets, half):
-    angle = np.deg2rad(pose[..., 2].astype(np.float64))
-    cos, sin = np.cos(angle), np.sin(angle)
-    basis = np.stack((cos, sin, -sin, cos), axis=-1).reshape((*cos.shape, 2, 2))
-    centre = pose[..., :2] + (offsets[..., None] * basis).sum(axis=-2)
-    return centre, basis, half
+def _red_states(stops, points, states):
+    """Match stop coordinates at actual crossings, including conflicting ties."""
+    if states.shape[1] == 0:
+        return np.zeros(len(stops), np.int8)
+    distance = np.square(points - stops[:, None]).sum(axis=-1)
+    distance = np.where(states != 0, distance, np.inf)
+    rows = np.arange(len(stops))
+    nearest = distance.argmin(axis=1)
+    best = distance[rows, nearest]
+    chosen = states[rows, nearest]
+    tied = distance <= best[:, None] + 1e-8
+    consistent = np.all(~tied | (states == chosen[:, None]), axis=1)
+    return np.where((best <= .5 ** 2) & consistent, chosen, 0)
 
 
-def _radius(box, axes):
-    projections = np.matmul(axes, box[1].swapaxes(-1, -2))
-    return (np.abs(projections) * box[2][..., None, :]).sum(axis=-1)
+# Integer columns keep per-episode state compact and maskable.
+_REASONS = (None, "passive", "ambiguous", "cooldown", "starts_overlapped", "no_previous_observation", "low_ego_speed")
+_PASSIVE, _AMBIGUOUS, _COOLDOWN, _START, _UNSEEN, _SLOW = range(1, 7)
+_KINDS = ("vehicle", "pedestrian", "cyclist", "object")
+_EMPTY = np.iinfo(np.int64).min
 
 
-def _gaps(ego, actor):
-    axes = np.concatenate((ego[1], actor[1]), axis=-2)
-    delta = ((actor[0] - ego[0])[..., None, :] * axes).sum(axis=-1)
-    gaps = np.abs(delta) - _radius(ego, axes) - _radius(actor, axes)
-    return gaps, axes * np.where(delta < 0, -1, 1)[..., None]
+class _ContactHistory:
+    """Grow columns only when an episode touches new identities."""
 
+    def __init__(self, size):
+        self.keys = np.full((size, 2), _EMPTY, np.int64)
+        self.last = np.full((size, 2), -10**12, np.int64)
+        self.ignore = np.zeros((size, 2), np.int8)
+        self.count = np.zeros(size, np.intp)
+        self.tracks = TouchedTracks(size, 2)
 
-def _impact(old_ego, ego, old_actor, actor):
-    """Return 'ego', 'passive', 'ambiguous', or 'ongoing'."""
-    gaps, axes = _gaps(old_ego, old_actor)
-    direction = int(np.argmax(gaps))
-    if gaps[direction] <= 1e-7:
-        return "ongoing"
-    axis = axes[direction:direction + 1]
-    ego_motion = ((ego[0] - old_ego[0]) @ axis[0] + (_radius(ego, axis) - _radius(old_ego, axis))[0])
-    actor_motion = ((old_actor[0] - actor[0]) @ axis[0] + (_radius(actor, axis) - _radius(old_actor, axis))[0])
-    # A corner contact can start through simultaneous motion on two axes. Avoid
-    # charging a driver whose front is carried parallel to an incoming flank.
-    if ego_motion <= 1e-5:
-        return "passive" if actor_motion > 1e-5 else "ambiguous"
-    if actor_motion <= 1e-5 or axis[0] @ old_ego[1][0] > 0.8:
-        return "ego"
-    if abs(ego_motion - actor_motion) <= 1e-4:
-        return "ambiguous"
-    return "ego" if ego_motion > actor_motion else "passive"
+    def reset(self, rows):
+        self.keys[rows] = _EMPTY
+        self.count[rows] = 0
+        self.tracks.reset(rows)
 
-
-def _match_tracks(tracks, tick, poses, kinds, ids):
-    """One-to-one recording associations, independent of source slot order.
-
-    A track is (last observed tick, kind, known ID or -1, last pose). Exact ID
-    wins. Anonymous matches use constant-velocity prediction, box dimensions,
-    local box offset, heading and velocity. A near tie is ambiguous.
-    """
-    observed = np.flatnonzero(kinds)
-    by_id = {ids[slot]: slot for slot in observed if ids[slot] >= 0}
-    matches, pending = {}, []
-    for key, track in tracks.items():
-        previous_id = track[2]
-        if previous_id >= 0 and previous_id in by_id:
-            matches[by_id[previous_id]] = key
-        else:
-            pending.append((key, track))
-    available = np.asarray([s for s in observed if s not in matches], dtype=np.intp)
-    candidates = []
-    for key, (last, kind, ident, old) in pending:
-        slots = available[kinds[available] == kind]
-        if ident >= 0:
-            slots = slots[ids[slots] < 0]
-        if not len(slots):
-            continue
-        elapsed = (tick - last) * DT
-        new = poses[slots]
-        error = np.linalg.norm(new[:, :2] - old[:2] - elapsed * old[3:5], axis=1)
-        gate = (error <= min(4., 0.65 + 2.5 * elapsed)) & (np.max(np.abs(new[:, 5:9] - old[5:9]), axis=1) <= .25)
-        angle = np.abs((new[:, 2] - old[2] + 180.) % 360. - 180.)
-        velocity = np.linalg.norm(new[:, 3:5] - old[3:5], axis=1)
-        cost = error + 0.02 * angle + 0.1 * velocity + min(elapsed, 5.) * 0.05
-        candidates.extend((float(cost[i]), key, int(slots[i])) for i in np.flatnonzero(gate))
-    used, ambiguous = set(), set()
-    best_key, best_slot = {}, {}
-    for cost, key, slot in sorted(candidates):
-        if key not in used and slot not in matches:
-            matches[slot] = key
-            used.add(key)
-            best_key[key], best_slot[slot] = (cost, slot), cost
-        else:
-            if slot in best_slot and cost - best_slot[slot] <= .05:
-                ambiguous.add(slot)
-            if key in best_key and cost - best_key[key][0] <= .05:
-                ambiguous.update((slot, best_key[key][1]))
-    return matches, ambiguous
-
-
-def _red_state(stop, points, states):
-    # Both coordinates record the stop waypoint. A half-metre tolerance admits
-    # rounding while separating nearby approaches. Equidistant lights can be
-    # multiple stop points or IDs: a conflicting state is unobservable.
-    distance = np.square(points - stop).sum(axis=-1)
-    occupied = states != 0
-    if not np.any(occupied):
-        return 0
-    nearest = distance[occupied].min()
-    if nearest > 0.5 ** 2:
-        return 0
-    tied = states[occupied & (np.abs(distance - nearest) < 1e-8)]
-    return int(tied[0]) if np.all(tied == tied[0]) else 0
+    def locate(self, rows, keys):
+        matches = self.keys[rows] == keys[:, None]
+        index = np.argmax(matches, axis=1)
+        new = ~matches.any(axis=1)
+        if new.any():
+            new_rows = rows[new]
+            order = np.argsort(new_rows, kind="stable")
+            sorted_rows = new_rows[order]
+            first = np.r_[True, sorted_rows[1:] != sorted_rows[:-1]]
+            positions = np.arange(len(order))
+            rank = positions - np.maximum.accumulate(np.where(first, positions, 0))
+            added = np.empty_like(rank)
+            added[order] = self.count[sorted_rows] + rank
+            index[new] = added
+            np.add.at(self.count, new_rows, 1)
+            width = int(added.max()) + 1
+            if width > self.keys.shape[1]:
+                width = max(width, 2 * self.keys.shape[1])
+                extend = ((0, 0), (0, width - self.keys.shape[1]))
+                self.tracks.grow(width)
+                self.keys = np.pad(self.keys, extend, constant_values=_EMPTY)
+                self.last = np.pad(self.last, extend)
+                self.ignore = np.pad(self.ignore, extend)
+            self.keys[new_rows, added] = keys[new]
+            self.last[new_rows, added] = -10**12
+            self.ignore[new_rows, added] = 0
+        return index
 
 
 class ReplayScorer:
@@ -162,10 +126,9 @@ class ReplayScorer:
         scenarios = bank.scenarios
         self.offsets = np.asarray([s.ego_offset for s in scenarios])
         self.halves = np.asarray([s.ego_half for s in scenarios])
-        # Retain only touched actors. Stable-ID scenes need no track prediction.
-        self.has_anonymous = {}
-        self.tracks = {}
-        self.next_key = -2
+        self.signal_order = [np.argsort(s.route_signals[:, 0], kind="stable") for s in scenarios]
+        self.signal_lines = [s.route_signals[order, 0].astype(float) + RED_PAST
+                             for s, order in zip(scenarios, self.signal_order)]
         self.recorded_approaches = {}
         self.turns = []
         for route, scene in zip(routes, scenarios):
@@ -173,8 +136,10 @@ class ReplayScorer:
             _, before = route.at(stops - 10.)
             _, after = route.at(stops + 30.)
             self.turns.append((after - before + 180.) % 360. - 180.)
-        self.slow = np.zeros((size, max((len(t) for t in self.turns), default=0)), bool)
-        self.history = [{} for _ in range(size)]
+        self.slow_tick = np.full((size, max((len(t) for t in self.turns), default=0)), -2, np.int64)
+        self.contacts = _ContactHistory(size)
+        self.last_events = {}
+        self.last_gap_m = None
 
     def _recorded_slow(self, sid, signal, ticks):
         """Whether this recorded approach already slowed by each requested tick.
@@ -199,67 +164,99 @@ class ReplayScorer:
             state = last_slow > last_exit
             changes.extend((start + np.flatnonzero(state != np.r_[prior, state[:-1]])).tolist())
             self.recorded_approaches[sid, signal] = end, changes
-        return np.fromiter((bisect_right(changes, tick) % 2 for tick in ticks), bool, count=len(ticks))
+        return (np.searchsorted(changes, ticks, side="right") % 2).astype(bool)
 
-    def reset(self, slots, scenario_ids, ticks, ego, station, frames=None):
-        slots, scenario_ids, ticks = np.asarray(slots), np.asarray(scenario_ids), np.asarray(ticks)
-        self.slow[slots] = False
-        for slot in slots:
-            self.history[slot].clear()
-            self.tracks.pop(slot, None)
+    def reset(self, slots, scenario_ids, ticks, ego, station, frames=None, *, details=False,
+              recorded_history=True, seed=True):
+        """Clear selected slots and optionally seed their release poses.
+
+        Warm-start callers set seed=False. Report gaps describe the supplied
+        endpoints, even when entry history is empty pending policy release.
+        """
+        slots, ids, ticks = np.asarray(slots), np.asarray(scenario_ids), np.asarray(ticks)
+        self.slow_tick[slots] = -2
+        self.contacts.reset(slots)
+        if not seed and not details:
+            return {}, None
         if frames is None:
-            frames = self.bank.gather(scenario_ids, ticks)
-        rows, actors, _, _ = self._overlaps(scenario_ids, ego, frames, np.ones(len(slots), bool))
-        for row, actor in zip(rows, actors):
-            slot, sid = slots[row], scenario_ids[row]
-            tick = int(ticks[row])
-            key = self._contact_key(slot, sid, tick, row, actor, frames, {})
-            # Episode entry provides no impact history. Do not invent an onset.
-            # A moving overlapping actor may already be passing through the ego.
-            moving_actor = np.hypot(*frames.actors[row, actor, 3:5]) > 1e-5
-            self.history[slot][key] = (tick, bool(moving_actor))
+            frames = self.bank.gather(ids, ticks)
+        allowed = frames.tick_ok & ~outside_recording(ego, frames.ego)
+        release_gap = nearest_gap(ids, ego, frames, allowed, self.offsets, self.halves) if details else None
+        events = {}
+        if not seed:
+            return events, release_gap
+        rows, actors, eb, ab = self._overlaps(ids, ego, frames, allowed)
+        if len(rows):
+            keys = self._new_keys(ticks, rows, actors, frames)
+            entry = self.contacts.locate(slots[rows], keys)
+            self.contacts.tracks.remember(slots[rows], entry, ticks[rows], frames, rows, actors)
+            self.contacts.last[slots[rows], entry] = ticks[rows]
+            moving = np.hypot(frames.actors[rows, actors, 3], frames.actors[rows, actors, 4]) > 1e-5
+            self.contacts.ignore[slots[rows], entry] = np.where(moving, _START, 0)
+            if details:
+                sides = overlap_side(eb, ab)
+                for i, (row, actor) in enumerate(zip(rows, actors)):
+                    self._event(events, slots[row], ticks[row], frames, row, actor, keys[i], ego[row], sides[i],
+                                _START, self.contacts.tracks.ident[slots[row], entry[i]])
         speed = np.hypot(ego[:, 3], ego[:, 4])
-        recorded = frames.tick_ok & (ticks > 0) & (frames.station == station) & np.all(frames.ego == ego, axis=1)
-        for sid in np.unique(scenario_ids):
-            group = np.flatnonzero(scenario_ids == sid)
-            stops = self.bank.scenarios[sid].route_signals[:, 0]
-            gap = stops + RED_PAST - (station[group, None] + self.halves[sid, 0])
-            approach = (gap >= 0.) & (gap < RIGHT_ON_RED_STOP_WITHIN)
-            slow = approach & (speed[group, None] < RIGHT_ON_RED_PACE)
-            history = approach & (gap > 0.) & ~slow & recorded[group, None]
-            for signal in np.flatnonzero(history.any(axis=0)):
-                rows = np.flatnonzero(history[:, signal])
-                slow[rows, signal] = self._recorded_slow(sid, signal, ticks[group[rows]])
-            self.slow[slots[group], :len(stops)] = slow
+        recorded = recorded_history & frames.tick_ok & (ticks > 0) & (frames.station == station) & np.all(frames.ego == ego, axis=1)
+        for sid in np.unique(ids[allowed]):
+            group = np.flatnonzero((ids == sid) & allowed)
+            rows, signals, gap = self._near_signals(sid, group, station, 0.)
+            slow = speed[rows] < RIGHT_ON_RED_PACE
+            lookup = (gap > 0.) & ~slow & recorded[rows]
+            for signal in np.unique(signals[lookup]):
+                take = lookup & (signals == signal)
+                slow[take] = self._recorded_slow(sid, signal, ticks[rows[take]])
+            self.slow_tick[slots[rows[slow]], signals[slow]] = ticks[rows[slow]]
+        return events, release_gap
 
-    def _signals(self, rows, sid, prev_station, station, speed, frame, terms):
-        signals = self.bank.scenarios[sid].route_signals
-        if not len(signals):
+    def _near_signals(self, sid, rows, station, min_gap):
+        """Only enumerate stop lines in each ego's local station interval."""
+        lines = self.signal_lines[sid]
+        nose = station[rows] + self.halves[sid, 0]
+        lo = np.searchsorted(lines, nose + min_gap)
+        hi = np.searchsorted(lines, nose + RIGHT_ON_RED_STOP_WITHIN)
+        counts = hi - lo
+        indices = np.repeat(np.arange(len(rows)), counts)
+        starts = np.cumsum(counts) - counts
+        positions = lo[indices] + np.arange(len(indices)) - starts[indices]
+        return rows[indices], self.signal_order[sid][positions], lines[positions] - nose[indices]
+
+    def _signals(self, group, sid, ticks, prev_station, station, speed, frame, terms, events):
+        rows, sig, gap = self._near_signals(sid, group, station, -6.)
+        if not len(rows):
             return
-        line = signals[:, 0] + RED_PAST
-        front = station[rows, None] + self.halves[sid, 0]
-        before = prev_station[rows, None] + self.halves[sid, 0]
-        gap = line - front
-        slow = self.slow[rows, :len(line)]
-        slow |= (gap >= 0) & (gap < RIGHT_ON_RED_STOP_WITHIN) & (speed[rows, None] < RIGHT_ON_RED_PACE)
-        crosses = (before < line) & (gap <= 0) & (gap > -6.)
-        for index, signal in zip(*np.nonzero(crosses)):
-            row = rows[index]
-            state = _red_state(signals[signal, 1:3], frame.lights[row], frame.light_state[row])
-            if state == 1:
-                legal = self.turns[sid][signal] > RIGHT_TURN_DEG and slow[index, signal]
-                terms["right_on_red" if legal else "red_lights"][row] += 1
-            elif state == 0:
-                terms["unknown_light_crossings"][row] += 1
-        slow[crosses] = False
-        self.slow[rows, :len(line)] = slow
+        signals = self.bank.scenarios[sid].route_signals
+        previous_slow = self.slow_tick[rows, sig] == ticks[rows] - 1
+        slow = previous_slow | ((gap >= 0.) & (speed[rows] < RIGHT_ON_RED_PACE))
+        remember = slow & (gap >= 0.)
+        self.slow_tick[rows[remember], sig[remember]] = ticks[rows[remember]]
+        previous_gap = signals[sig, 0].astype(float) + RED_PAST - (prev_station[rows] + self.halves[sid, 0])
+        crossing = (previous_gap > 0.) & (gap <= 0.) & (gap > -6.)
+        r, s = rows[crossing], sig[crossing]
+        if not len(r):
+            return
+        states = _red_states(signals[s, 1:3], frame.lights[r], frame.light_state[r])
+        red = states == 1
+        legal = red & (self.turns[sid][s] > RIGHT_TURN_DEG) & slow[crossing]
+        missing = states == 0
+        np.add.at(terms["right_on_red"], r[legal], 1)
+        np.add.at(terms["red_lights"], r[red & ~legal], 1)
+        np.add.at(terms["unknown_light_crossings"], r[missing], 1)
+        if events is not None:
+            outcomes = np.select((legal, red, missing), ("allowed_right", "red", "missing"), default="clear")
+            for row, signal, state, outcome in zip(r, s, states, outcomes):
+                events.setdefault(int(row), []).append(dict(type="signal", tick=int(ticks[row]),
+                    stop_station_m=float(signals[signal, 0]), state=int(state), outcome=str(outcome)))
+        self.slow_tick[r, s] = -2
 
     def _overlaps(self, ids, ego, frame, allowed):
         # Circumscribed radii include offsets. Only nearby actors need SAT.
         a = frame.actors
         er = np.hypot(*self.offsets[ids].T) + np.hypot(*self.halves[ids].T)
         ar = np.hypot(a[..., 5] + self.margin, a[..., 6] + self.margin) + np.hypot(a[..., 7], a[..., 8])
-        close = np.square(a[..., :2] - ego[:, None, :2]).sum(-1) <= np.square(er[:, None] + ar)
+        close = np.square(a[..., :2] - ego[:, None, :2]).sum(-1) <= np.square(er[:, None] + ar + 1e-6)
         rows, slots = np.nonzero((frame.actor_kind != 0) & allowed[:, None] & close)
         if not len(rows):
             return rows, slots, None, None
@@ -270,92 +267,115 @@ class ReplayScorer:
         hit = np.max(gaps, axis=1) <= 1e-7
         return rows[hit], slots[hit], tuple(b[hit] for b in eb), tuple(b[hit] for b in ab)
 
-    def _contact_key(self, row, sid, tick, frame_row, slot, frame, match):
-        if slot in match:
-            return match[slot]
-        ident = int(frame.actor_id[frame_row, slot])
-        if sid not in self.has_anonymous:
-            scene = self.bank.scenarios[sid]
-            self.has_anonymous[sid] = ident < 0 or bool(np.any((scene.actor_kind != 0) & (scene.actor_id < 0)))
-        key = ident
-        if key < 0:
-            key = self.next_key
-            self.next_key -= 1
-        if self.has_anonymous[sid]:
-            track = (tick, frame.actor_kind[frame_row, slot], ident, frame.actors[frame_row, slot].copy())
-            self.tracks.setdefault(row, {})[key] = track
-        return key
+    @staticmethod
+    def _new_keys(ticks, rows, slots, frame):
+        # The first touched tick and source slot make an episode-local
+        # anonymous key reproducible across batch order and partial resets.
+        ident = frame.actor_id[rows, slots]
+        return np.where(ident >= 0, ident, -2 - ticks[rows] * frame.actor_id.shape[1] - slots)
 
-    def _follow_touched(self, ticks, frame, out):
-        # Continue tracks through separation even when the actor moves out of
-        # contact. Keep a numeric pose snapshot only for actors already touched.
-        matched = {}
-        for row, tracks in self.tracks.items():
-            if out[row]:
-                continue
-            match, ambiguous = _match_tracks(tracks, ticks[row], frame.actors[row], frame.actor_kind[row], frame.actor_id[row])
-            matched[row] = match, ambiguous
-            for slot, key in match.items():
-                ident = int(frame.actor_id[row, slot])
-                if ident < 0:
-                    ident = tracks[key][2]
-                tracks[key] = (ticks[row], frame.actor_kind[row, slot], ident, frame.actors[row, slot].copy())
-        return matched
+    @staticmethod
+    def _event(events, dest, tick, frame, row, slot, key, ego, side, reason, known_id):
+        ident = int(known_id)
+        event = dict(type="contact", tick=int(tick), actor_id=ident if ident >= 0 else None,
+                     anonymous_key=int(key) if ident < 0 else None, actor_kind=_KINDS[frame.actor_kind[row, slot] - 1],
+                     ego_speed_mps=float(np.hypot(*ego[3:5])),
+                     other_speed_mps=float(np.hypot(*frame.actors[row, slot, 3:5])),
+                     ego_side=str(side), scored=not bool(reason), reason=_REASONS[reason])
+        events.setdefault(int(dest), []).append(event)
 
-    def _contacts(self, ids, ticks, prev_ego, ego, speed, prev_frame, frame, terms):
-        a = frame.actors
-        out = terms["out_of_recording"]
-        rows, slots, eb, ab = self._overlaps(ids, ego, frame, ~out)
-        matched = self._follow_touched(ticks, frame, out)
-        previous_matches = {}
-        for i, (row, slot) in enumerate(zip(rows, slots)):
-            sid, tick = ids[row], int(ticks[row])
-            ident = int(frame.actor_id[row, slot])
-            match, ambiguous = matched.get(row, ({}, ()))
-            key = self._contact_key(row, sid, tick, row, slot, frame, match)
-            history = self.history[row]
-            last, ignored = history.get(key, (-np.inf, False))
-            history[key] = (tick, ignored)
-            if ignored or tick - last <= 1:
-                continue
-            old_slots = np.flatnonzero((prev_frame.actor_kind[row] != 0) & (prev_frame.actor_id[row] == ident))
-            uncertain = slot in ambiguous
-            old_slot = None
-            if ident >= 0 and len(old_slots) == 1:
-                old_slot = old_slots[0]
-            elif self.has_anonymous[sid]:
-                if (sid, tick) not in previous_matches:
-                    old_tracks = {j: (tick - 1, prev_frame.actor_kind[row, j], prev_frame.actor_id[row, j],
-                                      prev_frame.actors[row, j]) for j in np.flatnonzero(prev_frame.actor_kind[row])}
-                    previous_matches[sid, tick] = _match_tracks(old_tracks, tick, a[row], frame.actor_kind[row], frame.actor_id[row])
-                prev_match, prev_ambiguous = previous_matches[sid, tick]
-                old_slot = prev_match.get(slot)
-                uncertain |= slot in prev_ambiguous
-            if not uncertain and old_slot is not None:
-                old = prev_frame.actors[row, old_slot]
-            else:
-                terms["ambiguous_contacts"][row] += 1
-                history[key] = (tick, True)
-                continue
-            old_box = _box(old, old[7:9], old[5:7] + self.margin)
-            old_ego = _box(prev_ego[row], self.offsets[sid], self.halves[sid])
-            result = _impact(old_ego, tuple(b[i] for b in eb), old_box, tuple(b[i] for b in ab))
-            if result == "ego":
-                if speed[row] > 0.5 and (tick - last) * DT > PAIR_WINDOW_S:
-                    terms["contacts"][row] += 1
-                    terms[_BY_KIND[frame.actor_kind[row, slot] - 1]][row] += 1
-            elif result in ("passive", "ambiguous"):
-                history[key] = (tick, True)
-                terms["ambiguous_contacts"][row] += int(result == "ambiguous")
+    def _contacts(self, ids, ticks, prev_ego, ego, speed, prev_frame, frame, terms, allowed, events):
+        rows, slots, eb, ab = self._overlaps(ids, ego, frame, allowed)
+        matched, uncertain_slots = self.contacts.tracks.follow(allowed, ticks, frame, prev_frame)
+        if not len(rows):
+            return
+        keys = self._new_keys(ticks, rows, slots, frame)
+        uncertain = np.zeros(len(rows), bool)
+        if matched is not None:
+            found = matched[rows, slots] >= 0
+            keys[found] = self.contacts.keys[rows[found], matched[rows[found], slots[found]]]
+            uncertain = uncertain_slots[rows, slots]
+        entry = self.contacts.locate(rows, keys)
+        self.contacts.tracks.remember(rows, entry, ticks[rows], frame, rows, slots)
+        elapsed = ticks[rows] - self.contacts.last[rows, entry]
+        self.contacts.last[rows, entry] = ticks[rows]
+        onset = elapsed > 1
+        if not np.any(onset):
+            return
+        rows, slots, keys, entry, elapsed, uncertain = (
+            v[onset] for v in (rows, slots, keys, entry, elapsed, uncertain))
+        eb, ab = tuple(v[onset] for v in eb), tuple(v[onset] for v in ab)
+        reason = self.contacts.ignore[rows, entry].copy()
+        fresh = reason == 0
+        previous = np.full(len(rows), -1, np.intp)
+        inspect = np.ones(len(rows), bool) if events is not None else fresh
+        if np.any(inspect):
+            previous[inspect], questionable = previous_slots(rows[inspect], slots[inspect], frame, prev_frame)
+            uncertain[inspect] |= questionable
+        reason[fresh & (previous < 0)] = _UNSEEN
+        reason[fresh & uncertain] = _AMBIGUOUS
+        attributable = inspect & ~uncertain & (previous >= 0)
+        side = overlap_side(eb, ab) if events is not None else None
+        if np.any(attributable):
+            r = rows[attributable]
+            prior_slot = previous[attributable]
+            old = prev_frame.actors[r, prior_slot]
+            prior_actor = _box(old, old[:, 7:9], old[:, 5:7] + self.margin)
+            prior_ego = _box(prev_ego[r], self.offsets[ids[r]], self.halves[ids[r]])
+            result, impact_side = impact(prior_ego, tuple(v[attributable] for v in eb),
+                                         prior_actor, tuple(v[attributable] for v in ab))
+            outcome = np.select((result == "passive", result == "ambiguous", result == "starts_overlapped",
+                                 speed[r] <= .5, elapsed[attributable] * DT <= PAIR_WINDOW_S),
+                                (_PASSIVE, _AMBIGUOUS, _START, _SLOW, _COOLDOWN))
+            reason[attributable] = np.where(fresh[attributable], outcome, reason[attributable])
+            # A temporarily missing ID can still be known from the preceding
+            # sample. Keep the observed ID with the episode-local track.
+            column = entry[attributable]
+            known = self.contacts.tracks.ident[r, column]
+            self.contacts.tracks.ident[r, column] = np.where((known < 0) & fresh[attributable],
+                                                          prev_frame.actor_id[r, prior_slot], known)
+            if side is not None:
+                side[attributable] = impact_side
+        unclear = fresh & ((reason == _AMBIGUOUS) | (reason == _UNSEEN))
+        np.add.at(terms["ambiguous_contacts"], rows[unclear], 1)
+        ignore = unclear | (reason == _PASSIVE)
+        self.contacts.ignore[rows[ignore], entry[ignore]] = reason[ignore]
+        scored = reason == 0
+        np.add.at(terms["contacts"], rows[scored], 1)
+        for kind, name in enumerate(_BY_KIND, 1):
+            np.add.at(terms[name], rows[scored & (frame.actor_kind[rows, slots] == kind)], 1)
+        if events is not None:
+            for i, (row, slot) in enumerate(zip(rows, slots)):
+                self._event(events, row, ticks[row], frame, row, slot, keys[i], ego[row], side[i], reason[i],
+                            self.contacts.tracks.ident[row, entry[i]])
 
-    def step(self, scenario_ids, new_ticks, prev_ego, ego, prev_station, station, previous_frame, frame):
+    def step(self, scenario_ids, new_ticks, prev_ego, ego, prev_station, station, previous_frame, frame, *, active=None, details=False):
+        """Score active transitions, optionally retaining sparse events and endpoint gaps.
+
+        In detail mode, last_gap_m uses physical boxes at every covered endpoint.
+        Empty or uncovered frames have an infinite gap. last_events holds the
+        onsets and stop-line crossings of this transition, keyed by batch slot.
+        """
         ids = np.asarray(scenario_ids)
         ticks = np.asarray(new_ticks)
         size = len(ids)
         terms = {k: np.zeros(size, np.int32) for k in (*_SCORED, *_DIAGNOSTIC)}
-        out = outside_recording(ego, frame.ego)
+        active = np.ones(size, bool) if active is None else np.broadcast_to(np.asarray(active, bool), (size,))
+        self.last_events, self.last_gap_m = {}, None
+        if not np.any(active) and not details:
+            terms["out_of_recording"] = np.zeros(size, bool)
+            terms["progress_m"] = np.zeros(size, np.float64)
+            return terms
+        outside = outside_recording(ego, frame.ego)
+        out = active & outside
+        allowed = active & ~out & previous_frame.tick_ok & frame.tick_ok
+        events = self.last_events if details else None
         terms["out_of_recording"] = out
-        terms["progress_m"] = np.where(out, 0., station - prev_station)
+        terms["progress_m"] = np.where(allowed, station - prev_station, 0.)
+        if details:
+            self.last_gap_m = nearest_gap(ids, ego, frame, frame.tick_ok & ~outside, self.offsets, self.halves)
+        if not np.any(allowed):
+            return terms
         speed = np.hypot(ego[:, 3], ego[:, 4])
         xy = ego[:, :2]
         # Raster coordinates use CARLA vehicle origin; array indexed [y,x].
@@ -365,14 +385,14 @@ class ReplayScorer:
         ix, iy = np.clip(ix, 0, w - 1), np.clip(iy, 0, h - 1)
         lane = np.where(inside, self.map.lane_type[iy, ix], 0)
         error = np.abs((self.map.lane_yaw_deg[iy, ix] - ego[:, 2] + 180.) % 360. - 180.)
-        terms["oncoming"][:] = ~out & (lane == 1) & ~self.map.junction[iy, ix] & (error > 120.)
+        terms["oncoming"][:] = allowed & (lane == 1) & ~self.map.junction[iy, ix] & (error > 120.)
         for sid in np.unique(ids):
-            rows = np.flatnonzero((ids == sid) & ~out)
+            rows = np.flatnonzero((ids == sid) & allowed)
             if not len(rows):
                 continue
             route_xy, _ = self.routes[sid].at(station[rows])
             astray = np.linalg.norm(xy[rows] - route_xy, axis=-1) > 2.5
             terms["offroad"][rows] = astray & np.isin(lane[rows], (0, 2))
-            self._signals(rows, sid, prev_station, station, speed, frame, terms)
-        self._contacts(ids, ticks, prev_ego, ego, speed, previous_frame, frame, terms)
+            self._signals(rows, sid, ticks, prev_station, station, speed, frame, terms, events)
+        self._contacts(ids, ticks, prev_ego, ego, speed, previous_frame, frame, terms, allowed, events)
         return terms

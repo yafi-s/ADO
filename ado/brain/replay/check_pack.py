@@ -2,9 +2,9 @@
 
 This check uses the ego origin's recorded ground-distance anchor for each
 tick and the actor and light lists available in the file. World actors are
-filtered to detector reach. Both light scopes use their recorded states.
-The result covers the recorded pose and that capture scope only. Visibility,
-light hold, hidden actors and displaced-pose route tracking are outside it.
+filtered to detector reach. The scalar reader packs listed colours, including
+the recorded hold when present. This compares the recorded pose and capture
+scope. Hidden actors and displaced-pose route tracking are outside it.
 """
 
 import argparse
@@ -59,7 +59,7 @@ def _reference(scenario, tick, progress, mirrored, offset, pieces):
         kinds[kinds > 0], scenario.actors[tick, kinds > 0].tolist())]
     if scenario.scope_actors == "world":
         actors = sim.within_reach(actors, ego)
-    states = scenario.light_state[tick]
+    states = scenario.light_seen[tick]
     lights = [(_LIGHTS[state], *row) for state, row in zip(
         states[states > 0], scenario.lights[tick, states > 0].tolist())]
     raw = dict(ego=ego, actors=actors, lights=lights, posted_limit_kmh=float(scenario.limit_kmh[tick]))

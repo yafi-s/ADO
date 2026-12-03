@@ -8,7 +8,7 @@ import numpy as np
 
 from ado.brain import scene, sim
 from ado.brain.replay.data import DT, MapPack, Scenario
-from ado.brain.replay.dynamics import BatchedFollower, TableResponse
+from ado.brain.replay.dynamics import BatchedFollower, FittedResponse, TableResponse
 from ado.brain.replay.synthetic import IDLE_TICKS, recorded_paths, write_synthetic
 
 
@@ -86,7 +86,22 @@ class SyntheticReplayTest(unittest.TestCase):
             ids = truth.actor_id[tick, expected]
             np.testing.assert_array_equal(sensed.actor_id[tick, observed], np.where(ids == 103, -1, ids))
 
-        primary = truth.light_state[truth.light_id == 301]
+        self.assertEqual(truth.light_seen.dtype, np.int8)
+        np.testing.assert_array_equal(sensed.light_seen, sensed.light_state)
+        np.testing.assert_array_equal(truth.light_seen[truth.light_state == 0], 0)
+        for tick in range(len(truth)):
+            visible = truth.light_seen[tick] != 0
+            observed = sensed.light_state[tick] != 0
+            np.testing.assert_array_equal(sensed.light_id[tick, observed], truth.light_id[tick, visible])
+            np.testing.assert_array_equal(sensed.light_state[tick, observed], truth.light_seen[tick, visible])
+        primary_slot = truth.light_id == 301
+        primary_colors = set(zip(truth.light_state[primary_slot], truth.light_seen[primary_slot]))
+        self.assertTrue({(3, 3), (2, 3), (1, 3), (1, 1), (3, 1)} <= primary_colors)
+        junction_slot = np.flatnonzero(truth.light_id[t] == 302).item()
+        self.assertEqual(truth.light_state[t, junction_slot], 3)
+        self.assertEqual(truth.light_seen[t, junction_slot], 0)
+
+        primary = truth.light_state[primary_slot]
         self.assertEqual(set(primary), {1, 2, 3})
         red = np.flatnonzero(primary == 1)
         speed = np.linalg.norm(truth.ego[:, 3:], axis=1)
@@ -141,8 +156,8 @@ class SyntheticReplayTest(unittest.TestCase):
                     self.assertIn(103 if scope == "world" else 106, scenario.actor_id[IDLE_TICKS])
                     self.assertNotIn(103 if scope == "world" else 106, scenario.actor_id[-1])
 
-    def test_exact_replay_from_legal_stop_with_fresh_follower(self):
-        response = TableResponse()
+    def test_fitted_replay_from_legal_stop_with_fresh_follower(self):
+        response = FittedResponse()
         captures = self.scenarios
         start = min(scenario.valid_starts(64)[0] for scenario in captures)
         ego = np.stack([scenario.ego[start] for scenario in captures]).astype(np.float64)
@@ -154,6 +169,22 @@ class SyntheticReplayTest(unittest.TestCase):
             np.testing.assert_allclose(controls, np.stack([s.controls[tick] for s in captures]), atol=5e-7)
             ego, state = response.step(ego, controls, state, dt=DT)
             np.testing.assert_allclose(ego, np.stack([s.ego[tick + 1] for s in captures]), atol=8e-6, rtol=0)
+
+    def test_explicit_table_response_and_legacy_light_storage(self):
+        paths, _ = write_synthetic(self.folder / "legacy", seeds=(14,), response="follower-table",
+                                   include_light_seen=False)
+        with np.load(paths[0], allow_pickle=False) as archive:
+            self.assertNotIn("light_seen", archive.files)
+        legacy = Scenario.load(paths[0])
+        np.testing.assert_array_equal(legacy.light_seen, legacy.light_state)
+        at = IDLE_TICKS
+        response = TableResponse()
+        state = response.initial_state(1)
+        path = recorded_paths(legacy.seed, len(legacy), response="follower-table")[at:at + 1]
+        controls = BatchedFollower(1, dt=DT).control(path, np.zeros(1))
+        expected, _ = response.step(legacy.ego[at:at + 1], controls, state, dt=DT)
+        np.testing.assert_allclose(expected[0], legacy.ego[at + 1], atol=2e-6)
+        self.assertGreater(np.linalg.norm(legacy.ego[at + 1] - self.scenarios[1].ego[at + 1]), 0.1)
 
     def test_regeneration_produces_the_same_archives(self):
         duplicated, map_path = write_synthetic(self.folder / "duplicate", seeds=(13,))

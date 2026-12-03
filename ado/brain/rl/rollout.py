@@ -15,14 +15,18 @@ _STANDING_MPS = 0.2  # Same as the driving scorecard.
 
 
 class TrackReturns:
-    """Carry unfinished per-slot episode returns across collection windows."""
+    """Carry unfinished episode returns and sampled choices across collection windows."""
 
     def __init__(self, batch_size):
         self.totals = np.zeros(batch_size, dtype=np.float64)
         self.ticks = np.zeros(batch_size, dtype=np.int64)
+        self.pending = None
 
     def state_dict(self):
-        return {"totals": self.totals.tolist(), "ticks": self.ticks.tolist()}
+        state = {"totals": self.totals.tolist(), "ticks": self.ticks.tolist()}
+        if self.pending is not None and self.pending.durations.any():
+            state["pending"] = self.pending.state_dict()
+        return state
 
     def load_state_dict(self, state):
         totals = np.asarray(state["totals"], dtype=np.float64)
@@ -30,7 +34,8 @@ class TrackReturns:
         if (totals.shape != self.totals.shape or ticks.shape != self.ticks.shape
                 or ticks.dtype.kind not in "iu" or np.any(ticks < 0) or not np.all(np.isfinite(totals))):
             raise ValueError("invalid per-slot episode return state")
-        self.totals[:], self.ticks[:] = totals, ticks
+        pending = _HeldChoices.restore(len(ticks), state["pending"]) if "pending" in state else None
+        self.totals[:], self.ticks[:], self.pending = totals, ticks, pending
 
     def update(self, rewards, valid, boundary):
         self.totals += np.where(valid, rewards, 0.)
@@ -43,12 +48,70 @@ class TrackReturns:
         return count, total
 
 
+class _HeldChoices:
+    """Decision-start data and discounted rewards for each currently held candidate."""
+
+    def __init__(self, width, hold_ticks):
+        self.hold_ticks = hold_ticks
+        self.obs = {}
+        self.actions = np.zeros(width, np.int64)
+        self.logp = np.zeros(width, np.float32)
+        self.values = np.zeros(width, np.float32)
+        self.rewards = np.zeros(width, np.float64)
+        self.durations = np.zeros(width, np.int64)
+
+    def begin(self, obs, actions, logp, values, slots):
+        if not len(slots):
+            return
+        if self.hold_ticks == 1:
+            self.obs = obs
+        else:
+            new = slice(None) if len(slots) == len(self.durations) else slots
+            for key, array in obs.items():
+                if key not in self.obs:
+                    self.obs[key] = np.empty_like(array)
+                self.obs[key][new] = array[new]
+        for dest, source in ((self.actions, actions), (self.logp, logp), (self.values, values)):
+            dest[slots] = np.asarray(source)[slots]
+        self.rewards[slots] = 0.
+
+    def state_dict(self):
+        slots = np.flatnonzero(self.durations)
+        fields = ("actions", "logp", "values", "rewards", "durations")
+        return dict(hold_ticks=int(self.hold_ticks), slots=torch.from_numpy(slots),
+                    obs={k: torch.from_numpy(a[slots]) for k, a in self.obs.items()},
+                    **{k: torch.from_numpy(getattr(self, k)[slots]) for k in fields})
+
+    @classmethod
+    def restore(cls, width, state):
+        slots = np.asarray(state["slots"])
+        hold = state["hold_ticks"]
+        if (not isinstance(hold, Integral) or hold <= 1 or slots.ndim != 1 or slots.dtype.kind not in "iu"
+                or np.any(slots < 0) or np.any(slots >= width) or len(np.unique(slots)) != len(slots)):
+            raise ValueError("invalid pending choice slots or hold interval")
+        held = cls(width, hold)
+        for key in ("actions", "logp", "values", "rewards", "durations"):
+            a = np.asarray(state[key])
+            if a.shape != slots.shape or a.dtype != getattr(held, key).dtype or not np.isfinite(a).all():
+                raise ValueError(f"invalid pending choice {key}")
+            getattr(held, key)[slots] = a
+        if np.any(held.durations[slots] < 1) or np.any(held.durations[slots] >= hold) or np.any(held.actions < 0):
+            raise ValueError("invalid pending choice action or duration")
+        for key, field in state["obs"].items():
+            a = np.asarray(field)
+            if a.ndim < 1 or len(a) != len(slots):
+                raise ValueError("invalid pending choice observations")
+            held.obs[key] = np.empty((width, *a.shape[1:]), dtype=a.dtype)
+            held.obs[key][slots] = a
+        return held
+
+
 class _Metrics:
     def __init__(self, tracker):
         self.tracker = tracker
         self.events = dict.fromkeys(_EVENTS, 0)
         self.reward_parts = {}
-        self.valid_ticks = self.standing = self.offroad = self.oncoming = 0
+        self.physical_ticks = self.valid_ticks = self.standing = self.offroad = self.oncoming = 0
         self.episodes = 0
         self.progress = self.summed_returns = 0.
 
@@ -73,6 +136,7 @@ class _Metrics:
         episodes, summed_returns = self.tracker.update(rewards, valid, boundary)
         self.episodes += episodes
         self.summed_returns += summed_returns
+        self.physical_ticks += int(active.sum())
         self.valid_ticks += int(valid.sum())
         self.standing += int(np.count_nonzero(valid & (speed < _STANDING_MPS)))
         self.offroad += int(np.sum(terms["offroad"], where=scored))
@@ -88,7 +152,8 @@ class _Metrics:
                   "oncoming_seconds": self.oncoming * DT}
         rates = {f"{key}_per_hour": value / hours if hours else None for key, value in totals.items()}
         reward_sum = sum(self.reward_parts.values())
-        return dict(valid_ticks=self.valid_ticks, driving_hours=hours, episodes=self.episodes,
+        return dict(valid_ticks=self.valid_ticks, physical_ticks=self.physical_ticks,
+                    warmup_ticks=self.physical_ticks - self.valid_ticks, driving_hours=hours, episodes=self.episodes,
                     mean_episode_return=self.summed_returns / self.episodes if self.episodes else None,
                     reward_parts=self.reward_parts, reward_sum=reward_sum,
                     reward_mean_per_tick=reward_sum / self.valid_ticks if self.valid_ticks else None,
@@ -136,79 +201,138 @@ class _EndpointValues:
 
 
 @torch.no_grad()
-def collect(env, learner, horizon, reward, *, tracker=None):
-    """Collect horizon vector steps. Pass one tracker per continuing environment."""
-    if isinstance(horizon, bool) or not isinstance(horizon, Integral) or horizon < 1:
-        raise ValueError("horizon must be a positive integer")
+def collect(env, learner, horizon, reward, *, tracker=None, hold_ticks=1):
+    """Collect physical vector steps and emit one PPO row per completed live choice.
+
+    Pass one tracker per continuing environment to retain partially completed choices.
+    Standalone calls return only decisions which finish inside their physical window.
+    """
+    for name, size in (("horizon", horizon), ("hold_ticks", hold_ticks)):
+        if isinstance(size, bool) or not isinstance(size, Integral) or size < 1:
+            raise ValueError(f"{name} must be a positive integer")
     width = env.batch_size
-    if tracker is not None and len(tracker.ticks) != width:
+    if tracker is None:
+        tracker = TrackReturns(width)
+    if len(tracker.ticks) != width:
         raise ValueError("return tracker must match environment width")
-    metrics = _Metrics(tracker if tracker is not None else TrackReturns(width))
-    timings = dict(observe_seconds=0., model_seconds=0., step_seconds=0.)
-    obs_buffer = {}
+    held = tracker.pending
+    if held is None:
+        held = _HeldChoices(width, hold_ticks)
+    elif held.hold_ticks != hold_ticks:
+        raise ValueError("hold_ticks changed during an unfinished choice")
+    metrics = _Metrics(tracker)
+    timings = dict(observe_seconds=0., model_seconds=0., step_seconds=0.,
+                   warmup_observe_seconds=0., warmup_model_seconds=0., warmup_step_seconds=0.)
+    # Scalars are indexed by consecutive decisions per slot, so GAE can traverse
+    # asynchronous completions without crossing resets or introducing extra lambdas.
     shape = (horizon, width)
-    actions = torch.empty(shape, dtype=torch.long)
-    logp, values, rewards = (torch.empty(shape) for _ in range(3))
+    actions = np.zeros(shape, np.int64)
+    durations = np.zeros(shape, np.int64)
+    rewards, logp, values = (np.zeros(shape, np.float32) for _ in range(3))
+    boundaries = np.zeros(shape, bool)
     next_values = torch.zeros(shape)
-    valid, boundaries = (torch.empty(shape, dtype=torch.bool) for _ in range(2))
     endpoints = _EndpointValues(width, next_values, learner, timings)
-    active = np.ones(width, dtype=bool)
+    cursor = np.zeros(width, np.int64)
+    bootstrap = np.empty(0, np.int64)
+    order = np.empty(horizon * width, np.int64)
     count = 0
+    obs_buffer = {}
+    capacity = ((horizon + hold_ticks - 1) // hold_ticks) * width
+    active = np.ones(width, dtype=bool)
     _sync(learner)
-    for t in range(horizon):
+    for _ in range(horizon):
         start = perf_counter()
         obs = env.observe()
         observed = perf_counter()
-        paths, actions[t], logp[t], values[t] = learner.act(obs)
+        holding = held.durations > 0
+        if holding.any():
+            paths, action, likelihood, prediction = learner.act(obs, held_actions=np.where(holding, held.actions, -1))
+        else:
+            paths, action, likelihood, prediction = learner.act(obs)
         _sync(learner)
         modeled = perf_counter()
         result = env.step(paths)
-        timings["step_seconds"] += perf_counter() - modeled
-        timings["observe_seconds"] += observed - start
-        timings["model_seconds"] += modeled - observed
-        scored, keep, fatal, end = metrics.record(result, reward, active)
-        valid[t] = torch.from_numpy(keep)
-        boundaries[t] = torch.from_numpy(end)
-        rewards[t] = torch.as_tensor(scored)
+        stepped = perf_counter()
+        tick_reward, keep, fatal, end = metrics.record(result, reward, active)
+        warm_fraction = 1. - int(keep.sum()) / width
+        for key, elapsed in (("observe_seconds", observed - start), ("model_seconds", modeled - observed),
+                             ("step_seconds", stepped - modeled)):
+            timings[key] += elapsed
+            timings["warmup_" + key] += warm_fraction * elapsed
 
-        # Compact the large observation fields in chronological order while collecting.
-        # Only the small scalar buffers need a mask after the backward GAE pass.
-        kept = int(keep.sum())
-        stop = count + kept
-        for name, array in obs.items():
-            if t == 0:
-                obs_buffer[name] = np.empty((horizon * width, *array.shape[1:]), dtype=array.dtype)
-            obs_buffer[name][count:stop] = array if kept == width else array[keep]
-        count = stop
-        if t:
-            continuing = valid[t - 1] & ~boundaries[t - 1]
-            next_values[t - 1, continuing] = values[t, continuing]
+        # A completed nonterminal choice bootstraps at its next decision's input.
+        if len(bootstrap):
+            prior = cursor[bootstrap] - 1
+            next_values[prior, bootstrap] = prediction[bootstrap]
+            boundaries[prior, bootstrap] |= ~keep[bootstrap]
+
+        held.begin(obs, action, likelihood, prediction, np.flatnonzero(keep & ~holding))
+        live = np.flatnonzero(keep)
+        held.rewards[live] += reward.discount ** held.durations[live] * tick_reward[live]
+        held.durations[live] += 1
+        # Warmup normally follows an explicit reset. A warm transition interrupting
+        # a live choice also cuts its trace, valuing the last live endpoint.
+        interrupted = holding & ~keep
+        finished = (keep & (end | (held.durations == hold_ticks))) | interrupted
+        slots = np.flatnonzero(finished)
+        row = cursor[slots]
+        stop = count + len(slots)
+        if len(slots):
+            if not obs_buffer:
+                obs_buffer = {k: np.empty((capacity, *a.shape[1:]), a.dtype) for k, a in obs.items()}
+            if stop > capacity:
+                capacity = min(horizon * width, max(stop, 2 * capacity))
+                for a in obs_buffer.values():
+                    a.resize((capacity, *a.shape[1:]), refcheck=False)
+            for k, a in held.obs.items():
+                obs_buffer[k][count:stop] = a if len(slots) == width else a[slots]
+            for dest, source in ((actions, held.actions), (logp, held.logp), (values, held.values),
+                                 (rewards, held.rewards), (durations, held.durations)):
+                dest[row, slots] = source[slots]
+            boundaries[row, slots] = (end | interrupted)[slots]
+            order[count:stop] = row * width + slots
+            count = stop
 
         truncated = keep & result.done & ~fatal
         if truncated.any():
             start = perf_counter()
             endpoint = env.terminal_observation(result)
             timings["observe_seconds"] += perf_counter() - start
-            endpoints.add(endpoint, truncated[result.done], t * width + np.flatnonzero(truncated))
+            cut = np.flatnonzero(truncated)
+            endpoints.add(endpoint, truncated[result.done], cursor[cut] * width + cut)
+        if interrupted.any():
+            cut = np.flatnonzero(interrupted)
+            next_values[cursor[cut], cut] = prediction[cut]
         reset = np.flatnonzero(fatal & ~result.done)
         if len(reset):
             start = perf_counter()
             env.reset(slots=reset)
             timings["step_seconds"] += perf_counter() - start
+        bootstrap = np.flatnonzero(finished & keep & ~end)
+        cursor[slots] += 1
+        held.durations[slots] = 0
 
-    continuing = np.flatnonzero(keep & ~end)
-    if len(continuing):
+    if len(bootstrap):
         start = perf_counter()
         final = env.observe()
         timings["observe_seconds"] += perf_counter() - start
-        endpoints.add(final, continuing, (horizon - 1) * width + continuing)
+        endpoints.add(final, bootstrap, (cursor[bootstrap] - 1) * width + bootstrap)
     endpoints.flush()
-    adv, returns = advantages(rewards, values, next_values, boundaries, valid,
-                              reward.discount, learner.config.gae_lambda)
-    samples = dict(obs={name: torch.from_numpy(array[:count]) for name, array in obs_buffer.items()},
-                   actions=actions[valid], logp=logp[valid], values=values[valid],
-                   advantages=adv[valid], returns=returns[valid])
-    return samples, dict(**metrics.summary(), vector_steps=int(horizon), **timings)
+    tracker.pending = held if held.durations.any() else None
+    rows = slice(0, int(cursor.max()))
+    length = torch.from_numpy(durations[rows])
+    adv, returns = advantages(torch.from_numpy(rewards[rows]), torch.from_numpy(values[rows]), next_values[rows],
+                              torch.from_numpy(boundaries[rows]), length > 0, reward.discount,
+                              learner.config.gae_lambda, durations=length if hold_ticks > 1 else None)
+    index = order[:count]
+    if not obs_buffer:
+        obs_buffer = {k: np.empty((0, *a.shape[1:]), a.dtype) for k, a in obs.items()}
+    samples = dict(obs={k: torch.from_numpy(a[:count]) for k, a in obs_buffer.items()},
+                   actions=torch.from_numpy(actions.ravel()[index]), logp=torch.from_numpy(logp.ravel()[index]),
+                   rewards=torch.from_numpy(rewards.ravel()[index]), done=torch.from_numpy(boundaries.ravel()[index]),
+                   values=torch.from_numpy(values.ravel()[index]), durations=length.flatten()[index],
+                   advantages=adv.flatten()[index], returns=returns.flatten()[index])
+    return samples, dict(**metrics.summary(), vector_steps=int(horizon), decision_count=count, **timings)
 
 
 @torch.no_grad()
@@ -237,4 +361,4 @@ def evaluate(env, learner, starts, reward):
             steps += 1
             if active.any():
                 obs = env.observe()
-    return dict(**metrics.summary(), vector_steps=steps, fixed_start_count=len(starts))
+    return dict(**metrics.summary(), vector_steps=steps, executed_slot_ticks=steps * width, fixed_start_count=len(starts))

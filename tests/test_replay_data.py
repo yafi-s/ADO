@@ -131,6 +131,154 @@ class ReplayDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "array of integers"):
             bank.gather([0.1], [0])
 
+    def test_world_light_truth_and_listing_survive_mixed_gather(self):
+        old = Scenario.load(self.write("old.npz", scenario_arrays(lights=1)))
+        self.assertIs(old.light_seen, old.light_state)
+        readable = scenario_arrays(lights=1)
+        readable["light_seen"] = readable["light_state"].copy()
+        Scenario.load(self.write("readable.npz", readable))
+
+        rows = scenario_arrays(lights=2)
+        rows["meta"] = np.array(json.dumps(dict(json.loads(rows["meta"].item()), scope_lights="world")))
+        rows["light_state"][:] = [1, 3]
+        rows["light_seen"] = np.zeros_like(rows["light_state"])
+        rows["light_seen"][1] = [0, 2]
+        world = Scenario.load(self.write("world.npz", rows))
+        bank = ScenarioBank([old, world])
+        frame = bank.gather([1, 0, 1], [1, 0, 0])
+        np.testing.assert_array_equal(frame.light_state, [[1, 3], [2, 0], [1, 3]])
+        np.testing.assert_array_equal(frame.light_seen, [[0, 2], [2, 0], [0, 0]])
+        self.assertFalse(world.light_seen.flags.writeable)
+
+    def test_light_seen_rejects_invalid_types_codes_and_readable_mismatches(self):
+        rows = scenario_arrays()
+        for seen, message in (
+            (np.zeros((7, 1), np.uint8), "dtype"),
+            (np.zeros((7, 2), np.int8), "shape"),
+            (np.full((7, 1), -1, np.int8), "codes"),
+            (np.full((7, 1), 4, np.int8), "codes"),
+            (np.ones((7, 1), np.int8), "readable"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, "light_seen.*" + message):
+                Scenario.load(self.write("invalid-seen.npz", dict(rows, light_seen=seen)))
+        rows["meta"] = np.array(json.dumps(dict(json.loads(rows["meta"].item()), scope_lights="world")))
+        rows["light_state"][3] = 0
+        rows["lights"][3, 0, 1] = np.nan
+        with self.assertRaisesRegex(ValueError, "lights must be finite"):
+            Scenario.load(self.write("missing-seen-position.npz", dict(rows, light_seen=np.ones((7, 1), np.int8))))
+
+    def test_held_red_with_unknown_world_phase_is_listed_and_scores_an_unknown_crossing(self):
+        from ado.brain.replay.observation import ObservationBuilder
+        from ado.brain.replay.routes import RouteGeometry
+        from ado.brain.replay.scoring import ReplayScorer
+
+        rows = scenario_arrays(ticks=2, actors=0, lights=1)
+        rows["meta"] = np.array(json.dumps(dict(json.loads(rows["meta"].item()), scope_lights="world")))
+        rows["light_state"][:, 0] = [1, 0]
+        rows["light_seen"] = np.ones((2, 1), np.int8)
+        rows["lights"][:] = [10., 0.]
+        rows["route_signals"] = np.array([[10., 10., 0.]], np.float32)
+        rows["route_xy"] = np.array([[0., 0.], [100., 0.]], np.float32)
+        rows["ego_half"][:] = [1., .5]
+        rows["ego_offset"][:] = 0.
+        rows["ego"][:] = [[11., 0., 0., 5., 0.], [12., 0., 0., 5., 0.]]
+        rows["station"][:] = [11., 12.]
+        row = Scenario.load(self.write("held-stop.npz", rows))
+        bank = ScenarioBank([row])
+        raster = MapPack.load(self.write("map.npz", map_arrays()))
+        previous, current = bank.gather([0], [0]), bank.gather([0], [1])
+        obs = ObservationBuilder(bank, raster).pack([0], [1], current.ego, current.station, current)
+        self.assertEqual(obs["control_mask"].sum(), 1)
+        np.testing.assert_array_equal(obs["controls"][0, 0, 2:5], [1., 0., 0.])
+        scorer = ReplayScorer(bank, raster, [RouteGeometry(row.route_xy)], 1)
+        scorer.reset([0], [0], [0], previous.ego, previous.station, previous)
+        terms = scorer.step([0], [1], previous.ego, current.ego, previous.station,
+                            current.station, previous, current)
+        self.assertEqual(terms["unknown_light_crossings"].item(), 1)
+        self.assertEqual(terms["red_lights"].item(), 0)
+
+    def test_physical_boxes_use_closed_euclidean_clearance_and_offsets(self):
+        rows = scenario_arrays(ticks=12, actors=2)
+        rows["actor_kind"][:, 1] = 0
+        rows["actors"][:, 1] = np.nan
+        rows["ego"][:] = [100., 7., 0., 2., 0.]
+        rows["ego_half"][:] = [1., .5]
+        rows["ego_offset"][:] = [1., .5]
+        # Ego centre (101, 7.5). Face-to-point, corner-to-point, penetrating,
+        # crossed rectangles with no corner inside, and a rotated offset box.
+        rows["actors"][:, 0] = 0.
+        a = rows["actors"][:, 0]
+        a[0, :2] = [102.15, 7.5]
+        a[1, :2] = [np.nextafter(a[0, 0], np.float32(np.inf)), 7.5]
+        a[2, :2] = [102.09, 8.12]   # 3:4:5 triangle, 15 cm diagonal
+        a[3, :2] = [102.12, 8.12]   # each axis < 15 cm, Euclidean gap > 15 cm
+        a[4, :2] = [101., 7.5]
+        a[5, :3] = [101., 7.5, 90.]
+        a[5, 5:7] = [3., .05]
+        a[6, :3] = [104., 5.5, 90.]
+        a[6, 5:9] = [.25, .9, 2., 1.]  # centre (103, 7.5), left face 102.1
+        a[7] = a[6]
+        a[7, 0] += .1
+        rows["actor_kind"][6:8, 0] = 4
+        a[8, :2] = [102.3, 7.5]
+        a[8, 5:7] = .1
+        rows["actor_kind"][8, 0] = 2  # physical extent, before pedestrian planner expansion
+        a[9, :2] = [101., 7.5]
+        rows["actor_kind"][9, 0] = 0
+        # Ego offset rotates 90 degrees: centre (99.5, 8), top face at y=9.
+        rows["ego"][10:, 2] = 90.
+        a[10:, :2] = [[99.5, 9.14], [99.5, 9.16]]
+        scenario = Scenario.load(self.write("clearance.npz", rows))
+        np.testing.assert_array_equal(scenario.valid_starts(0), [1, 3, 7, 8, 9, 11])
+        self.assertTrue(scenario.tick_ok.all())
+
+    def test_rotated_corner_to_edge_clearance(self):
+        rows = scenario_arrays(ticks=3, actors=1)
+        rows["ego"][:] = 0
+        rows["ego_half"][:] = [2., .5]
+        rows["ego_offset"][:] = 0.
+        rows["ego"][:, 2] = 37.
+        a = rows["actors"][:, 0]
+        a[:] = 0.
+        a[:, 2] = 82.
+        a[:, 5:7] = [.5, .5]
+        # A square at 45 degrees to the ego has a single closest corner
+        # above the long side. All ego corners are farther from the square.
+        normal = np.array([-np.sin(np.deg2rad(37.)), np.cos(np.deg2rad(37.))])
+        a[:, :2] = (.5 + np.sqrt(.5) + np.array([.14, .15, .16]))[:, None] * normal
+        scenario = Scenario.load(self.write("rotated.npz", rows))
+        np.testing.assert_array_equal(scenario.valid_starts(0), [2])
+
+    def test_pinned_spells_include_the_first_and_last_frame(self):
+        rows = scenario_arrays(ticks=48, actors=0)
+        rows["ego"][:, 3:] = [.049, 0.]
+        rows["controls"][:, 1] = .3
+        rows["controls"][10, 2] = .01        # [0,10) qualifies
+        rows["ego"][20, 3] = .05             # [11,20) lasts only nine frames
+        rows["controls"][31, 1] = .299       # [21,31) qualifies
+        rows["ego"][36, 3:] = [.04, .04]    # two-dimensional speed breaks [32,36)
+        scenario = Scenario.load(self.write("pinned.npz", rows))
+        np.testing.assert_array_equal(scenario.valid_starts(0), [*range(10, 21), *range(31, 37)])
+        self.assertTrue(scenario.tick_ok.all())
+
+    def test_release_ticks_require_safe_warmup_but_allow_scored_interactions(self):
+        rows = scenario_arrays(ticks=15, actors=1)
+        rows["tick_ok"][8] = False
+        rows["actors"][4, 0, :2] = rows["ego"][4, :2]
+        scenario = Scenario.load(self.write("warmup.npz", rows))
+        for horizon in range(5):
+            for warmup in range(5):
+                expected = [k for k in range(warmup, len(scenario) - horizon)
+                            if 8 not in range(k - warmup, k + horizon + 1)
+                            and 4 not in range(k - warmup, k + 1)]
+                np.testing.assert_array_equal(scenario.valid_starts(horizon, warmup), expected)
+        self.assertIn(3, scenario.valid_starts(episode_ticks=2, warmup_ticks=2))
+        self.assertNotIn(5, scenario.valid_starts(2, 2))
+        self.assertIs(scenario.valid_starts(2, 2), scenario.valid_starts(2, 2))
+        self.assertFalse(scenario.start_ok.flags.writeable)
+        with self.assertRaisesRegex(ValueError, "warmup_ticks"):
+            scenario.valid_starts(1, -1)
+
     def test_seed_split_is_frozen(self):
         self.assertEqual([seed_split(seed) for seed in range(1, 15)], ["eval"] * 12 + ["train"] * 2)
         for value in (True, 1.5):

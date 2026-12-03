@@ -5,6 +5,7 @@ from importlib import import_module
 _MODULES = {
     "MapPack": "data", "Scenario": "data", "ScenarioBank": "data",
     "BatchedFollower": "dynamics", "ResponseModel": "dynamics", "TableResponse": "dynamics",
+    "FittedResponse": "dynamics", "load_response": "dynamics",
     "ReplayEnv": "env", "StartPool": "env", "StepResult": "env", "combine_reward": "scoring",
 }
 __all__ = tuple(_MODULES)

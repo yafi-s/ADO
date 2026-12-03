@@ -27,7 +27,7 @@ class ReplayTrainingTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.bank = self.root / "bank"
-        _, self.map = write_synthetic(self.bank, seeds=(1, 13, 14, 15), ticks=45)
+        _, self.map = write_synthetic(self.bank, seeds=(1, 13, 14, 15), ticks=65)
         self.starts = self.root / "starts.json"
         self.starts.write_text(json.dumps([dict(scenario="synthetic-014.npz", tick=23),
                                           dict(scenario=2, tick=30), dict(scenario=3, tick=25)]))
@@ -87,7 +87,7 @@ class ReplayTrainingTests(unittest.TestCase):
 
         flags = ["--bank", str(self.bank), "--map", str(self.map), "--eval-starts", str(self.starts),
                  "--init", str(initial), "--envs", "3", "--eval-batch", "2", "--horizon", "3",
-                 "--episode-ticks", "5", "--eval-every", "2", "--epochs", "2", "--minibatch", "4",
+                 "--episode-ticks", "5", "--warmup-ticks", "2", "--eval-every", "2", "--epochs", "2", "--minibatch", "4",
                  "--supervised", str(logged), "--supervised-coef", ".05", "--threads", "1",
                  "--train-seeds", "13:13", "--eval-seeds", "14:15"]
         full, split = self.root / "full", self.root / "split"
@@ -119,16 +119,82 @@ class ReplayTrainingTests(unittest.TestCase):
 
         for file in ("best.onnx", "last.onnx", "baseline.json"):
             self.assertEqual((full / file).read_bytes(), (split / file).read_bytes())
-        time_fields = {"observe_seconds", "step_seconds", "model_seconds", "learn_seconds", "train_seconds",
-                       "evaluation_seconds", "env_ticks_per_second", "physical_env_ticks_per_second"}
         def learning_rows(path):
             rows = [json.loads(line) for line in (path / "metrics.jsonl").read_text().splitlines()]
-            return [{k: v for k, v in row.items() if k not in time_fields} for row in rows]
+            return [{k: v for k, v in row.items() if not k.endswith(("_seconds", "_per_second"))
+                     or k in ("offroad_seconds", "oncoming_seconds")} for row in rows]
         rows = learning_rows(split)
         self.assertEqual(rows, learning_rows(full))
         self.assertEqual([r["iteration"] for r in rows], [1, 2, 3, 4, 5])
         self.assertEqual([r["iteration"] for r in rows if "evaluation" in r], [2, 4])
         self.assertIsNone(rows[0]["mean_episode_return"])
+
+    def small_run(self):
+        self.addCleanup(train.restore_rng, train.capture_rng("cpu"), "cpu")
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        self.addCleanup(torch.use_deterministic_algorithms, torch.are_deterministic_algorithms_enabled())
+        torch.manual_seed(6)
+        brain = Brain(dim=8, heads=2, layers=1, decoder_layers=1)
+        initial = self.root / "small.pt"
+        torch.save(dict(state=brain.state_dict(), config=brain.config, pass_v2=True), initial)
+        return ["--bank", str(self.bank), "--map", str(self.map), "--eval-starts", str(self.starts),
+                "--init", str(initial), "--envs", "1", "--eval-batch", "1", "--episode-ticks", "5",
+                "--horizon", "2", "--epochs", "1", "--minibatch", "2", "--threads", "1", "--no-export"]
+
+    def test_named_responses_and_parameter_file_with_default_warmup(self):
+        flags = self.small_run()
+        self.starts.write_text('[{"scenario":"synthetic-014.npz","tick":42}]')
+        config = {"version": 1, "braking_per_unit_mps2": 4.5}
+        path = self.root / "response.json"
+        path.write_text(json.dumps(config))
+        for label, choice, expected in (("default", [], "ado-ego-response-1"),
+                                        ("baseline", ["--response", "follower-table"], "follower-table"),
+                                        ("file", ["--response", str(path)], config)):
+            with self.subTest(choice=label):
+                out = self.root / label
+                train.main([*flags, *choice, "--out", str(out), "--iters", "1"])
+                saved = torch.load(out / "last.pt", weights_only=True)
+                settings, row, evaluation = saved["settings"], saved["row"], saved["baseline"]
+                self.assertEqual(settings["response"], expected)
+                self.assertEqual((settings["warmup_ticks"], settings["hold_ticks"]), (20, 1))
+                self.assertEqual((row["physical_ticks"], row["warmup_ticks"], row["valid_ticks"]), (2, 2, 0))
+                self.assertEqual((row["decision_count"], row["driving_hours"], row["env_ticks_per_second"]), (0, 0, 0))
+                self.assertGreater(row["physical_env_ticks_per_second"], 0)
+                self.assertIsNone(row["policy_loss"])
+                self.assertEqual(evaluation["warmup_ticks"], 20)
+                self.assertEqual(evaluation["physical_ticks"] - evaluation["valid_ticks"], 20)
+
+    def test_resume_mid_warmup_and_mid_choice(self):
+        flags = self.small_run() + ["--warmup-ticks", "3", "--hold-ticks", "4"]
+        # Keep this short episode free of early contact or light terminations.
+        # The third action reaches release, and the next four make one decision.
+        for path in self.bank.glob("synthetic-*.npz"):
+            with np.load(path) as data:
+                arrays = dict(data)
+            arrays["actor_kind"].fill(0)
+            arrays["route_signals"] = arrays["route_signals"][:0]
+            np.savez_compressed(path, **arrays)
+        full, split = self.root / "whole", self.root / "resumed"
+        train.main([*flags, "--out", str(full), "--iters", "4"])
+        train.main([*flags, "--out", str(split), "--iters", "1"])
+        train.main([*flags, "--out", str(split), "--iters", "2", "--resume"])
+        second = torch.load(split / "last.pt", weights_only=True)
+        self.assertEqual((second["row"]["valid_ticks"], second["row"]["decision_count"]), (1, 0))
+        train.main([*flags, "--out", str(split), "--iters", "4", "--resume"])
+        rows = [json.loads(line) for line in (split / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([r["valid_ticks"] for r in rows], [0, 1, 2, 2])
+        self.assertEqual([r["decision_count"] for r in rows], [0, 0, 0, 2])
+        self.assertEqual([r["episodes"] for r in rows], [0, 0, 0, 1])
+        for row in rows:
+            self.assertAlmostEqual(row["env_ticks_per_second"] * row["train_seconds"], row["valid_ticks"])
+            self.assertAlmostEqual(row["physical_env_ticks_per_second"] * row["train_seconds"], 2)
+        last = [torch.load(out / "last.pt", weights_only=True) for out in (full, split)]
+        for field in ("state", "value", "optimizer", "tracker", "replay", "rng"):
+            self.assert_tree_equal(last[0][field], last[1][field])
+        for change in (["--warmup-ticks", "2"], ["--hold-ticks", "1"], ["--response", "follower-table"]):
+            changed = train.parser().parse_args([*flags, *change, "--out", str(split), "--iters", "4", "--resume"])
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "settings differ"):
+                train.run(changed)
 
     def test_selection_uses_progress_floor_and_combined_event_rate(self):
         base = dict(valid_ticks=10, progress_m=100., contacts_per_hour=3., red_lights_per_hour=1.,

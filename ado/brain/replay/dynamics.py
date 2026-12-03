@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, fields
 import json
+from os import PathLike
 from pathlib import Path
 from typing import Protocol
 
@@ -9,6 +10,7 @@ import numpy as np
 
 from .. import scene
 from ..sim import Follower
+from .fitted_response import FITTED_RESPONSE_NAME, FittedResponse, seed_actuator_steer
 
 
 def _positive_dt(dt):
@@ -146,10 +148,13 @@ class TableResponse:
 
     @classmethod
     def from_json(cls, path):
-        config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        return cls._from_config(json.loads(Path(path).read_text(encoding="utf-8-sig")))
+
+    @classmethod
+    def _from_config(cls, config):
         if not isinstance(config, dict) or type(config.get("version")) is not int or config["version"] != 1:
             raise ValueError("expected a response parameter object with integer version 1")
-        del config["version"]
+        config = {name: value for name, value in config.items() if name != "version"}
         allowed = {field.name for field in fields(cls)}
         if not config:
             raise ValueError("expected at least one fitted response parameter")
@@ -157,6 +162,8 @@ class TableResponse:
         if unknown:
             raise ValueError(f"unknown response parameters: {sorted(unknown)}")
         return cls(**config)
+
+    seed_steer = staticmethod(seed_actuator_steer)
 
     def initial_state(self, size):
         """Effective steer, throttle and brake at the start of the next interval."""
@@ -204,3 +211,19 @@ class TableResponse:
         return np.column_stack((ego[:, 0] + chord * np.cos(mid_heading), ego[:, 1] + chord * np.sin(mid_heading),
                                 ego[:, 2] + np.rad2deg(turn), end_speed * np.cos(end_heading),
                                 end_speed * np.sin(end_heading))), next_state
+
+
+def load_response(spec=None) -> ResponseModel:
+    """Resolve the packaged fit, the follower baseline, a JSON path or a response object."""
+    if spec is None or (isinstance(spec, str) and spec == FITTED_RESPONSE_NAME):
+        return FittedResponse()
+    if isinstance(spec, str) and spec == "follower-table":
+        return TableResponse()
+    if isinstance(spec, (str, PathLike)):
+        config = json.loads(Path(spec).read_text(encoding="utf-8-sig"))
+        if isinstance(config, dict) and "model" in config:
+            return FittedResponse(config)
+        return TableResponse._from_config(config)
+    if callable(getattr(spec, "initial_state", None)) and callable(getattr(spec, "step", None)):
+        return spec
+    raise TypeError("response must be a model name, JSON path, or response object")

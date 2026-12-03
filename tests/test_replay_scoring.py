@@ -55,13 +55,13 @@ class Drive:
     def _batch(self, ego):
         return np.broadcast_to(ego, (len(self.ids), 5)).astype(float)
 
-    def step(self, ego, station=0.):
+    def step(self, ego, station=0., **options):
         new_ego = self._batch(ego)
         new_station = np.broadcast_to(station, self.ids.shape).astype(float)
         prev = self.bank.gather(self.ids, self.ids + self.tick)
         self.tick += 1
         new = self.bank.gather(self.ids, self.ids + self.tick)
-        terms = self.scorer.step(self.ids, self.ids + self.tick, self.ego, new_ego, self.station, new_station, prev, new)
+        terms = self.scorer.step(self.ids, self.ids + self.tick, self.ego, new_ego, self.station, new_station, prev, new, **options)
         self.ego, self.station = new_ego, new_station
         return terms
 

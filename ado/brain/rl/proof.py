@@ -21,6 +21,9 @@ from .rollout import TrackReturns, collect, evaluate
 HORIZON = 14
 UPDATES = 16
 SEED = 73
+REPLAY_WARMUP_TICKS = 0
+HOLD_TICKS = 1
+RESPONSE = "follower-table"
 
 
 def _pair(capture):
@@ -31,7 +34,8 @@ def _pair(capture):
     ids = np.full((ticks, 1), -1, np.int32)
     open_road = replace(capture, actors=actors, actor_kind=kinds, actor_id=ids,
                         route_signals=capture.route_signals[:0], lights=capture.lights[:, :0],
-                        light_state=capture.light_state[:, :0], light_id=capture.light_id[:, :0])
+                        light_state=capture.light_state[:, :0], light_id=capture.light_id[:, :0],
+                        light_seen=capture.light_seen[:, :0])
     actors = actors.copy()
     origin = capture.ego[20, :2]
     yaw = np.deg2rad(capture.ego[20, 2])
@@ -92,11 +96,13 @@ def run():
     with TemporaryDirectory(dir=scratch, prefix="ppo-proof-") as tmp:
         # Both seed sets belong to the training split. Seeds 15/16 are held out
         # from initialization and PPO, leaving the replay evaluation split untouched.
-        paths, map_path = write_synthetic(tmp, seeds=(13, 14, 15, 16), ticks=48)
+        paths, map_path = write_synthetic(tmp, seeds=(13, 14, 15, 16), ticks=48, response=RESPONSE)
         bank = ScenarioBank(row for p in paths for row in _pair(Scenario.load(p)))
         town = MapPack.load(map_path)
         train_pairs = [(i, t) for i in range(4) for t in range(25, 29)]
-        train = ReplayEnv(bank, town, len(train_pairs), episode_ticks=HORIZON)
+        # The original release ticks precede any legal 20-tick prefix in this fixture.
+        replay = dict(episode_ticks=HORIZON, warmup_ticks=REPLAY_WARMUP_TICKS, response=RESPONSE, split="train")
+        train = ReplayEnv(bank, town, len(train_pairs), **replay)
         brain = _initial_planner(train, train_pairs)
         learner = Learner(brain, PPOConfig(scope="score", lr=.006, value_coef=.001,
                                           epochs=3, minibatch=64, gae_lambda=.95,
@@ -104,7 +110,7 @@ def run():
         reward = replace(RewardConfig.load(), episode_ticks=HORIZON)
         eval_pairs = {kind: [(i, t) for i in indices for t in range(25, 29)]
                       for kind, indices in (("open", (4, 6)), ("parked", (5, 7)))}
-        test = ReplayEnv(bank, town, len(eval_pairs["open"]), episode_ticks=HORIZON, split="train")
+        test = ReplayEnv(bank, town, len(eval_pairs["open"]), **replay)
 
         def measure():
             rows = {}
@@ -116,17 +122,22 @@ def run():
         before = measure()
         train.reset(train_pairs)
         tracker = TrackReturns(train.batch_size)
+        train_transitions = train_choices = 0
         for _ in range(UPDATES):
-            samples, _ = collect(train, learner, HORIZON, reward, tracker=tracker)
+            samples, rollout = collect(train, learner, HORIZON, reward, tracker=tracker, hold_ticks=HOLD_TICKS)
             learner.update(samples)
+            train_transitions += rollout["valid_ticks"]
+            train_choices += rollout["decision_count"]
         after = measure()
-    ratio = after["open"]["progress_m"] / before["open"]["progress_m"]
-    passed = (before["open"]["progress_m"] > 0 and before["parked"]["vehicle_contacts"] >= 4
+    open_progress = before["open"]["progress_m"]
+    ratio = after["open"]["progress_m"] / open_progress if open_progress > 0 else None
+    passed = (ratio is not None and before["parked"]["vehicle_contacts"] >= 4
               and after["parked"]["contacts"] <= .25 * before["parked"]["contacts"]
               and after["open"]["contacts"] == 0
               and .90 <= ratio <= 1.10)
     return dict(seed=SEED, split="train", train_seeds=[13, 14], eval_seeds=[15, 16], start_ticks=[25, 26, 27, 28],
-                episode_ticks=HORIZON, ppo_updates=UPDATES, train_transitions=UPDATES * HORIZON * len(train_pairs),
+                episode_ticks=HORIZON, replay_warmup_ticks=REPLAY_WARMUP_TICKS, hold_ticks=HOLD_TICKS,
+                response=RESPONSE, ppo_updates=UPDATES, train_transitions=train_transitions, train_choices=train_choices,
                 before=before, after=after, open_progress_ratio=ratio,
                 elapsed_seconds=round(perf_counter() - started, 2), passed=bool(passed))
 

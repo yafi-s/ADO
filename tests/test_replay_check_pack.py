@@ -12,7 +12,7 @@ import numpy as np
 
 from ado.brain import scene
 from ado.brain.replay import check_pack
-from ado.brain.replay.data import Scenario
+from ado.brain.replay.data import MapPack, Scenario
 from ado.brain.replay.observation import ObservationBuilder
 from ado.brain.replay.synthetic import write_synthetic
 
@@ -20,7 +20,7 @@ from ado.brain.replay.synthetic import write_synthetic
 class CheckReplayPack(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        scratch = Path(__file__).resolve().parents[1] / ".local" / "replay-core"
+        scratch = Path(__file__).resolve().parents[1] / ".local" / "replay-round2"
         scratch.mkdir(parents=True, exist_ok=True)
         directory = tempfile.TemporaryDirectory(dir=scratch)
         cls.addClassCleanup(directory.cleanup)
@@ -44,6 +44,29 @@ class CheckReplayPack(unittest.TestCase):
         for name in scene.ARRAYS:
             self.assertEqual(output.count(f"{name} max_abs="), 2, output)
         self.assertEqual(output.count("max_abs=0 exact"), 6, output)
+
+    def test_scalar_reference_obeys_world_listing_and_keeps_all_valid_poses(self):
+        row = self.scenario
+        lights = np.repeat(row.ego[:, None, :2], 2, axis=1)
+        lights[:, 0, 0] += 5.
+        lights[:, 1, 0] += 10.
+        truth = np.broadcast_to(np.array([[1, 3]], np.int8), lights.shape[:2])
+        seen = np.broadcast_to(np.array([[0, 2]], np.int8), lights.shape[:2])
+        # A close box rules out every release, but the original capture still
+        # supplies both the visible and hidden heads at every valid pose.
+        actors = np.zeros((len(row), 1, 9), np.float32)
+        actors[:, 0, :3] = row.ego[:, :3]
+        actors[:, 0, 5:7] = row.ego_half
+        actors[:, 0, 7:9] = row.ego_offset
+        scenario = replace(row, meta=dict(row.meta, scope_lights="world"),
+                           actors=actors, actor_kind=np.ones((len(row), 1), np.int8),
+                           actor_id=np.zeros((len(row), 1), np.int32), lights=lights,
+                           light_id=np.zeros_like(truth, dtype=np.int32), light_state=truth, light_seen=seen)
+        self.assertFalse(scenario.start_ok.any())
+        reports = check_pack.check_pack(scenario, MapPack.load(self.args[1]), every=17, variant="both")
+        for report in reports.values():
+            self.assertTrue(report.passed)
+            self.assertEqual(report.compared, (scenario.tick_ok.sum() + 16) // 17)
 
     def test_mismatch_fails_single_variant(self):
         real_pack = ObservationBuilder.pack

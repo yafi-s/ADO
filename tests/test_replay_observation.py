@@ -1,5 +1,6 @@
 """Batched replay observations against the scalar driving path, using synthetic captures."""
 
+from dataclasses import replace
 from pathlib import Path
 import unittest
 
@@ -107,6 +108,26 @@ class ReplayObservation(unittest.TestCase):
             for values in actual.values():
                 np.testing.assert_array_equal(values[0], values[5])
 
+    def test_sparse_index_includes_rotated_corners_and_rejects_crossings_without_vertices(self):
+        # The long piece crosses the visible window, but all its vertices lie outside.
+        cross = np.repeat([[-150., 0.], [150., 0.]], scene.LANE_POINTS // 2, axis=0)
+        edge = np.repeat([[80., 40.]], scene.LANE_POINTS, axis=0)
+        behind = np.repeat([[-20., -40.]], scene.LANE_POINTS, axis=0)
+        remote = np.broadcast_to([1800., 500.], (140, scene.LANE_POINTS, 2))
+        pieces = np.concatenate(([cross, edge, behind], remote))
+        pack = map_pack(pieces)
+        route = [[-500., 0.], [2500., 0.]]
+        s = scenario(route, [0., 0.], "world", [], [])
+        bank = ScenarioBank([s])
+        egos = np.array([[0., 0., 0., 0., 0.], [0., 0., 135., 0., 0.],
+                         [1800., -500., 45., 0., 0.], [900., 900., -93., 0., 0.]])
+        for v2 in (False, True):
+            builder = ObservationBuilder(bank, pack, pass_v2=v2)
+            result = self.compare(builder, np.zeros(4, int), np.zeros(4, int), egos,
+                                  egos[:, 0] + 500., pack.pieces_v2 if v2 else pack.pieces_v1)
+            self.assertEqual(result["lane_mask"][0].sum(), 2)
+            self.assertEqual(result["lane_mask"][-1].sum(), 0)
+
     def test_world_reach_at_simulated_origin_perceived_scope_and_exact_boundaries(self):
         line = [[0, 0], [100, 0]]
         actors = [[1, 0, 52, 0, 0, 0, 2, 1, 0, 0],
@@ -124,6 +145,23 @@ class ReplayObservation(unittest.TestCase):
         np.testing.assert_array_equal(result["agent_mask"].sum(axis=1)[:2], [2, 4])
         np.testing.assert_array_equal(result["controls"][0, :4, 6], [0, 1, 0, 0])
         np.testing.assert_array_equal(result["agents"][1, 0, 6:8], np.full(2, .8, np.float32))
+
+    def test_world_lights_list_only_the_held_colours_and_legacy_frames_use_recorded_state(self):
+        lights = [[1, 5, 0], [3, 10, 0], [2, 20, 0]]
+        row = scenario([[0, 0], [100, 0]], [0, 0], "world", [], lights)
+        seen = np.array([[0, 1, 3], [2, 0, 0], [0, 0, 0]], np.int8)
+        bank = ScenarioBank([replace(row, light_seen=seen)])
+        builder = ObservationBuilder(bank, map_pack(np.empty((0, 10, 2))))
+        ids, ticks = np.zeros(3, int), np.arange(3)
+        frame = bank.gather(ids, ticks)
+        result = builder.pack(ids, ticks, row.ego, row.station, frame)
+        np.testing.assert_array_equal(result["control_mask"].sum(axis=1), [2, 1, 0])
+        np.testing.assert_array_equal(result["controls"][0, :2, 0], [10., 20.])
+        np.testing.assert_array_equal(result["controls"][0, :2, 2:5], [[1, 0, 0], [0, 0, 1]])
+        np.testing.assert_array_equal(result["controls"][1, 0, 2:5], [0, 1, 0])
+        legacy = builder.pack(ids, ticks, row.ego, row.station, replace(frame, light_seen=None))
+        np.testing.assert_array_equal(legacy["control_mask"].sum(axis=1), [3, 3, 3])
+        np.testing.assert_array_equal(legacy["controls"][0, :3, 2:5], [[1, 0, 0], [0, 0, 1], [0, 1, 0]])
 
     def test_empty_input_slots_and_extend_short_route(self):
         s = scenario([[4, -3], [5, -4], [7, -6]], [-.4, 1.], "world", [], [])

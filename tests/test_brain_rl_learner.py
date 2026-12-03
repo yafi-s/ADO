@@ -67,6 +67,26 @@ class LearnerTests(unittest.TestCase):
         torch.testing.assert_close(values, learner.values(self.obs))
         self.assertFalse(values.requires_grad)
 
+    def test_held_candidates_read_current_paths_and_consume_rng_only_for_new_choices(self):
+        learner = self.learner(temperature=.7)
+        held = np.array([2, -1, 0, -1, 1, 0], np.int64)
+        new = torch.from_numpy(held < 0)
+        with torch.no_grad():
+            paths, logits = learner.brain(*(self.obs[k] for k in INPUTS))
+        logp = (logits / .7).log_softmax(-1)
+        torch.manual_seed(777)
+        expected = torch.from_numpy(held.copy())
+        expected[new] = torch.multinomial(logp[new].exp(), 1)[:, 0]
+        end_rng = torch.get_rng_state()
+        torch.manual_seed(777)
+        chosen, action, likelihood, _ = learner.act(self.obs, held_actions=held)
+        torch.testing.assert_close(end_rng, torch.get_rng_state())
+        torch.testing.assert_close(action, expected)
+        np.testing.assert_array_equal(chosen, paths[torch.arange(len(held)), expected].numpy())
+        torch.testing.assert_close(likelihood, logp[torch.arange(len(held)), expected])
+        learner.act(self.obs, held_actions=expected)
+        torch.testing.assert_close(end_rng, torch.get_rng_state())
+
     def test_scope_controls_trainable_parameters_and_rates(self):
         for scope in ("score", "decoder", "all"):
             learner = self.learner(scope=scope, epochs=1, supervised_coef=.1)

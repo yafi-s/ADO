@@ -49,17 +49,21 @@ class PPOConfig:
 
 
 @torch.no_grad()
-def advantages(rewards, values, next_values, boundaries, valid, gamma, gae_lambda):
-    """GAE on [time, slot]. next_values is zero for terminals and V(endpoint) for time limits."""
+def advantages(rewards, values, next_values, boundaries, valid, gamma, gae_lambda, durations=None):
+    """GAE on consecutive decisions per slot. Gamma is per tick and lambda is per decision."""
     if rewards.ndim != 2 or any(x.shape != rewards.shape for x in (values, next_values, boundaries, valid)):
         raise ValueError("GAE inputs must share [time, slot] dimensions")
     if not 0 <= gamma <= 1 or not 0 <= gae_lambda <= 1:
         raise ValueError("gamma and gae_lambda must be in [0, 1]")
-    delta = rewards + gamma * next_values - values
+    if durations is not None and (durations.shape != rewards.shape or (durations[valid] < 1).any()):
+        raise ValueError("each valid decision must have a positive tick duration")
+    discount = gamma if durations is None else gamma ** durations.to(rewards.dtype)
+    delta = rewards + discount * next_values - values
     adv = torch.zeros_like(delta)
     carry = delta.new_zeros(delta.shape[1])
     for t in reversed(range(len(delta))):
-        carry = delta[t] + gamma * gae_lambda * carry.masked_fill(boundaries[t], 0)
+        factor = discount if durations is None else discount[t]
+        carry = delta[t] + factor * gae_lambda * carry.masked_fill(boundaries[t], 0)
         carry = carry.masked_fill(~valid[t], 0)
         adv[t] = carry
     return adv, (values + adv).masked_fill(~valid, 0)
@@ -105,9 +109,18 @@ class Learner:
         return paths, F.log_softmax(logits / self.config.temperature, dim=-1), values
 
     @torch.no_grad()
-    def act(self, observation):
+    def act(self, observation, *, held_actions=None):
+        """Read today's paths for every slot. Negative held indices request a new draw."""
         paths, logp, values = self._evaluate(_inputs(observation, self.device))
-        actions = torch.multinomial(logp.exp(), 1)
+        if held_actions is None:
+            actions = torch.multinomial(logp.exp(), 1)
+        else:
+            # Identify new draws on the host to avoid synchronizing accelerator outputs.
+            new = torch.as_tensor(held_actions, device="cpu") < 0
+            actions = torch.as_tensor(held_actions, dtype=torch.long, device=self.device).clone()[:, None]
+            if new.any():
+                indices = new.nonzero().flatten().to(self.device)
+                actions[indices] = torch.multinomial(logp[indices].exp(), 1)
         rows = torch.arange(len(paths), device=self.device)
         chosen = paths[rows, actions[:, 0]]
         return chosen.cpu().numpy(), actions[:, 0].cpu(), logp.gather(1, actions)[:, 0].cpu(), values.cpu()

@@ -1,5 +1,6 @@
 """Batched replay boundaries, reward accounting and fixed-start evaluation."""
 from dataclasses import replace
+import io
 from types import SimpleNamespace
 import unittest
 
@@ -82,6 +83,52 @@ class Policy:
         return torch.from_numpy(obs["ego"][:, 0])
 
 
+class MovingPolicy(Policy):
+    """A fresh draw is unique to its tick and slot. Every waypoint also encodes the current state."""
+
+    config = SimpleNamespace(gae_lambda=.25)
+
+    def __init__(self):
+        super().__init__()
+        self.draws = []
+        self.paths = []
+
+    def act(self, obs, *, held_actions=None):
+        width = len(obs["ego"])
+        ids = np.full(width, -1) if held_actions is None else np.array(held_actions)
+        draw = np.flatnonzero(ids < 0)
+        ids[draw] = 10 * len(self.draws) + draw
+        self.draws.append(draw.tolist())
+        paths = np.tile(np.column_stack((ids, obs["ego"][:, 0]))[:, None, :], (1, 8, 1))
+        self.paths.append(paths[:, 0].tolist())
+        value = torch.from_numpy(obs["ego"][:, 0])
+        return paths, torch.from_numpy(ids), -torch.tensor(ids, dtype=torch.float32), value
+
+
+class FiveTickReplay:
+    batch_size = 1
+
+    def __init__(self):
+        self.tick = 0
+
+    def observe(self):
+        return {"ego": np.array([[10 + self.tick]], np.float32)}
+
+    def step(self, paths):
+        self.tick += 1
+        parts = {k: np.zeros(1, np.int32) for k in ("contacts", "red_lights", "offroad", "oncoming",
+                 "out_of_recording", *(f"{kind}_contacts" for kind in CONTACT_KINDS))}
+        parts["progress_m"] = np.ones(1, np.float32)
+        result = SimpleNamespace(done=np.array([self.tick == 5]), ego=np.zeros((1, 5)), terms=parts,
+                                 endpoint=self.observe())
+        if result.done[0]:
+            self.tick = 0
+        return result
+
+    def terminal_observation(self, result):
+        return result.endpoint
+
+
 @unittest.skipIf(torch is None, "requires torch")
 class RolloutTest(unittest.TestCase):
     def setUp(self):
@@ -118,6 +165,89 @@ class RolloutTest(unittest.TestCase):
         self.assertEqual(follow["episodes"], 3)
         self.assertAlmostEqual(follow["mean_episode_return"], (2.35 - 40 - 80) / 3)
 
+    def test_discounted_hold_and_short_truncation_use_one_lambda_per_choice(self):
+        env, policy = FiveTickReplay(), MovingPolicy()
+        samples, stats = collect(env, policy, 7, self.reward, hold_ticks=3)
+        self.assertEqual(policy.draws, [[0], [], [], [0], [], [0], []])
+        self.assertEqual([p[0] for p in policy.paths],
+                         [[0, 10], [0, 11], [0, 12], [30, 13], [30, 14], [50, 10], [50, 11]])
+        self.assertEqual(samples["obs"]["ego"][:, 0].tolist(), [10, 13])
+        self.assertEqual(samples["actions"].tolist(), [0, 30])
+        self.assertEqual(samples["logp"].tolist(), [0, -30])
+        self.assertEqual(samples["durations"].tolist(), [3, 2])
+        self.assertEqual(samples["rewards"].tolist(), [1 + .5 + .25, 1 + .5])
+        self.assertEqual(samples["done"].tolist(), [False, True])
+        # (1 + .5 + .25) + .125*13 - 10 = -6.625. The short truncation
+        # contributes (1 + .5) + .25*15 - 13 = -7.75 with trace coefficient .125*.25.
+        np.testing.assert_allclose(samples["advantages"], [-6.8671875, -7.75])
+        np.testing.assert_allclose(samples["returns"], [3.1328125, 5.25])
+        self.assertEqual((stats["decision_count"], stats["physical_ticks"], stats["valid_ticks"]), (2, 7, 7))
+        self.assertEqual((stats["episodes"], stats["mean_episode_return"], stats["reward_sum"]), (1, 5, 7))
+
+    def test_hold_longer_than_window_survives_weights_only_checkpoint(self):
+        env, policy, tracker = FiveTickReplay(), MovingPolicy(), TrackReturns(1)
+        first, stats = collect(env, policy, 1, self.reward, hold_ticks=3, tracker=tracker)
+        self.assertEqual((len(first["actions"]), stats["valid_ticks"], stats["decision_count"]), (0, 1, 0))
+        stream = io.BytesIO()
+        torch.save({"tracker": tracker.state_dict(), "row": stats}, stream)
+        stream.seek(0)
+        saved = torch.load(stream, weights_only=True)
+        self.assertEqual(saved["row"], stats)
+        restored = TrackReturns(1)
+        restored.load_state_dict(saved["tracker"])
+        second, stats = collect(env, policy, 2, self.reward, hold_ticks=3, tracker=restored)
+        self.assertEqual(policy.draws, [[0], [], []])
+        self.assertEqual(second["actions"].tolist(), [0])
+        self.assertEqual(second["obs"]["ego"].tolist(), [[10]])
+        self.assertEqual(second["durations"].tolist(), [3])
+        self.assertEqual(second["returns"].tolist(), [3.375])  # 1.75 + .125*13 at a live endpoint.
+        self.assertEqual((stats["physical_ticks"], stats["valid_ticks"], stats["decision_count"]), (2, 2, 1))
+        self.assertEqual(restored.totals.tolist(), [3])
+        self.assertIsNone(restored.pending)
+
+    def test_held_mixed_warmup_fatal_and_truncation(self):
+        policy = MovingPolicy()
+        samples, stats = collect(self.env, policy, 3, self.reward, hold_ticks=5)
+        self.assertEqual(policy.draws, [[0, 1, 2, 3], [0, 1, 2], [1, 2, 3]])
+        self.assertEqual(samples["obs"]["ego"][:, 0].tolist(), [20, 30, 20, 30, 40, 11, 20, 30])
+        self.assertEqual(samples["durations"].tolist(), [1, 1, 1, 1, 2, 2, 1, 1])
+        self.assertEqual(samples["logp"].tolist(), [-1, -2, -11, -12, -3, -10, -21, -22])
+        np.testing.assert_allclose(samples["returns"], [-40, -80, -40, -80, 10.75, 4.925, -40, -80])
+        self.assertEqual((stats["valid_ticks"], stats["warmup_ticks"], stats["physical_ticks"]), (11, 1, 12))
+        for phase in ("observe_seconds", "model_seconds", "step_seconds"):
+            self.assertIs(type(stats["warmup_" + phase]), float)
+            self.assertGreater(stats["warmup_" + phase], 0)
+            self.assertLess(stats["warmup_" + phase], stats[phase])
+        self.assertEqual(stats["decision_count"], 8)
+        self.assertEqual(self.env.resets, [[2]] * 3)
+
+    def test_warm_transition_cuts_existing_choice_and_release_draws_again(self):
+        env, policy = FiveTickReplay(), MovingPolicy()
+        step = env.step
+        def warm_on_second_tick(paths):
+            result = step(paths)
+            result.warmup = np.array([env.tick == 2])
+            return result
+        env.step = warm_on_second_tick
+        samples, stats = collect(env, policy, 5, self.reward, hold_ticks=3)
+        self.assertEqual(policy.draws, [[0], [], [0], [], []])
+        self.assertEqual(samples["obs"]["ego"][:, 0].tolist(), [10, 12])
+        self.assertEqual(samples["durations"].tolist(), [1, 3])
+        self.assertEqual(samples["returns"].tolist(), [6.5, 3.625])
+        self.assertEqual((stats["physical_ticks"], stats["warmup_ticks"], stats["valid_ticks"]), (5, 1, 4))
+
+    def test_explicit_one_tick_hold_matches_default(self):
+        original, stats = collect(self.env, self.policy, 4, self.reward)
+        actual, explicit = collect(ScriptedReplay(), Policy(), 4, self.reward, hold_ticks=1)
+        for k, value in original.items():
+            torch.testing.assert_close(actual[k], value, rtol=0., atol=0.)
+        for k in stats:
+            if not k.endswith("_seconds"):
+                self.assertEqual(explicit[k], stats[k])
+        for invalid in (0, -1, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "hold_ticks"):
+                collect(self.env, self.policy, 4, self.reward, hold_ticks=invalid)
+
     def test_fixed_start_rates_ignore_warmup_and_repeated_short_slots(self):
         pairs = np.stack([np.zeros(4, int), self.env.starts], axis=-1)
         result = evaluate(self.env, self.policy, pairs, self.reward)
@@ -143,6 +273,7 @@ class RolloutTest(unittest.TestCase):
         starts = np.column_stack([np.zeros(6, int), np.arange(10, 70, 10)])
         stats = evaluate(self.env, self.policy, starts, self.reward)
         self.assertEqual((stats["fixed_start_count"], stats["episodes"], stats["valid_ticks"]), (6, 6, 9))
+        self.assertEqual((stats["physical_ticks"], stats["warmup_ticks"], stats["executed_slot_ticks"]), (11, 2, 24))
         self.assertEqual(stats["red_lights"], 2)
         self.assertEqual(stats["contacts"], 1)  # Slot 2 is padding in batch two.
         self.assertAlmostEqual(stats["progress_m"], 4.25)

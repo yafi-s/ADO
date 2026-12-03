@@ -217,7 +217,7 @@ class BatchedPlannerTests(unittest.TestCase):
         from ado.brain.replay.runner import main
 
         with _tmpdir() as folder:
-            paths, map_file = write_synthetic(folder, seeds=(1, 2), ticks=48)
+            paths, map_file = write_synthetic(folder, seeds=(1, 2), ticks=96)
             pack = MapPack.load(map_file)
             bank = ScenarioBank(Scenario.load(path) for path in paths)
             ids = np.array([0, 1, 0], dtype=np.intp)
@@ -254,7 +254,7 @@ class BatchedPlannerTests(unittest.TestCase):
             console = StringIO()
             with redirect_stdout(console), patch("ado.brain.replay.env.ReplayEnv", wraps=ReplayEnv) as make_env:
                 self.assertEqual(main([*args, "--response", str(response), "--contact-margin", ".125"]), 0)
-                self.assertEqual(make_env.call_args.kwargs["response"], response)
+                self.assertEqual(make_env.call_args.kwargs["response"], str(response))
                 self.assertEqual(make_env.call_args.kwargs["margin"], .125)
             summary = json.loads(console.getvalue())
             self.assertEqual(summary["response"], str(response))
@@ -264,7 +264,7 @@ class BatchedPlannerTests(unittest.TestCase):
             self.assertTrue(summary["pass_v2"])
             self.assertEqual(len(summary["episodes"]), 3)
             self.assertEqual(summary["finished_episodes"], 4)
-            self.assertEqual(summary["env_ticks"], 8)
+            self.assertEqual(summary["env_ticks"], 88)
             self.assertTrue(all(row["ticks"] == 2 for row in summary["episodes"]))
             for row in summary["episodes"]:
                 scenario = bank.scenarios[row["scenario_id"]]
@@ -276,7 +276,7 @@ class BatchedPlannerTests(unittest.TestCase):
             with redirect_stdout(console):
                 self.assertEqual(main(args), 0)
             baseline = json.loads(console.getvalue())
-            self.assertIsNone(baseline["response"])
+            self.assertEqual(baseline["response"], "ado-ego-response-1")
             self.assertEqual(baseline["contact_margin_m"], 0.0)
             self.assertNotEqual([row["terms"]["progress_m"] for row in summary["episodes"]],
                                 [row["terms"]["progress_m"] for row in baseline["episodes"]])
