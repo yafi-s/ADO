@@ -124,6 +124,10 @@ class Brain(nn.Module):
 
     def forward_with_features(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
         """Also return the normalized decoder queries for a separate training-time value head."""
+        queries = self.normalized_queries(ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route)
+        return self.candidate_paths(queries), self.score(queries).squeeze(-1), queries
+
+    def normalized_queries(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
         batch = ego.shape[0]
         tokens = torch.cat([
             (self.ego(ego) + self.kind[0])[:, None],
@@ -139,9 +143,11 @@ class Brain(nn.Module):
         queries = self.queries[None].expand(batch, -1, -1)
         for block in self.decoder:
             queries = block(queries, None, tokens, mask)
-        queries = self.norm(queries)
-        steps = self.steps(queries).reshape(batch, -1, scene.FUTURE_STEPS, 2) * STEP_SCALE
-        return steps.cumsum(dim=2), self.score(queries).squeeze(-1), queries
+        return self.norm(queries)
+
+    def candidate_paths(self, queries):
+        steps = self.steps(queries).reshape(queries.shape[0], -1, scene.FUTURE_STEPS, 2) * STEP_SCALE
+        return steps.cumsum(dim=2)
 
 
 def planning_loss(paths, logits, future, sideways=1.0, *, inputs=None, collision_weight=0.0,

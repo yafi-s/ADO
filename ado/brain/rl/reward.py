@@ -10,6 +10,11 @@ import numpy as np
 CONTACT_KINDS = ("vehicle", "cyclist", "pedestrian", "object")
 
 
+def fatal_events(terms):
+    """A covered contact or red crossing terminates an RL episode on this tick."""
+    return ((terms["contacts"] > 0) | (terms["red_lights"] > 0)) & ~terms["out_of_recording"].astype(bool)
+
+
 @dataclass(frozen=True)
 class RewardConfig:
     discount: float

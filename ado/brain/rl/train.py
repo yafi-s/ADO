@@ -1,6 +1,6 @@
 """Train the planner's path choice with PPO in the batched replay environment."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, fields, replace
 from importlib import import_module
 import json
@@ -19,7 +19,7 @@ from ..replay.runner import _load_checkpoint
 from ..train import export
 from .checkpoint import (capture_rng, latest, replay_state, restore_replay, restore_rng,
                          save_last, save_start, update_best)
-from .inputs import SupervisedBatches, archive_id, load_pools, seed_range
+from .inputs import SupervisedBatches, archive_id, load_selection, seed_range
 from .learner import Learner, PPOConfig
 from .reward import RewardConfig
 from .rollout import TrackReturns, collect, evaluate
@@ -33,7 +33,11 @@ def parser():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--resume", action="store_true", help="restore the latest completed iteration in --out")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    p.add_argument("--amp", action="store_true", help="CUDA FP16 autocast for planner inference")
+    p.add_argument("--score-cache", action=argparse.BooleanOptionalAction, default=True,
+                   help="reuse collection features for score-only PPO updates")
     p.add_argument("--envs", type=int, default=512)
+    p.add_argument("--env-workers", type=int, default=0, help="host replay processes, or zero for in-process replay")
     p.add_argument("--horizon", type=int, default=64, help="physical vector steps per collection")
     p.add_argument("--warmup-ticks", type=int, default=20, help="unscored replay ticks before each release")
     p.add_argument("--hold-ticks", type=int, default=1, help="scored ticks per sampled collection choice")
@@ -43,6 +47,8 @@ def parser():
     p.add_argument("--train-seeds", type=seed_range, help="inclusive FIRST:LAST or N, with evaluation seeds held out")
     p.add_argument("--eval-seeds", type=seed_range, help="restrict fixed starts to these training-split seeds")
     p.add_argument("--eval-starts", type=Path, required=True, help="fixed JSON list of {scenario, tick} pairs")
+    p.add_argument("--focus-starts", type=Path, help="JSON list of training releases to sample more frequently")
+    p.add_argument("--focus-share", type=float, default=0., help="probability of drawing a listed training release")
     p.add_argument("--eval-every", type=int, default=5)
     p.add_argument("--eval-batch", type=int, default=64)
     p.add_argument("--select-by", choices=("safety", "return", "progress"), default="safety")
@@ -166,6 +172,12 @@ def run(args):
         raise ValueError("batch sizes, threads, hold-ticks and intervals must be positive")
     if args.iters < 0 or args.warmup_ticks < 0:
         raise ValueError("iters and warmup-ticks must be nonnegative")
+    if not 0 <= args.env_workers <= args.envs:
+        raise ValueError("env-workers must be between zero and the number of training slots")
+    if not 0 <= args.focus_share <= 1 or (args.focus_share and args.focus_starts is None):
+        raise ValueError("focus-share must be in [0, 1] and a positive share requires --focus-starts")
+    if args.amp and args.device != "cuda":
+        raise ValueError("--amp requires a CUDA device")
     if args.seed < 0 or not 0 <= args.min_progress_fraction <= 1:
         raise ValueError("seed must be nonnegative and min-progress-fraction in [0, 1]")
     if not args.resume and args.init is None:
@@ -192,7 +204,7 @@ def run(args):
     if args.episode_ticks is not None:
         reward = replace(reward, episode_ticks=args.episode_ticks)
     out = args.out
-    with _writer(out):
+    with _writer(out), ExitStack() as resources:
         reserved = ("start.pt", "best.pt", "last.pt", "last-1.pt", "last-2.pt", "metrics.jsonl",
                     "baseline.json", "best.onnx", "last.onnx")
         if not args.resume and any((out / name).exists() for name in reserved):
@@ -200,13 +212,28 @@ def run(args):
         initial = out / "start.pt" if args.resume else args.init
         lane = None if args.lane_version is None else args.lane_version == "v2"
         brain, weights, lane = _starting_planner(initial, lane)
-        learner = Learner(brain, cfg, args.device)
-        pools = load_pools(args.bank, args.map, args.eval_starts, args.train_seeds, args.eval_seeds)
-        town = MapPack.load(args.map)
+        learner = Learner(brain, cfg, args.device, score_cache=args.score_cache, amp=args.amp)
+        pools = load_selection(args.bank, args.map, args.eval_starts, args.train_seeds, args.eval_seeds)
+        training = pools.load_training() if not args.env_workers else None
+        focus = None
+        if args.focus_starts is not None:
+            focus = pools.load_focus(args.focus_starts, args.focus_share, episode_ticks=reward.episode_ticks,
+                                     warmup_ticks=args.warmup_ticks, training=training)
+        sampler = focus if focus is not None else "uniform"
+        eval_width = min(args.eval_batch, len(pools.pairs))
+        compact_eval = bool(args.env_workers or args.amp)
         common = dict(episode_ticks=reward.episode_ticks, warmup_ticks=args.warmup_ticks, split="train",
                       pass_v2=lane, response=args.response)
-        env = ReplayEnv(pools.training, town, args.envs, sampler="uniform", seed=args.seed, **common)
-        test = ReplayEnv(pools.evaluation, town, min(args.eval_batch, len(pools.pairs)), **common)
+        if args.env_workers:
+            from .workers import WorkerReplayEnv
+
+            env = resources.enter_context(WorkerReplayEnv(pools.training_paths, args.map, args.envs,
+                                          workers=args.env_workers, sampler=sampler, seed=args.seed, **common))
+            test = env.add_env(pools.evaluation_paths, args.map, eval_width, eager_observe=False, **common)
+        else:
+            town = MapPack.load(args.map)
+            env = ReplayEnv(training, town, args.envs, sampler=sampler, seed=args.seed, **common)
+            test = ReplayEnv(pools.load_evaluation(), town, eval_width, **common)
         tracker = TrackReturns(args.envs)
         supervised = SupervisedBatches(args.supervised, cfg.minibatch) if args.supervised else None
         response = args.response
@@ -220,6 +247,14 @@ def run(args):
                         envs=args.envs, horizon=args.horizon, lane_v2=lane, eval_batch=args.eval_batch,
                         eval_every=args.eval_every, select_by=args.select_by, progress_basis=args.progress_basis,
                         min_progress_fraction=args.min_progress_fraction)
+        if args.env_workers:
+            settings["env_workers"] = args.env_workers
+        if args.amp:
+            settings["amp"] = True
+        if cfg.scope == "score":
+            settings["score_cache"] = learner.score_cache
+        if focus is not None:
+            settings["focus"] = dict(sha256=focus.content_sha256, share=focus.probability, entries=focus.entry_count)
 
         def snapshot(iteration, row):
             return dict(state=learner.brain.state_dict(), config=learner.brain.config,
@@ -232,12 +267,18 @@ def run(args):
         if args.resume:
             last_path = latest(out)
             saved = torch.load(last_path, map_location="cpu", weights_only=True)
-            if saved["settings"] != settings:
+            prior_settings = saved["settings"].copy()
+            if cfg.scope == "score" and "score_cache" not in prior_settings:
+                # Earlier score runs saved the raw observation of an unfinished
+                # choice. Collection can encode it once with the frozen planner.
+                prior_settings["score_cache"] = learner.score_cache
+            if prior_settings != settings:
                 raise ValueError("resume inputs or training settings differ from the checkpoint")
             completed = saved["iteration"]
             if args.iters < completed:
                 raise ValueError(f"the run already completed {completed} iterations")
             learner.brain.load_state_dict(saved["state"])
+            learner.validate_score_cache()
             learner.value.load_state_dict(saved["value"])
             learner.optimizer.load_state_dict(saved["optimizer"])
             restore_replay(env, saved["replay"])
@@ -251,7 +292,7 @@ def run(args):
             _recover_log(out / "metrics.jsonl", completed, saved["row"])
             del saved
         else:
-            baseline = evaluate(test, learner, pools.pairs, reward)
+            baseline = evaluate(test, learner, pools.pairs, reward, compact=compact_eval)
             if not baseline["valid_ticks"]:
                 raise ValueError("fixed evaluation starts contain zero scored driving ticks")
             baseline["initial_weights"] = weights
@@ -260,9 +301,18 @@ def run(args):
         baseline_file = out / ".baseline.json.tmp"
         baseline_file.write_text(_json_line(baseline), encoding="utf-8")
         baseline_file.replace(out / "baseline.json")
+        # Attribute constructor starts to iteration one. A resumed run has
+        # already logged all draws through its most recent saved iteration.
+        previous_focus = 0
+        if focus is not None and completed:
+            previous_focus = env.focus_starts if args.env_workers else focus.focus_starts
         for iteration in range(completed + 1, args.iters + 1):
             start = perf_counter()
             samples, row = collect(env, learner, args.horizon, reward, tracker=tracker, hold_ticks=args.hold_ticks)
+            if focus is not None:
+                drawn = env.focus_starts if args.env_workers else focus.focus_starts
+                row["focus_starts"] = drawn - previous_focus
+                previous_focus = drawn
             learning = perf_counter()
             if row["decision_count"]:
                 stats = learner.update(samples, supervised)
@@ -280,7 +330,7 @@ def run(args):
             del samples
             if iteration % args.eval_every == 0:
                 evaluating = perf_counter()
-                metrics = evaluate(test, learner, pools.pairs, reward)
+                metrics = evaluate(test, learner, pools.pairs, reward, compact=compact_eval)
                 row.update(evaluation=metrics, evaluation_seconds=perf_counter() - evaluating)
                 criterion = (args.select_by, args.min_progress_fraction, args.progress_basis)
                 key = selection_key(metrics, baseline, *criterion)

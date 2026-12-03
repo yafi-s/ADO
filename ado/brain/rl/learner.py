@@ -81,9 +81,13 @@ def _kl(reference_logp, current_logp):
 
 
 class Learner:
-    def __init__(self, brain, config, device="cpu"):
+    def __init__(self, brain, config, device="cpu", *, score_cache=True, amp=False):
         self.config = config
         self.device = torch.device(device)
+        if amp and self.device.type != "cuda":
+            raise ValueError("AMP requires a CUDA device")
+        self.amp = amp
+        self.score_cache = score_cache and config.scope == "score"
         # Keep dropout (including speed dropout) disabled during collection and optimization.
         self.brain = brain.to(self.device).eval()
         self.anchor = deepcopy(self.brain).requires_grad_(False).eval()
@@ -103,15 +107,43 @@ class Learner:
         self.optimizer = torch.optim.Adam(groups)
         self._trainable = [p for group in groups for p in group["params"]]
 
+    @torch.no_grad()
+    def validate_score_cache(self):
+        """After loading a checkpoint, verify the shared features and fixed paths against the anchor."""
+        if self.score_cache:
+            initial = dict((*self.anchor.named_parameters(), *self.anchor.named_buffers()))
+            for name, tensor in (*self.brain.named_parameters(), *self.brain.named_buffers()):
+                if not name.startswith("score.") and not torch.equal(tensor, initial[name]):
+                    raise ValueError(f"score cache requires identical frozen planner weights: {name}")
+
+    def _inference_queries(self, inputs):
+        # Only the planner feature extractor runs under AMP. Scores, paths, critic and PPO use FP32.
+        if self.amp:
+            with torch.autocast("cuda", dtype=torch.float16):
+                return self.brain.normalized_queries(*inputs).float()
+        return self.brain.normalized_queries(*inputs)
+
+    def _logp(self, logits):
+        return F.log_softmax(logits / self.config.temperature, dim=-1)
+
+    def _value(self, queries):
+        return self.value(queries.mean(dim=1)).squeeze(-1)
+
     def _evaluate(self, inputs):
         paths, logits, queries = self.brain.forward_with_features(*inputs)
-        values = self.value(queries.mean(dim=1)).squeeze(-1)
-        return paths, F.log_softmax(logits / self.config.temperature, dim=-1), values
+        return paths, self._logp(logits), self._value(queries)
 
     @torch.no_grad()
-    def act(self, observation, *, held_actions=None):
+    def act(self, observation, *, held_actions=None, return_queries=False):
         """Read today's paths for every slot. Negative held indices request a new draw."""
-        paths, logp, values = self._evaluate(_inputs(observation, self.device))
+        inputs = _inputs(observation, self.device)
+        if return_queries or self.amp:
+            queries = self._inference_queries(inputs)
+            paths = self.brain.candidate_paths(queries)
+            logp = self._logp(self.brain.score(queries).squeeze(-1))
+            values = self._value(queries)
+        else:
+            paths, logp, values = self._evaluate(inputs)
         if held_actions is None:
             actions = torch.multinomial(logp.exp(), 1)
         else:
@@ -123,28 +155,56 @@ class Learner:
                 actions[indices] = torch.multinomial(logp[indices].exp(), 1)
         rows = torch.arange(len(paths), device=self.device)
         chosen = paths[rows, actions[:, 0]]
-        return chosen.cpu().numpy(), actions[:, 0].cpu(), logp.gather(1, actions)[:, 0].cpu(), values.cpu()
+        result = chosen.cpu().numpy(), actions[:, 0].cpu(), logp.gather(1, actions)[:, 0].cpu(), values.cpu()
+        return (*result, queries) if return_queries else result
 
     @torch.no_grad()
-    def greedy(self, observation):
-        paths, logits = self.brain(*_inputs(observation, self.device))
+    def greedy(self, observation, *, return_modes=False):
+        inputs = _inputs(observation, self.device)
+        if self.amp:
+            queries = self._inference_queries(inputs)
+            paths = self.brain.candidate_paths(queries)
+            logits = self.brain.score(queries).squeeze(-1)
+        else:
+            paths, logits = self.brain(*inputs)
         rows = torch.arange(len(paths), device=self.device)
-        return paths[rows, logits.argmax(dim=1)].cpu().numpy()
+        modes = logits.argmax(dim=1)
+        chosen = paths[rows, modes].cpu().numpy()
+        if return_modes:
+            modes = torch.where(torch.isfinite(logits).all(dim=1), modes, -1)
+            return chosen, modes.cpu().numpy()
+        return chosen
 
     @torch.no_grad()
     def values(self, observation):
-        return self._evaluate(_inputs(observation, self.device))[2].cpu()
+        return self._value(self._inference_queries(_inputs(observation, self.device))).cpu()
 
     @torch.no_grad()
-    def _anchor_targets(self, obs, count):
+    def pending_queries(self, observation, slots):
+        """Convert decision starts saved by an older observation-based score checkpoint."""
+        batches = (slots[start:start + self.config.minibatch] for start in range(0, len(slots), self.config.minibatch))
+        return torch.cat([self._inference_queries(_inputs(observation, self.device, batch)).cpu()
+                          for batch in batches]).numpy()
+
+    @torch.no_grad()
+    def _anchor_targets(self, samples, count):
         """Cache once per visited state on the host. Bound accelerator use by the minibatch size."""
         paths, logp = [], []
         for start in range(0, count, self.config.minibatch):
             index = slice(start, start + self.config.minibatch)
-            reference, logits = self.anchor(*_inputs(obs, self.device, index))
-            paths.append(reference.cpu())
-            logp.append(F.log_softmax(logits / self.config.temperature, dim=-1).cpu())
-        return torch.cat(paths), torch.cat(logp)
+            if "queries" in samples:
+                logits = self.anchor.score(samples["queries"][index].to(self.device)).squeeze(-1)
+            else:
+                reference, logits = self.anchor(*_inputs(samples["obs"], self.device, index))
+                paths.append(reference.cpu())
+            logp.append(self._logp(logits).cpu())
+        return torch.cat(paths) if paths else None, torch.cat(logp)
+
+    def _evaluate_rows(self, samples, index):
+        if "queries" in samples:
+            queries = samples["queries"][index].to(self.device)
+            return None, self._logp(self.brain.score(queries).squeeze(-1)), self._value(queries)
+        return self._evaluate(_inputs(samples["obs"], self.device, index))
 
     def _supervised_loss(self, batch):
         # The imitation batch builder returns (inputs, future, pass_rows, outcomes).
@@ -156,19 +216,21 @@ class Learner:
     def update(self, samples, supervised=None):
         """Optimize valid, flattened rollout rows. supervised optionally yields imitation batches."""
         cfg, device = self.config, self.device
-        obs, actions = samples["obs"], samples["actions"]
+        actions = samples["actions"]
+        if "queries" in samples and not self.score_cache:
+            raise ValueError("cached queries require score scope with score caching enabled")
         count = len(actions)
         if not count:
             raise ValueError("PPO update requires valid rollout rows")
         if cfg.supervised_coef and supervised is None:
             raise ValueError("positive supervised_coef requires a supervised batch iterator")
-        reference_paths, reference_logp = self._anchor_targets(obs, count)
+        reference_paths, reference_logp = self._anchor_targets(samples, count)
         adv = samples["advantages"]
         norm_adv = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-8)
         totals = torch.zeros(4, device=device)
         for _ in range(cfg.epochs):
             for index in torch.randperm(count).split(cfg.minibatch):
-                paths, logp, values = self._evaluate(_inputs(obs, device, index))
+                paths, logp, values = self._evaluate_rows(samples, index)
                 action = actions[index].to(device)
                 old_logp = samples["logp"][index].to(device)
                 ratio = (logp.gather(1, action[:, None])[:, 0] - old_logp).exp()
@@ -178,7 +240,8 @@ class Learner:
                 value_loss = F.mse_loss(values, samples["returns"][index].to(device))
                 entropy = -(logp.exp() * logp).sum(-1).mean()
                 loss = policy_loss + cfg.value_coef * value_loss - cfg.entropy_coef * entropy
-                loss = loss + cfg.path_coef * F.smooth_l1_loss(paths, reference_paths[index].to(device))
+                if reference_paths is not None:
+                    loss = loss + cfg.path_coef * F.smooth_l1_loss(paths, reference_paths[index].to(device))
                 loss = loss + cfg.kl_coef * _kl(reference_logp[index].to(device), logp)
                 imitation = self._supervised_loss(next(supervised)) if cfg.supervised_coef else loss.new_zeros(())
                 loss = loss + cfg.supervised_coef * imitation
@@ -197,18 +260,20 @@ class Learner:
     @torch.no_grad()
     def _diagnostics(self, samples, reference_paths, reference_logp):
         """Measure the final policy on the same visited states and frozen mode identities."""
-        count = len(reference_paths)
+        count = len(reference_logp)
         predicted = []
         totals = torch.zeros(4, device=self.device)
         for start in range(0, count, self.config.minibatch):
             index = slice(start, start + self.config.minibatch)
-            paths, logp, values = self._evaluate(_inputs(samples["obs"], self.device, index))
+            paths, logp, values = self._evaluate_rows(samples, index)
             target = reference_logp[index].to(self.device)
-            distance = (paths - reference_paths[index].to(self.device)).norm(dim=-1).mean()
+            # In score scope the frozen path head sees exactly the same fixed queries.
+            distance = (logp.new_zeros(()) if reference_paths is None else
+                        (paths - reference_paths[index].to(self.device)).norm(dim=-1).mean())
             entropy = -(logp.exp() * logp).sum(-1).mean()
             # Compare the action actually taken on replay to the frozen planner's greedy mode.
             disagreement = (samples["actions"][index].to(self.device) != target.argmax(-1)).float().mean()
-            totals += len(paths) * torch.stack((distance, _kl(target, logp), entropy, disagreement))
+            totals += len(values) * torch.stack((distance, _kl(target, logp), entropy, disagreement))
             predicted.append(values.cpu())
         stats = dict(zip(("path_distance_m", "anchor_kl", "choice_entropy", "choice_disagreement"),
                          (totals / count).tolist()))

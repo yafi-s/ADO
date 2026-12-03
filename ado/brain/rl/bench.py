@@ -2,6 +2,8 @@
 
     python -m ado.brain.rl.bench --batch-sizes 64 256 --horizon 4 --warmup 1 --repeats 3
     python -m ado.brain.rl.bench --cli --json .local/brain-rl-cli-bench.json
+    python -m ado.brain.rl.bench --throughput --help
+    python -m ado.brain.rl.bench --amp-agreement --help
 
 Each timed iteration collects a rollout and runs PPO when choices are ready,
 including frozen anchor targets and post-update diagnostics. Fixture I/O, setup,
@@ -192,6 +194,15 @@ def _cli_case(folder, inputs, batch_size, args):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--throughput" in argv:
+        from .throughput import main as throughput
+        argv.remove("--throughput")
+        return throughput(argv)
+    if "--amp-agreement" in argv:
+        from .agreement import main as agreement
+        argv.remove("--amp-agreement")
+        return agreement(argv)
     args = options(argv)
     for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
         os.environ[variable] = str(args.threads)

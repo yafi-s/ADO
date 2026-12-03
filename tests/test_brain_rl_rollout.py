@@ -252,7 +252,7 @@ class RolloutTest(unittest.TestCase):
         pairs = np.stack([np.zeros(4, int), self.env.starts], axis=-1)
         result = evaluate(self.env, self.policy, pairs, self.reward)
         self.assertEqual(self.policy.action_batches, [4, 4, 4])
-        self.assertEqual(self.env.resets, [[2]])
+        self.assertEqual(self.env.resets, [])
         self.assertEqual(result["fixed_start_count"], 4)
         self.assertEqual(result["episodes"], 4)
         self.assertEqual(result["valid_ticks"], 6)
@@ -281,7 +281,7 @@ class RolloutTest(unittest.TestCase):
         self.assertAlmostEqual(stats["mean_episode_return"], expected / 6)
         self.assertAlmostEqual(stats["reward_sum"], expected)
         self.assertAlmostEqual(stats["standing_share"], 4 / 9)
-        self.assertEqual(self.env.resets, [[2]])
+        self.assertEqual(self.env.resets, [])
 
     def test_coverage_cut_cannot_contribute_reward_or_become_a_contact_terminal(self):
         step = self.env.step

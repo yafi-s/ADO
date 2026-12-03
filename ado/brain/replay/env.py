@@ -230,8 +230,19 @@ class ReplayEnv:
             for field in fields(frame):
                 getattr(self._frame, field.name)[slots] = getattr(frame, field.name)
 
-    def reset(self, indices=None, *, slots=None, sampler=None):
-        """Reset selected slots (all by default) and return their observations in caller order.
+    def _slot_rows(self, slots):
+        rows = np.atleast_1d(slots)
+        if rows.dtype == bool and rows.shape == self._slots.shape:
+            rows = np.flatnonzero(rows)
+        if not rows.size:
+            rows = rows.astype(np.intp)
+        if (rows.ndim != 1 or rows.dtype.kind not in "iu" or np.any(rows >= self.batch_size)
+                or np.any(rows < 0) or len(np.unique(rows)) != len(rows)):
+            raise ValueError("slots must contain distinct, in-range integer slot indices")
+        return rows
+
+    def reset(self, indices=None, *, slots=None, sampler=None, observe=True):
+        """Reset selected slots (all by default), optionally packing their observations.
 
         An explicit sampler supplied here is also used on subsequent autoresets.
         Fixed pairs repeat when no sampler is configured, or select just this
@@ -243,14 +254,7 @@ class ReplayEnv:
             sampler, indices = indices, None
         if indices is not None and sampler is not None:
             raise ValueError("choose explicit start indices or a sampler")
-        rows = self._slots if slots is None else np.atleast_1d(slots)
-        if rows.dtype == bool and rows.shape == self._slots.shape:
-            rows = np.flatnonzero(rows)
-        if not rows.size:
-            rows = rows.astype(np.intp)
-        if (rows.ndim != 1 or rows.dtype.kind not in "iu" or np.any(rows >= self.batch_size)
-                or np.any(rows < 0) or len(np.unique(rows)) != len(rows)):
-            raise ValueError("slots must contain distinct, in-range integer slot indices")
+        rows = self._slots if slots is None else self._slot_rows(slots)
         if len(rows):
             initial = self._initial(rows, indices, sampler)
             self.release_events = {}
@@ -259,17 +263,26 @@ class ReplayEnv:
                 self.sampler = sampler
         elif indices is not None and np.size(indices):
             raise ValueError("a reset with no selected slots must have no start pairs")
-        if slots is None:
-            return self.observe()
-        return self.builder.pack(self.scenario_ids[rows], self.ticks[rows], self.ego[rows], self.station[rows])
+        if observe:
+            if slots is None:
+                return self.observe()
+            return self._observe(rows)
 
-    def observe(self):
-        """Pack the eight planner inputs for the current states."""
-        if np.any(self.scenario_ids < 0):
-            raise RuntimeError("reset all slots before observing the batch")
+    def observe(self, *, slots=None):
+        """Pack the eight planner inputs for all or selected slots, in caller order."""
+        return self._observe(slice(None) if slots is None else self._slot_rows(slots))
+
+    def _observe(self, rows):
+        ids = self.scenario_ids[rows]
+        if np.any(ids < 0):
+            missing = "all slots" if isinstance(rows, slice) else "selected slots"
+            raise RuntimeError(f"reset {missing} before observing the batch")
         if self.profile:
             start = perf_counter()
-        result = self.builder.pack(self.scenario_ids, self.ticks, self.ego, self.station, self._frame)
+        frame = self._frame
+        if frame is not None and not isinstance(rows, slice):
+            frame = type(frame)(**{field.name: getattr(frame, field.name)[rows] for field in fields(frame)})
+        result = self.builder.pack(ids, self.ticks[rows], self.ego[rows], self.station[rows], frame)
         if self.profile:
             self.timings["observation"] += perf_counter() - start
         return result
