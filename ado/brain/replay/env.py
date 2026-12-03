@@ -345,7 +345,7 @@ class ReplayEnv:
             release_frame = type(frame)(**{f.name: getattr(frame, f.name)[releasing] for f in fields(frame)})
             self.release_events, _ = self.scorer.reset(
                 releasing, ids[releasing], ticks[releasing], ego[releasing], station[releasing], release_frame,
-                details=details, recorded_history=True)
+                details=details, recorded_history=True, new_episode=False)
             if self.release_events:
                 events.update(self.release_events)
         if self.profile:

@@ -11,14 +11,14 @@ import numpy as np
 from .dynamics import FittedResponse, TableResponse
 
 
-_VERSION = 1
+_VERSION = 2
 _SLOT_ARRAYS = ("scenario_ids", "ticks", "start_ticks", "elapsed_ticks", "warmup_remaining",
                 "ego", "station", "nearest_gap_m")
 _CONTACT_ARRAYS = ("keys", "last", "ignore", "count")
 _TRACK_ARRAYS = ("kind", "ident", "tick", "pose")
 _FOLLOWER_ARRAYS = ("carry", "steer")
 _STATE_FIELDS = {"version", "setup", "slots", "response_state", "follower", "contacts", "tracks",
-                 "slow_tick", "recorded_approaches", "last_events", "last_gap_m", "release_events",
+                 "slow_tick", "seen_history", "recorded_approaches", "last_events", "last_gap_m", "release_events",
                  "timings", "rng", "sampler_state"}
 
 
@@ -134,6 +134,7 @@ def capture(env):
                       response_state=env.response_state, follower=_arrays(env.follower, _FOLLOWER_ARRAYS),
                       contacts=_arrays(scorer.contacts, _CONTACT_ARRAYS),
                       tracks=_arrays(scorer.contacts.tracks, _TRACK_ARRAYS), slow_tick=scorer.slow_tick,
+                      seen_history=scorer.seen_history,
                       recorded_approaches=scorer.recorded_approaches, last_events=scorer.last_events,
                       last_gap_m=scorer.last_gap_m, release_events=env.release_events, timings=env.timings,
                       rng=env.rng.bit_generator.state, sampler_state=save_sampler() if save_sampler else None))
@@ -158,6 +159,9 @@ def _check_arrays(values, obj, names, width=None):
 
 
 def restore(env, state):
+    if isinstance(state, dict) and state.get("version") == 1 and state.keys() == _STATE_FIELDS - {"seen_history"}:
+        # Earlier snapshots have no evidence of what the live planner was shown.
+        state = dict(state, version=_VERSION, seen_history=np.zeros_like(env.scorer.seen_history))
     if not isinstance(state, dict) or state.get("version") != _VERSION:
         raise ValueError("unsupported replay snapshot version")
     if state.keys() != _STATE_FIELDS:
@@ -184,6 +188,7 @@ def restore(env, state):
         raise ValueError("invalid replay snapshot contact counts")
     slow = env.scorer.slow_tick
     _array(state["slow_tick"], "slow_tick", slow.shape, slow.dtype)
+    _array(state["seen_history"], "seen_history", slow.shape, np.uint64)
     if state["last_gap_m"] is not None:
         _array(state["last_gap_m"], "last_gap_m", (env.batch_size,), np.dtype(float))
     ids, ticks, starts = (slots[name] for name in ("scenario_ids", "ticks", "start_ticks"))
@@ -223,7 +228,7 @@ def restore(env, state):
                            (env.scorer.contacts.tracks, tracks)):
         for name, value in values.items():
             setattr(target, name, value)
-    for name in ("slow_tick", "last_events", "last_gap_m", "recorded_approaches"):
+    for name in ("slow_tick", "seen_history", "last_events", "last_gap_m", "recorded_approaches"):
         setattr(env.scorer, name, state[name])
     env.response_state = state["response_state"]
     env.release_events = state["release_events"]

@@ -19,7 +19,11 @@ from .data import DT
 
 _BY_KIND = ("vehicle_contacts", "pedestrian_contacts", "cyclist_contacts", "object_contacts")
 _SCORED = ("progress_m", "contacts", *_BY_KIND, "red_lights", "offroad", "oncoming")
-_DIAGNOSTIC = ("right_on_red", "unknown_light_crossings", "ambiguous_contacts", "out_of_recording")
+_DIAGNOSTIC = ("right_on_red", "unseen_red", "unknown_light_crossings", "ambiguous_contacts", "out_of_recording")
+SEEN_LEAD_TICKS = 10
+SEEN_WINDOW_TICKS = 60
+_TIMELY_WARNING = np.uint64((1 << (SEEN_WINDOW_TICKS + 1)) - (1 << SEEN_LEAD_TICKS))
+_STOP_MATCH_M = .5
 
 
 def outside_recording(ego, recorded_ego):
@@ -43,19 +47,21 @@ def combine_reward(terms, weights):
     return np.where(terms["out_of_recording"], 0., reward)
 
 
-def _red_states(stops, points, states):
-    """Match stop coordinates at actual crossings, including conflicting ties."""
+def _red_states(stops, points, states, present=None):
+    """Read the nearest occupied stop within half a metre, rejecting conflicting ties."""
     if states.shape[1] == 0:
         return np.zeros(len(stops), np.int8)
     distance = np.square(points - stops[:, None]).sum(axis=-1)
-    distance = np.where(states != 0, distance, np.inf)
+    if present is None:
+        present = states != 0
+    distance = np.where(present, distance, np.inf)
     rows = np.arange(len(stops))
     nearest = distance.argmin(axis=1)
     best = distance[rows, nearest]
     chosen = states[rows, nearest]
     tied = distance <= best[:, None] + 1e-8
     consistent = np.all(~tied | (states == chosen[:, None]), axis=1)
-    return np.where((best <= .5 ** 2) & consistent, chosen, 0)
+    return np.where((best <= _STOP_MATCH_M ** 2) & consistent, chosen, 0)
 
 
 # Integer columns keep per-episode state compact and maskable.
@@ -131,12 +137,22 @@ class ReplayScorer:
                              for s, order in zip(scenarios, self.signal_order)]
         self.recorded_approaches = {}
         self.turns = []
-        for route, scene in zip(routes, scenarios):
+        self.previous_pass = []
+        for route, scene, order in zip(routes, scenarios, self.signal_order):
             stops = scene.route_signals[:, 0]
             _, before = route.at(stops - 10.)
             _, after = route.at(stops + 30.)
             self.turns.append((after - before + 180.) % 360. - 180.)
+            # The same physical stop may occur several times along a looping route.
+            previous = np.empty(len(stops))
+            last = {}
+            for i in order:
+                point = tuple(scene.route_signals[i, 1:])
+                previous[i] = last.get(point, -np.inf)
+                last[point] = float(stops[i]) + RED_PAST
+            self.previous_pass.append(previous)
         self.slow_tick = np.full((size, max((len(t) for t in self.turns), default=0)), -2, np.int64)
+        self.seen_history = np.zeros(self.slow_tick.shape, np.uint64)
         self.contacts = _ContactHistory(size)
         self.last_events = {}
         self.last_gap_m = None
@@ -167,13 +183,15 @@ class ReplayScorer:
         return (np.searchsorted(changes, ticks, side="right") % 2).astype(bool)
 
     def reset(self, slots, scenario_ids, ticks, ego, station, frames=None, *, details=False,
-              recorded_history=True, seed=True):
+              recorded_history=True, seed=True, new_episode=True):
         """Clear selected slots and optionally seed their release poses.
 
         Warm-start callers set seed=False. Report gaps describe the supplied
         endpoints, even when entry history is empty pending policy release.
         """
         slots, ids, ticks = np.asarray(slots), np.asarray(scenario_ids), np.asarray(ticks)
+        if new_episode:
+            self.seen_history[slots] = 0
         self.slow_tick[slots] = -2
         self.contacts.reset(slots)
         if not seed and not details:
@@ -223,6 +241,35 @@ class ReplayScorer:
         positions = lo[indices] + np.arange(len(indices)) - starts[indices]
         return rows[indices], self.signal_order[sid][positions], lines[positions] - nose[indices]
 
+    def _record_warnings(self, ids, station, frame):
+        """Bit n records a warning shown n ticks before the upcoming endpoint."""
+        if not self.seen_history.size:
+            return
+        seen = getattr(frame, "light_seen", None)
+        if seen is None:
+            seen = frame.light_state
+        cars, lights = np.nonzero(frame.tick_ok[:, None] & ((seen == 1) | (seen == 2)))
+        for sid in np.unique(ids[cars]):
+            stops = self.bank.scenarios[sid].route_signals
+            take = ids[cars] == sid
+            group = cars[take]
+            xy = frame.lights[group, lights[take]]
+            # Only a stop near a listed warning can match. Use the current visit
+            # on a loop; an earlier sighting on a bend may be well outside the
+            # last 15 route metres used for the right-turn slowdown.
+            near = (np.abs(xy[:, None] - stops[:, 1:]) <= _STOP_MATCH_M).all(axis=2)
+            nose = station[group, None] + self.halves[sid, 0]
+            line = stops[:, 0].astype(float) + RED_PAST
+            i, sig = np.nonzero(near & (nose >= self.previous_pass[sid]) & (nose < line))
+            rows = group[i]
+            if len(rows):
+                present = (frame.light_state[rows] != 0) | (seen[rows] != 0)
+                states = _red_states(stops[sig, 1:], frame.lights[rows], seen[rows], present)
+                shown = (states == 1) | (states == 2)
+                self.seen_history[rows[shown], sig[shown]] |= np.uint64(1)
+        # The action's input is now one tick old at the endpoint being scored.
+        self.seen_history <<= 1
+
     def _signals(self, group, sid, ticks, prev_station, station, speed, frame, terms, events):
         rows, sig, gap = self._near_signals(sid, group, station, -6.)
         if not len(rows):
@@ -241,11 +288,15 @@ class ReplayScorer:
         red = states == 1
         legal = red & (self.turns[sid][s] > RIGHT_TURN_DEG) & slow[crossing]
         missing = states == 0
+        timely = (self.seen_history[r, s] & _TIMELY_WARNING) != 0
+        unseen = red & ~legal & ~timely
         np.add.at(terms["right_on_red"], r[legal], 1)
-        np.add.at(terms["red_lights"], r[red & ~legal], 1)
+        np.add.at(terms["red_lights"], r[red & ~legal & timely], 1)
+        np.add.at(terms["unseen_red"], r[unseen], 1)
         np.add.at(terms["unknown_light_crossings"], r[missing], 1)
         if events is not None:
-            outcomes = np.select((legal, red, missing), ("allowed_right", "red", "missing"), default="clear")
+            outcomes = np.select((missing, legal, unseen, red), ("missing", "allowed_right", "unseen_red", "red"),
+                                 default="clear")
             for row, signal, state, outcome in zip(r, s, states, outcomes):
                 events.setdefault(int(row), []).append(dict(type="signal", tick=int(ticks[row]),
                     stop_station_m=float(signals[signal, 0]), state=int(state), outcome=str(outcome)))
@@ -361,6 +412,7 @@ class ReplayScorer:
         size = len(ids)
         terms = {k: np.zeros(size, np.int32) for k in (*_SCORED, *_DIAGNOSTIC)}
         active = np.ones(size, bool) if active is None else np.broadcast_to(np.asarray(active, bool), (size,))
+        self._record_warnings(ids, prev_station, previous_frame)
         self.last_events, self.last_gap_m = {}, None
         if not np.any(active) and not details:
             terms["out_of_recording"] = np.zeros(size, bool)

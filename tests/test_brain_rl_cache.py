@@ -41,7 +41,7 @@ class Countdown:
     def step(self, paths):
         self.tick += 1
         terms = {name: np.zeros(self.batch_size, np.int32) for name in
-                 ("contacts", "red_lights", "offroad", "oncoming", "out_of_recording",
+                 ("contacts", "red_lights", "unseen_red", "offroad", "oncoming", "out_of_recording",
                   *(f"{kind}_contacts" for kind in CONTACT_KINDS))}
         terms["progress_m"] = .8 + .15 * np.tanh(paths[:, 0, 0]) + np.arange(self.batch_size) * .1
         done = np.full(self.batch_size, self.tick == 9)

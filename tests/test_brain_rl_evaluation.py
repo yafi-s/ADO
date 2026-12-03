@@ -7,6 +7,7 @@ import unittest
 import numpy as np
 
 from ado.brain.replay import MapPack, ReplayEnv, Scenario, ScenarioBank
+from ado.brain.replay.data import DT
 from ado.brain.replay.synthetic import write_synthetic
 
 try:
@@ -58,9 +59,17 @@ class EvaluationTest(unittest.TestCase):
             cls.town = MapPack.load(map_path)
         open_road, parked = _pair(capture)
         stop = replace(open_road, limit_kmh=np.full_like(open_road.limit_kmh, 18))
+        seen = capture.light_seen.copy()
+        primary = capture.light_id == 301
+        seen[primary] = 0
+        seen[28, primary[28]] = 2  # Yellow in the warmup, before the crossing at tick 47.
         red = replace(capture, actors=open_road.actors, actor_kind=open_road.actor_kind,
-                      actor_id=open_road.actor_id)
-        cls.bank = ScenarioBank((open_road, parked, stop, red))
+                      actor_id=open_road.actor_id, light_seen=seen)
+        seen_late = seen.copy()
+        seen_late[28, primary[28]] = 0
+        seen_late[44, primary[44]] = 1
+        unseen = replace(red, light_seen=seen_late)
+        cls.bank = ScenarioBank((open_road, parked, stop, red, unseen))
         cls.starts = np.array([(0, 25), (1, 25), (2, 62), (3, 30), (1, 26), (0, 25)])
         cls.options = dict(episode_ticks=95, warmup_ticks=3, response="follower-table")
         cls.reward = replace(RewardConfig.load(), episode_ticks=cls.options["episode_ticks"])
@@ -88,6 +97,23 @@ class EvaluationTest(unittest.TestCase):
         self.assertLess(policies[1].rows, policies[0].rows)
         for rule in ("safety", "return", "progress"):
             self.assertEqual(selection_key(reports[0], report, rule, .9), selection_key(reports[1], report, rule, .9))
+
+    def test_only_early_warning_makes_red_crossing_terminal(self):
+        options = dict(self.options, episode_ticks=22)
+        reward = replace(self.reward, episode_ticks=options["episode_ticks"])
+        env = ReplayEnv(self.bank, self.town, 2, **options)
+        report = evaluate(env, StraightPolicy(), [(3, 30), (4, 30)], reward, compact=True)
+        self.assertEqual(report["episodes"], 2)
+        self.assertEqual(report["valid_ticks"], 17 + 22)  # Seen ends at 47. Unseen reaches the horizon at 52.
+        self.assertEqual(report["warmup_ticks"], 6)
+        self.assertEqual(report["contacts"], 0)
+        self.assertEqual(report["red_lights"], 1)
+        self.assertEqual(report["unseen_red"], 1)
+        expected_rate = 3600. / (39 * DT)
+        self.assertAlmostEqual(report["red_lights_per_hour"], expected_rate)
+        self.assertAlmostEqual(report["unseen_red_per_hour"], expected_rate)
+        self.assertEqual(report["reward_parts"]["red_lights"], reward.red_light)
+        self.assertNotIn("unseen_red", report["reward_parts"])
 
     def test_subset_observation_preserves_caller_order_and_matches_full_pack(self):
         env = ReplayEnv(self.bank, self.town, 4, **self.options)

@@ -121,33 +121,45 @@ class WorkerTests(unittest.TestCase):
 
     def test_collection_fatal_reset_matches_separate_commands(self):
         # One controlled stop line produces a live red on the first, second or
-        # final scored tick depending on release. The final case also autoresets.
+        # final scored tick depending on release. A hidden crossing stays live.
         with np.load(self.paths[0], allow_pickle=False) as archive:
             capture = dict(archive)
-        capture["route_signals"][0, 0] = capture["station"][30] + capture["ego_half"][0] - RED_PAST + .01
+        capture["route_signals"][0, 0] = capture["station"][48] + capture["ego_half"][0] - RED_PAST + .01
         primary = capture["light_id"] == 301
-        capture["light_state"][primary] = capture["light_seen"][primary] = 1
-        path = self.paths[0].with_name("red-test.npz")
+        capture["light_state"][primary] = 1
+        seen = capture.pop("light_seen")
+        path = self.paths[0].with_name("legacy-red-test.npz")  # Listed colour comes from light_state.
         np.savez(path, **capture)
-        pairs = np.column_stack((np.zeros(5, dtype=int), [30, 28, 41, 29, 23]))
-        sampler = FocusedStartSampler([(0, 27)], 1., content_sha256="red")
-        with WorkerReplayEnv([path], self.map_path, 5, workers=2, sampler=sampler,
-                             details=True, **self.options) as env:
+        seen[primary] = 0
+        capture["light_seen"] = seen
+        hidden = self.paths[0].with_name("hidden-red-test.npz")
+        np.savez(hidden, **capture)
+        pairs = [(0, 48), (0, 43), (0, 59), (0, 46), (1, 48)]
+        sampler = FocusedStartSampler([(0, 34)], 1., content_sha256="red")
+        options = dict(self.options, warmup_ticks=12)
+        with WorkerReplayEnv([path, hidden], self.map_path, 5, workers=2, sampler=sampler,
+                             details=True, **options) as env:
             env.reset(pairs)
             initial = env.snapshot()
             actions = self.actions.copy()
             actions[:, :, 0] = np.arange(1, 9) * 5.
             expected = []
-            for _ in range(8):
+            for _ in range(18):
                 result = env.step(actions)
                 fatal = (result.terms["red_lights"] + result.terms["contacts"]) > 0
                 rows = np.flatnonzero(fatal & ~result.done & ~result.warmup)
                 if len(rows):
                     env.reset(slots=rows)
                 expected.append((result, env.observe(), env.terminal_observation(result), env.focus_starts))
-            self.assertTrue(expected[2][0].terms["red_lights"][0])
-            self.assertTrue(expected[3][0].terms["red_lights"][3])
-            self.assertTrue(expected[4][0].terms["red_lights"][1] and expected[4][0].done[1])
+            self.assertEqual(expected[12][0].terms["red_lights"].tolist(), [1, 0, 0, 0, 0])
+            self.assertEqual(expected[13][0].terms["red_lights"].tolist(), [0, 0, 0, 1, 0])
+            self.assertEqual(expected[14][0].terms["red_lights"].tolist(), [0, 1, 0, 0, 0])
+            self.assertTrue(expected[14][0].done[1])
+            self.assertEqual(expected[12][0].terms["unseen_red"].tolist(), [0, 0, 0, 0, 1])
+            self.assertFalse(expected[12][0].done[4])
+            self.assertFalse(expected[13][0].warmup[4])
+            self.assertEqual(expected[13][0].ticks[4], 50)
+            self.assertTrue(expected[14][0].done[4])
             final = env.snapshot()
             env.restore(initial)
             for reference, obs, terminal, count in expected:

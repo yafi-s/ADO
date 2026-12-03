@@ -10,7 +10,7 @@ from .learner import advantages
 from .reward import CONTACT_KINDS, fatal_events
 
 
-_EVENTS = ("contacts", *(f"{kind}_contacts" for kind in CONTACT_KINDS), "red_lights")
+_EVENTS = ("contacts", *(f"{kind}_contacts" for kind in CONTACT_KINDS), "red_lights", "unseen_red")
 _STANDING_MPS = 0.2  # Same as the driving scorecard.
 
 

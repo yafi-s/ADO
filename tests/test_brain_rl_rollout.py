@@ -48,6 +48,7 @@ class ScriptedReplay:
         outside = np.array([False, False, False, self.age[3] == 2])
         terms["vehicle_contacts"][:] = [int(warmup[0]), 0, 1, 0]
         terms.update(contacts=terms["vehicle_contacts"], red_lights=np.array([0, 1, 0, 0]),
+                     unseen_red=np.array([int(self.age[0] <= 2), 0, 0, 0]),
                      offroad=np.array([int(self.age[0] <= 2), 0, 0, 0]),
                      oncoming=np.array([int(self.age[0] == 3), 0, 0, 0]),
                      progress_m=np.array([99. if warmup[0] else 2., -2., 0., 0. if outside[3] else .25]),
@@ -116,7 +117,7 @@ class FiveTickReplay:
 
     def step(self, paths):
         self.tick += 1
-        parts = {k: np.zeros(1, np.int32) for k in ("contacts", "red_lights", "offroad", "oncoming",
+        parts = {k: np.zeros(1, np.int32) for k in ("contacts", "red_lights", "unseen_red", "offroad", "oncoming",
                  "out_of_recording", *(f"{kind}_contacts" for kind in CONTACT_KINDS))}
         parts["progress_m"] = np.ones(1, np.float32)
         result = SimpleNamespace(done=np.array([self.tick == 5]), ego=np.zeros((1, 5)), terms=parts,
@@ -150,6 +151,8 @@ class RolloutTest(unittest.TestCase):
         self.assertAlmostEqual(stats["mean_episode_return"], (-80*2 - 40*2 + .25) / 5)
         self.assertEqual(stats["valid_ticks"], 7)
         self.assertEqual(stats["contacts"], 2)
+        self.assertEqual(stats["unseen_red"], 1)
+        self.assertAlmostEqual(stats["unseen_red_per_hour"], 1. / stats["driving_hours"])
         # Reward units per component, summed over the seven valid slot-ticks.
         self.assertEqual(stats["reward_parts"], dict(progress=1.75, offroad=-.5, oncoming=0.,
                          red_lights=-80., vehicle_contacts=-160., pedestrian_contacts=0.,
@@ -261,7 +264,7 @@ class RolloutTest(unittest.TestCase):
         self.assertAlmostEqual(result["progress_m"], 2.25)
         self.assertAlmostEqual(result["progress_m_per_hour"], 2.25 * 6000)
         self.assertAlmostEqual(result["standing_share"], 2/6)
-        for key in ("contacts", "vehicle_contacts", "red_lights"):
+        for key in ("contacts", "vehicle_contacts", "red_lights", "unseen_red"):
             self.assertEqual(result[key], 1)
             self.assertAlmostEqual(result[f"{key}_per_hour"], 6000)
         self.assertAlmostEqual(result["offroad_seconds_per_hour"], 600)
@@ -288,7 +291,7 @@ class RolloutTest(unittest.TestCase):
         def cut(paths):
             result = step(paths)
             outside = result.terms["out_of_recording"]
-            for key in ("progress_m", "vehicle_contacts", "red_lights", "offroad", "oncoming"):
+            for key in ("progress_m", "vehicle_contacts", "red_lights", "unseen_red", "offroad", "oncoming"):
                 result.terms[key][outside] = 13
             return result
         self.env.step = cut
@@ -296,6 +299,7 @@ class RolloutTest(unittest.TestCase):
         self.assertAlmostEqual(stats["reward_sum"], -238.75)
         self.assertEqual(stats["reward_parts"]["oncoming"], 0.)
         self.assertEqual(stats["contacts"], 2)
+        self.assertEqual(stats["unseen_red"], 1)
         self.assertEqual(samples["returns"][-1].item(), 21.)  # Endpoint bootstrap remains in return.
 
     def test_warmup_requires_a_per_slot_boolean_mask(self):
@@ -331,4 +335,6 @@ class RolloutTest(unittest.TestCase):
         self.assertEqual(stats["episodes"], 0)
         self.assertIsNone(stats["mean_episode_return"])
         self.assertIsNone(stats["contacts_per_hour"])
+        self.assertEqual(stats["unseen_red"], 0)
+        self.assertIsNone(stats["unseen_red_per_hour"])
         self.assertFalse(self.env.resets)

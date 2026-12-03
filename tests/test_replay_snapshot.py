@@ -142,6 +142,37 @@ class ReplaySnapshotTests(unittest.TestCase):
         self.assertSame(first.events, restored.events)
         self.assertSame(first.terms, restored.terms)
 
+    def test_warmup_warning_survives_release_and_restore_but_clears_on_episode_reset(self):
+        scene = self.bank.scenarios[0]
+        seen = np.zeros_like(scene.light_state)
+        seen[0, 0] = 2  # The only warning is the first warm-up observation.
+        self.bank = ScenarioBank([replace(scene, light_seen=seen, actor_kind=np.zeros_like(scene.actor_kind))])
+        options = dict(sampler=None, warmup_ticks=12, episode_ticks=12)
+        live = self.environment(**options)
+        obs = live.reset([(0, 12)] * 2)
+        np.testing.assert_array_equal(obs["controls"][:, 0, 3], [1, 1])
+        live.step(self.paths)
+        live.reset((0, 13), slots=[1])  # This new episode starts at tick 1 and misses the warning.
+        for _ in range(13):
+            live.step(self.paths)
+        self.assertTrue((live.elapsed_ticks > 0).all())
+        self.assertTrue((live.station + scene.ego_half[0] < 6.).all())  # Still short of the crossing.
+        state = live.snapshot()
+        restored, legacy = self.environment(**options), self.environment(**options)
+        restored.restore(state)
+        old = dict(state, version=1)
+        del old["seen_history"]
+        legacy.restore(old)
+        totals = np.zeros((3, 2), int)
+        while True:
+            original, copy, old_copy = (env.step(self.paths) for env in (live, restored, legacy))
+            self.assertSame(original.terms, copy.terms)
+            self.assertSame(original.events, copy.events)
+            totals += [copy.terms["red_lights"], copy.terms["unseen_red"], old_copy.terms["unseen_red"]]
+            if original.done.any():
+                break
+        np.testing.assert_array_equal(totals, [[1, 0], [0, 1], [1, 1]])
+
     def test_release_overlap_and_prior_slow_are_visible_after_restore(self):
         scene = self.bank.scenarios[0]
         ego = scene.ego.copy()
