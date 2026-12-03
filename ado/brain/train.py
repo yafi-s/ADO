@@ -1,14 +1,16 @@
 """Train the planner on extracted samples. Built for short, repeatable Colab runs.
 
-Everything is held on the GPU, so an epoch is a handful of large batches with
-no data loader. `--minutes` runs to a time budget; `--epochs` runs a fixed
-count. The run folder gets metrics.json, checkpoint.pt and brain.onnx.
+By default batches are prepared on the training device. With --workers, CPU
+processes prepare batches while the main process trains the network.
+Each epoch gets its own checkpoint and metrics. The run folder also gets
+metrics.json, checkpoint.pt and brain.onnx for the final selection.
 
 Trained weights are derived from Waymo data and are governed by the Waymo
 Dataset License Agreement for Non-Commercial Use. Keep them in private storage.
 """
 import argparse
 import copy
+from contextlib import ExitStack
 import hashlib
 import importlib
 import json
@@ -16,6 +18,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from typing import NamedTuple
 
@@ -23,6 +26,8 @@ import numpy as np
 import torch
 
 from . import scene
+from .batch_workers import BatchWorkers, to_device
+from .epoch_artifacts import begin_generation
 from .model import Brain, INPUTS, planning_loss
 
 MASKS = {"agents": "agent_mask", "lanes": "lane_mask", "controls": "control_mask"}
@@ -168,9 +173,18 @@ def turn_standing(inputs, share, *, target=None):
         from .pass_targets import label_box_gaps
         # Before designing a pass, jitter only boxes that the existing target still clears.
         times = torch.arange(4 * target.shape[1] + 1, device=target.device) * (scene.FUTURE_DT / 4)
-        gaps = label_box_gaps(target.float(), times, out)
-        unsafe = chosen & (gaps < 0.2).any(dim=1)
-        out[..., 2:4] = torch.where(unsafe[..., None], agents[..., 2:4], out[..., 2:4])
+        if target.device.type == "cpu":
+            # Each certificate depends only on one box and its row's target.
+            rows, slots = chosen.nonzero(as_tuple=True)
+            if len(rows):
+                gaps = label_box_gaps(target[rows].float(), times, out[rows, slots, None])
+                unsafe = (gaps[:, :, 0] < 0.2).any(dim=1)
+                rows, slots = rows[unsafe], slots[unsafe]
+                out[rows, slots, 2:4] = agents[rows, slots, 2:4]
+        else:
+            gaps = label_box_gaps(target.float(), times, out)
+            unsafe = chosen & (gaps < 0.2).any(dim=1)
+            out[..., 2:4] = torch.where(unsafe[..., None], agents[..., 2:4], out[..., 2:4])
     return dict(inputs, agents=out)
 
 
@@ -1224,7 +1238,7 @@ def heading_onto_route(data):
     return crossing
 
 
-def situations(data):
+def situations(data, *, crossing=None):
     """Label what the logged driver was doing, from the sample itself. Rare cases are scored and can be drawn more often."""
     future, speed = data["future"], data["ego"][:, 0].float()
     travel = future[:, -1].norm(dim=-1)
@@ -1250,7 +1264,8 @@ def situations(data):
     # for up to 4 s, does it come within 3 m of the route ahead? If so the car is waiting for it. If not, nothing
     # in the sample says why the car stays (parked, waiting for a rider, a light the map did not tie to the
     # route), and such samples teach a car at rest to stay at rest.
-    crossing = heading_onto_route(data)
+    if crossing is None:
+        crossing = heading_onto_route(data)
     groups["hold_waiting"] = groups["hold_unexplained"] & crossing
     # Giving way: slows hard, or stands, for a moving road user heading onto the route, with no light, sign or
     # car ahead to explain it. An unprotected turn across oncoming traffic and a pedestrian stepping out are here.
@@ -1391,6 +1406,33 @@ def export(model, path, example, *, pass_v2=False):
         expected_paths, expected_logits = model(*arguments)
     return max(float(np.abs(paths - expected_paths.numpy()).max()),
                float(np.abs(logits - expected_logits.numpy()).max()))
+
+
+def save_epoch(out, model, average, metrics, example=None, *, pass_v2=False):
+    """Save the epoch's training weights and optionally export its evaluated weights."""
+    epoch = metrics["epoch"]
+    metrics = dict(metrics, evaluated_weights="raw" if average is None else "ema")
+    checkpoint = dict(state=model.state_dict(), config=model.config, epoch=epoch, metrics=metrics)
+    if average is not None:
+        checkpoint["ema_state"] = average.state_dict()
+    with tempfile.TemporaryDirectory(prefix=".epoch-export-", dir=out) as staging:
+        staging = Path(staging)
+        weights = staging / f"checkpoint-epoch{epoch}.pt"
+        torch.save(checkpoint, weights)
+        weights.replace(out / weights.name)
+        report = staging / f"metrics-epoch{epoch}.json"
+        report.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf8")
+        report.replace(out / report.name)
+
+        if example is None:
+            return
+        planner = staging / f"brain-epoch{epoch}.onnx"
+        # The exporter works on a CPU copy. Keep any tracing side effects out of the training RNG.
+        with torch.random.fork_rng(devices=[]):
+            parity = export(model if average is None else average, planner, example, pass_v2=pass_v2)
+        if not math.isfinite(parity) or parity > 1e-2:
+            raise SystemExit(f"Epoch {epoch} ONNX export differs from PyTorch by {parity:.4f}.")
+        planner.replace(out / planner.name)
 
 
 def _pick_rows(mask, count):
@@ -1719,13 +1761,27 @@ def _extra_bend_pool(data, main_count, weights, share):
     return int(bends.sum())
 
 
+def build_training_batch(data, index, args, main_count, clear_to_go=None):
+    """Use the same input selection and augmentation for serial and worker-built batches."""
+    outcomes = {} if args.pass_v2 else None
+    inputs, future, pass_rows = training_examples(
+        inputs_at(data, index), data["future"][index], args,
+        clear_to_go=clear_to_go[index] if clear_to_go is not None else None,
+        outcomes=outcomes, extra_rows=(index >= main_count) if args.pass_v2 else None)
+    return inputs, future, pass_rows, outcomes
+
+
 def training_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--minutes", type=float, help="train to this time budget instead of an epoch count")
+    parser.add_argument("--export-every-epoch", action="store_true",
+                        help="also export an ONNX planner after each epoch")
     parser.add_argument("--batch", type=int, default=1024)
+    parser.add_argument("--workers", type=int, default=0,
+                        help="CPU batch-building processes (0 builds on the training device)")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--layers", type=int, default=4)
@@ -1863,6 +1919,8 @@ def training_parser():
 def main(argv=None):
     parser = training_parser()
     args = parser.parse_args(argv)
+    if args.workers < 0:
+        parser.error("--workers must be nonnegative")
     if not 0 <= args.pass_bend_share <= 1:
         parser.error("--pass-bend-share must be between 0 and 1")
     if not 0 <= args.route_offsets <= 1:
@@ -1874,30 +1932,50 @@ def main(argv=None):
     if not all(math.isfinite(w) and w >= 0 for w in (args.collision_weight, args.offroad_weight)):
         parser.error("--collision-weight and --offroad-weight must be finite and nonnegative")
 
+    with ExitStack() as resources:
+        return _train(args, resources)
+
+
+def _train(args, resources):
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "metrics.json").unlink(missing_ok=True)     # its presence means this run finished
+    started = time.time()
+    def training_device():
+        return torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
+
+    data_device = torch.device("cpu") if args.workers else training_device()
+    train = {k: torch.from_numpy(v).to(data_device) for k, v in load(args.data, "train", args.limit).items()}
+    main_count = len(train["ego"])
+    if args.extra:
+        more = load(args.extra, "train")
+        train = {k: torch.cat([v, torch.from_numpy(more[k]).to(data_device)]) for k, v in train.items()}
+        del more
+    count = len(train["ego"])
+    crossing = heading_onto_route(train) if args.stalls > 0 else None
+    clear_to_go = ~crossing if crossing is not None else None
+    pool = None
+    if args.workers:
+        pool = resources.enter_context(BatchWorkers(train, args, main_count, clear_to_go))
+        device = training_device()
+        print(f"Preparing batches in {args.workers} CPU workers for training on {device}.", flush=True)
+    else:
+        device = data_device
     torch.manual_seed(args.seed)
-    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
     amp = device.type == "cuda"
     if amp:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-    started = time.time()
-    train = {k: torch.from_numpy(v).to(device) for k, v in load(args.data, "train", args.limit).items()}
-    # Pick the checkpoint on some validation shards and score it on the others.
+
+    # Only the trainer needs validation data. Load it after forking the CPU workers.
     val_files = sorted(args.data.glob("val-*.npz"))
     separate = len(val_files) >= 2
     val = {k: torch.from_numpy(v).to(device)
            for k, v in load(args.data, "val", args.limit, val_files[0::2] if separate else None).items()}
     held = ({k: torch.from_numpy(v).to(device) for k, v in load(args.data, "val", args.limit, val_files[1::2]).items()}
             if separate else val)
-    main_count, extra_val = len(train["ego"]), None
-    if args.extra:
-        more = load(args.extra, "train")
-        train = {k: torch.cat([v, torch.from_numpy(more[k]).to(device)]) for k, v in train.items()}
-        if any(args.extra.glob("val-*.npz")):
-            extra_val = {k: torch.from_numpy(v).to(device) for k, v in load(args.extra, "val").items()}
-    count = len(train["ego"])
+    extra_val = None
+    if args.extra and any(args.extra.glob("val-*.npz")):
+        extra_val = {k: torch.from_numpy(v).to(device) for k, v in load(args.extra, "val").items()}
     print(f"{count} training, {len(val['ego'])} selection and {len(held['ego'])} scoring samples on {device} "
           f"({time.time() - started:.0f} s to load)."
           + (f" {count - main_count} of the training samples and {0 if extra_val is None else len(extra_val['ego'])} "
@@ -1907,6 +1985,7 @@ def main(argv=None):
                   modes=args.modes, speed_dropout=args.speed_dropout).to(device)
     if args.init:
         model.load_state_dict(torch.load(args.init, map_location=device)["state"])
+    begin_generation(args.out)
     step_model = torch.compile(model) if args.compile else model
     # The posted limit entered a trained network through weights that start at zero, and at the rate that suits
     # the rest they grew too slowly to matter in thousands of steps. They can be given their own, faster rate.
@@ -1920,18 +1999,18 @@ def main(argv=None):
     budget = args.minutes * 60 if args.minutes else None
 
     # Stops and pull-aways are rare in recorded driving. Drawing them more often is still real data.
-    train_groups, _ = situations(train)
+    train_groups, _ = situations(train, crossing=crossing)
     group_counts = {name: int(mask.sum()) for name, mask in train_groups.items()}
     print("Training situations: " + json.dumps(group_counts), flush=True)
     weights = None
     if args.emphasis > 1.0:
         extra = args.emphasis - 1.0
-        weights = torch.ones(count, device=device)
+        weights = torch.ones(count, device=data_device)
         weights[train_groups["signal"] | train_groups["brake"]] = 1.0 + extra / 4
         weights[train_groups["launch"]] = 1.0 + extra / 2
         weights[train_groups["yield"]] = args.emphasis        # the case the first model failed
     if args.idle_holds != 1.0:
-        weights = torch.ones(count, device=device) if weights is None else weights
+        weights = torch.ones(count, device=data_device) if weights is None else weights
         weights[train_groups["hold_idle"]] = args.idle_holds
     if args.off_route != 1.0:
         # Out of the route's lane and back: passing an obstacle or a slow car. A few seconds in each recorded drive.
@@ -1939,31 +2018,32 @@ def main(argv=None):
                           for start in range(0, count, 65536)]).max(dim=1).values > 1.0
         away[:main_count] = False       # Waymo's routes are looser than the simulator's: only the --extra drives count
         print(f"Out of the route's lane in {int(away.sum())} of the extra training samples.", flush=True)
-        weights = torch.ones(count, device=device) if weights is None else weights
+        weights = torch.ones(count, device=data_device) if weights is None else weights
         weights[away] *= args.off_route
     if args.give_way != 1.0:
-        weights = torch.ones(count, device=device) if weights is None else weights
+        weights = torch.ones(count, device=data_device) if weights is None else weights
         weights[train_groups["give_way"]] *= args.give_way
     extra_bends = 0
     if count > main_count:
         # Draw the extra samples as a fixed share of every pass, however few of them there are.
-        weights = torch.ones(count, device=device) if weights is None else weights
+        weights = torch.ones(count, device=data_device) if weights is None else weights
         weights[main_count:] *= (args.extra_share / (1.0 - args.extra_share)
                                  * weights[:main_count].sum() / weights[main_count:].sum())
         if args.pass_v2 and args.passes > 0 and args.pass_bend_share > 0:
             extra_bends = _extra_bend_pool(train, main_count, weights, args.pass_bend_share)
 
-    clear_to_go = ~heading_onto_route(train) if args.stalls > 0 else None
-
     average = copy.deepcopy(model).eval().requires_grad_(False) if args.ema > 0 else None
     use_aux = bool(args.collision_weight or args.offroad_weight)
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
+    deadline = time.monotonic() + budget if pool is not None and budget else None
     probed = saved = time.time()
     while not done:
         model.train()
-        order = (torch.randperm(count, device=device) if weights is None
+        order = (torch.randperm(count, device=data_device) if weights is None
                  else torch.multinomial(weights, count, replacement=True))
+        prepared = (pool.batches(order, args.batch, deadline=deadline, pin_device=device if amp else None)
+                    if pool is not None else None)
         running, batches, tick = 0.0, 0, time.time()
         samples, imitation_sum = 0, 0.0
         aux_totals = torch.zeros(5, dtype=torch.float64, device=device) if use_aux else None
@@ -1980,12 +2060,15 @@ def main(argv=None):
             rate = args.lr * min(1.0, progress / 0.05 + 1e-3) * (0.05 + 0.475 * (1 + math.cos(math.pi * progress)))
             for group in optimizer.param_groups:
                 group["lr"] = rate * group["scale"]
-            index = order[start:start + args.batch]
-            outcomes = {} if args.pass_v2 else None
-            inputs, future, pass_rows = training_examples(inputs_at(train, index), train["future"][index], args,
-                                                          clear_to_go=clear_to_go[index] if args.stalls > 0 else None,
-                                                          outcomes=outcomes,
-                                                          extra_rows=(index >= main_count) if args.pass_v2 else None)
+            if prepared is None:
+                batch = build_training_batch(train, order[start:start + args.batch], args, main_count, clear_to_go)
+            else:
+                batch = next(prepared, None)
+                if batch is None:
+                    done = True
+                    break
+                batch = to_device(batch, device)
+            inputs, future, pass_rows, outcomes = batch
             if args.passes > 0 and start == 0:
                 first_passes = f"  pass rows {int(pass_rows.sum())}/{len(future)} in first batch"
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
@@ -2042,6 +2125,8 @@ def main(argv=None):
                         "collision_follower_rows", "offroad_coverage_masked", "offroad_coverage_partial_rows",
                         "offroad_coverage_full_rows", "offroad_coverage_waypoints", "offroad_total_waypoints",
                         "offroad_supervised_rows", "offroad_supervised_waypoints")]).long()
+        if prepared is not None:
+            prepared.close()
         if not batches:
             break
         epoch += 1
@@ -2107,6 +2192,8 @@ def main(argv=None):
             history[-1]["pass_probe"] = pass_probe(judged, val, amp=amp)
             print("  pass targets: " + json.dumps(history[-1]["pass_targets"]), flush=True)
             print("  pass probe: " + json.dumps(history[-1]["pass_probe"]), flush=True)
+        example = inputs_at(val, slice(0, 32)) if args.export_every_epoch else None
+        save_epoch(args.out, model, average, history[-1], example, pass_v2=args.pass_v2)
         if time.time() - saved > 300:       # keep something scoreable if the session dies mid-run
             torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
             (args.out / "progress.json").write_text(json.dumps(history) + "\n", encoding="utf8")
@@ -2122,6 +2209,8 @@ def main(argv=None):
             saved = time.time()
         if not budget and step >= total_steps:
             done = True
+    if pool is not None:
+        pool.close()
     if best_state is None:
         raise SystemExit("Training produced no checkpoint.")
     model.load_state_dict(best_state)

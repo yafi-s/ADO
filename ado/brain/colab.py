@@ -34,6 +34,8 @@ from urllib.request import Request, urlopen
 import uuid
 import zipfile
 
+from .epoch_artifacts import EPOCH_ARTIFACT, begin_generation, generations
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PRIVATE = Path(r"A:\ADO-Private-Research\brain")
@@ -267,11 +269,17 @@ _zip = Path({_embed(archive)})
 if not _src.is_dir():
     print('ADO_PULL_MISSING', flush=True)
 else:
+    _generations = sorted(_src.glob('epoch-generation-*'))
     _part = _zip.with_name(_zip.name + '.part')
     with zipfile.ZipFile(_part, 'w', zipfile.ZIP_DEFLATED, compresslevel=3) as _packed:
         for _path in sorted(_src.rglob('*')):
-            if _path.is_file() and not _path.is_symlink():
-                _packed.write(_path, _path.relative_to(_src).as_posix())
+            _relative = _path.relative_to(_src)
+            if not _relative.parts[0].startswith('.epoch-export-') and _path.is_file() and not _path.is_symlink():
+                _packed.write(_path, _relative.as_posix())
+    if len(_generations) > 1 or _generations != sorted(_src.glob('epoch-generation-*')):
+        _part.unlink(missing_ok=True)
+        print('ADO_PULL_ROTATED', flush=True)
+        raise SystemExit(1)
     _part.replace(_zip)
     _h = hashlib.sha256()
     with _zip.open('rb') as _stream:
@@ -370,7 +378,7 @@ print('ADO_KEEPALIVE_DONE', flush=True)
 
 
 GUARD_PROGRESS = ("train.log", "progress.json", "checkpoint.pt", "checkpoint-metrics.json")
-GUARD_FINAL = ("metrics.json", "brain.onnx")
+GUARD_FINAL = ("checkpoint.pt", "brain.onnx", "metrics.json")
 
 
 def extract_argv(train_shards, val_shards, samples_per_scenario=None, part=None):
@@ -817,6 +825,7 @@ class Runner:
         state = self.session()
         name = state["name"]
         keeper, finished, scratch = None, set(), Path(tempfile.mkdtemp(prefix="ado-keepalive-"))
+        copied = {run: set() for run in runs}
         try:
             while True:
                 try:
@@ -828,16 +837,22 @@ class Runner:
                 busy = "Status: BUSY" in status
                 notes = []
                 for run in runs:
-                    try:
-                        listing = self.colab.run(["ls", "-s", name, f"{REMOTE_RUNS.lstrip('/')}/{run}"], timeout=60).split()
-                    except ColabError:
-                        listing = []
-                    done = "metrics.json" in listing
+                    listing = self._run_listing(name, run)
                     target = self.private / "runs" / run
                     target.mkdir(parents=True, exist_ok=True)
-                    for filename in GUARD_PROGRESS + (GUARD_FINAL if done else ()):
-                        if filename in listing:
-                            self._fetch(name, f"{REMOTE_RUNS}/{run}/{filename}", target / filename)
+                    markers = generations(listing)
+                    if len(markers) > 1:
+                        finished.discard(run)
+                        notes.append(f"{run}: preserving earlier epochs")
+                        continue
+                    marker = next(iter(markers), None)
+                    if marker and markers != generations(path.name for path in target.iterdir()):
+                        begin_generation(target, marker)
+                        copied[run].clear()
+                        finished.discard(run)
+                    done = self._guard_copy(name, run, target, listing, marker, copied[run])
+                    if listing and not done:
+                        finished.discard(run)
                     if done and run not in finished:
                         finished.add(run)
                         for licence in LICENSE_FILES:
@@ -860,6 +875,44 @@ class Runner:
                 keeper.kill()
             shutil.rmtree(scratch, ignore_errors=True)
 
+    def _run_listing(self, name, run):
+        try:
+            return set(self.colab.run(["ls", "-s", name, f"{REMOTE_RUNS.lstrip('/')}/{run}"], timeout=60).split())
+        except ColabError:
+            return set()
+
+    def _guard_copy(self, name, run, target, listing, marker, copied):
+        """Copy a generation's artifacts and publish its completion report last."""
+        if not listing:
+            return False
+        ended = "metrics.json" in listing
+        progress = [filename for filename in GUARD_PROGRESS if filename in listing
+                    and (not ended or filename not in GUARD_FINAL)]
+        epochs = {filename for filename in listing if EPOCH_ARTIFACT.fullmatch(filename)}
+        with tempfile.TemporaryDirectory(prefix=".guard-download-", dir=target) as directory:
+            staging = Path(directory)
+            remote = f"{REMOTE_RUNS}/{run}"
+            fetched = []
+            for filename in progress + sorted(epochs - copied):
+                if self._fetch(name, f"{remote}/{filename}", staging / filename):
+                    fetched.append(filename)
+            if ended and epochs <= copied.union(fetched):
+                for filename in GUARD_FINAL:
+                    if filename in copied:
+                        continue
+                    if filename not in listing or not self._fetch(name, f"{remote}/{filename}", staging / filename):
+                        break
+                    fetched.append(filename)
+            # The same aliases may appear after a restart while the files are downloading.
+            if fetched and marker and generations(self._run_listing(name, run)) != {marker}:
+                return False
+            for filename in fetched:
+                (staging / filename).replace(target / filename)
+                if filename in epochs or (ended and filename in GUARD_FINAL):
+                    copied.add(filename)
+        # Rolling logs remain best effort. Completion requires all epoch and final artifacts.
+        return ended and epochs.union(GUARD_FINAL) <= copied
+
     def _fetch(self, name, remote, local):
         pending = local.with_name(local.name + ".part")
         try:
@@ -867,13 +920,11 @@ class Runner:
             pending.replace(local)
         except (ColabError, OSError):
             pending.unlink(missing_ok=True)       # try again at the next round
+            return False
+        return True
 
     def _has_metrics(self, state, run):
-        try:
-            listing = self.colab.run(["ls", "-s", state["name"], f"{REMOTE_RUNS.lstrip('/')}/{run}"], timeout=60)
-        except ColabError:
-            return False
-        return "metrics.json" in listing.split()
+        return "metrics.json" in self._run_listing(state["name"], run)
 
     def pull(self, run):
         validate_run_name(run)
@@ -887,6 +938,8 @@ class Runner:
             return archive
         if "ADO_PULL_MISSING" in (line.strip() for line in lines):
             raise ColabError(f"No remote run directory {REMOTE_RUNS}/{run}.")
+        if "ADO_PULL_ROTATED" in (line.strip() for line in lines):
+            raise ColabError("The run rotated its epoch files while packaging. Retry the pull.")
         remote = find_marker(lines, "ADO_PULL")
         if remote is None or not HEX64.fullmatch(remote):
             raise ColabError(f"Pull did not confirm an archive (colab exit {code}).")
@@ -898,9 +951,15 @@ class Runner:
                            timeout=600)
             if sha256_file(pending) != remote:
                 raise ColabError("Downloaded run archive failed SHA-256 verification.")
+            with zipfile.ZipFile(pending) as packed:
+                markers = generations(packed.namelist())
+            if len(markers) > 1:
+                raise ColabError("The run rotated its epoch files while packaging. Retry the pull.")
             pending.replace(archive)
         finally:
             pending.unlink(missing_ok=True)
+        if markers and markers != generations(path.name for path in target.iterdir()):
+            begin_generation(target, next(iter(markers)))
         safe_extract(archive, target)
         for name in LICENSE_FILES:
             shutil.copy2(self.repo_root / name, target / Path(name).name)

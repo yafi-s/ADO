@@ -177,6 +177,7 @@ class BrainColabTests(unittest.TestCase):
     # ---------------------------------------------------------- bundle
 
     def test_bundle_contains_only_source_and_is_deterministic(self):
+        self.assertIn("ado/brain/epoch_artifacts.py", cb.bundle_members())
         members = cb.bundle_members(self.repo)
         self.assertEqual(members, ["ado/__init__.py", "ado/brain/__init__.py",
                                    "ado/brain/nets/model.py", "ado/brain/womd.py"])
@@ -368,17 +369,27 @@ class BrainColabTests(unittest.TestCase):
         self.record_session()
         ast.parse(cb.keepalive_script(["a", "b"]))
         folder = "content/brain-runs/big"
-        rounds = iter(["pid\ntrain.log\ncheckpoint.pt\n", "pid\ntrain.log\ncheckpoint.pt\nmetrics.json\nbrain.onnx\n"])
+        progress = "pid\ntrain.log\ncheckpoint.pt\ncheckpoint-epoch3.pt\nmetrics-epoch3.json\n"
+        finished = progress + "metrics.json\nbrain.onnx\nbrain-epoch3.onnx\nbrain-epoch4.onnx.part\n"
+        rounds = iter([progress] + [finished] * 5)
         real_run = self.fake.run
+        retry_paths = {f"/content/brain-runs/big/{name}" for name in
+                       ("brain-epoch3.onnx", "checkpoint.pt", "brain.onnx", "metrics.json")}
+        failures = set()
 
         def run(cmd, **kwargs):
             args = [str(c) for c in cmd][1:]
             if args[0] == "ls":
                 self.fake.listings[folder] = next(rounds)
+            if args[0] == "download" and args[3] in retry_paths - failures and "metrics.json" in self.fake.listings[folder]:
+                failures.add(args[3])
+                return subprocess.CompletedProcess(cmd, 1, "", "temporary download failure")
             return real_run(cmd, **kwargs)
         self.fake.run = run
         for name, body in (("train.log", b"epoch   3  loss 1.0\n"), ("checkpoint.pt", b"weights"),
-                           ("metrics.json", b"{}"), ("brain.onnx", b"onnx")):
+                           ("metrics.json", b"{}"), ("brain.onnx", b"onnx"),
+                           ("checkpoint-epoch3.pt", b"epoch weights"), ("metrics-epoch3.json", b'{"epoch": 3}'),
+                           ("brain-epoch3.onnx", b"epoch ONNX")):
             self.fake.remote_files[f"/content/brain-runs/big/{name}"] = body
         with patch.object(cb.time, "sleep", lambda seconds: None):
             code, out, err = self.main("guard", "--names", "big", "--interval", "1")
@@ -386,10 +397,71 @@ class BrainColabTests(unittest.TestCase):
         target = self.private / "runs" / "big"
         self.assertEqual((target / "checkpoint.pt").read_bytes(), b"weights")
         self.assertEqual((target / "brain.onnx").read_bytes(), b"onnx")
+        self.assertEqual((target / "checkpoint-epoch3.pt").read_bytes(), b"epoch weights")
+        self.assertEqual((target / "metrics-epoch3.json").read_bytes(), b'{"epoch": 3}')
+        self.assertEqual((target / "brain-epoch3.onnx").read_bytes(), b"epoch ONNX")
+        self.assertEqual(sum(call[0] == "download" and call[3].endswith("/checkpoint-epoch3.pt")
+                             for call in self.fake.calls), 1)
+        self.assertEqual(failures, retry_paths)
+        final_downloads = [Path(call[3]).name for call in self.fake.calls
+                           if call[0] == "download" and Path(call[3]).name in cb.GUARD_FINAL]
+        self.assertEqual(final_downloads[-3:], ["checkpoint.pt", "brain.onnx", "metrics.json"])
         self.assertTrue((target / "NOTICE.md").is_file())
         self.assertIn("epoch 3 loss 1.0", out)
         self.assertIn("big: finished", out)
         self.assertIn("exec", self.fake.subs())                   # an idle kernel got a keep-alive cell
+
+    def test_guard_preserves_local_epoch_files_on_a_replacement_run(self):
+        self.record_session()
+        folder = "content/brain-runs/big"
+        old, new = [f"epoch-generation-{digit * 32}" for digit in ("1", "2")]
+        old_progress = f"{old}\ncheckpoint-epoch1.pt\nbrain-epoch1.onnx\ncheckpoint-epoch2.pt\n"
+        new_final = f"{new}\ncheckpoint-epoch1.pt\ncheckpoint.pt\nbrain.onnx\nmetrics.json\n"
+        self.fake.remote_files.update({f"/{folder}/{name}": body for name, body in {
+            "checkpoint-epoch1.pt": b"earlier epoch 1", "checkpoint-epoch2.pt": b"earlier epoch 2",
+            "brain-epoch1.onnx": b"earlier ONNX", "metrics-epoch1.json": b"during rotation",
+            "checkpoint.pt": b"new final weights", "brain.onnx": b"new ONNX", "metrics.json": b"new final metrics",
+        }.items()})
+        phase = 0
+        listings = 0
+        real_run = self.fake.run
+
+        def run(cmd, **kwargs):
+            nonlocal listings
+            args = [str(c) for c in cmd][1:]
+            if args[0] == "ls":
+                listings += 1
+                if phase == 0:
+                    self.fake.listings[folder] = old_progress
+                elif phase == 1 and listings == 1:
+                    self.fake.listings[folder] = old_progress + "metrics-epoch1.json\n"
+                else:
+                    self.fake.listings[folder] = new_final
+            return real_run(cmd, **kwargs)
+
+        def sleep(seconds):
+            nonlocal phase, listings
+            phase += 1
+            listings = 0
+            self.assertLessEqual(phase, 2)
+            if phase == 2:
+                self.fake.remote_files[f"/{folder}/checkpoint-epoch1.pt"] = b"replacement epoch 1"
+
+        self.fake.run = run
+        with patch.object(cb.time, "sleep", sleep):
+            code, _, err = self.main("guard", "--names", "big", "--interval", "1")
+        self.assertEqual(code, 0, err)
+        target = self.private / "runs" / "big"
+        self.assertTrue((target / new).is_file())
+        self.assertEqual((target / "checkpoint-epoch1.pt").read_bytes(), b"replacement epoch 1")
+        self.assertFalse((target / "checkpoint-epoch2.pt").exists())
+        self.assertFalse((target / "brain-epoch1.onnx").exists())
+        archived, = (target / "previous-epochs").iterdir()
+        self.assertTrue((archived / old).is_file())
+        self.assertEqual((archived / "checkpoint-epoch1.pt").read_bytes(), b"earlier epoch 1")
+        self.assertEqual((archived / "checkpoint-epoch2.pt").read_bytes(), b"earlier epoch 2")
+        self.assertEqual((archived / "brain-epoch1.onnx").read_bytes(), b"earlier ONNX")
+        self.assertFalse((archived / "metrics-epoch1.json").exists())
 
     def test_extract_in_parts_issues_a_grant_per_batch(self):
         self.record_session()
@@ -553,20 +625,43 @@ class BrainColabTests(unittest.TestCase):
 
     def test_pull_verifies_and_extracts_with_license_files(self):
         self.record_session()
+        remote_runs = self.base / "remote"
+        run = remote_runs / "r1"
+        (run / "logs").mkdir(parents=True)
+        (run / ".epoch-export-pending").mkdir()
+        (run / "logs/curve.json").write_bytes(b"{}")
+        (run / "model.pt").write_bytes(b"weights")
+        (run / "checkpoint-epoch1.pt").write_bytes(b"epoch weights")
+        (run / "metrics-epoch1.json").write_bytes(b'{"epoch": 1}')
+        (run / "brain-epoch1.onnx").write_bytes(b"epoch ONNX")
+        (run / ".epoch-export-pending/brain-epoch2.onnx").write_bytes(b"incomplete")
+        old, new = [f"epoch-generation-{digit * 32}" for digit in ("1", "2")]
+        (run / new).touch()
+        target = self.private / "runs" / "r1"
+        target.mkdir(parents=True)
+        (target / old).touch()
+        (target / "checkpoint-epoch2.pt").write_bytes(b"earlier epoch weights")
+        (target / "metrics.json").write_bytes(b"earlier final metrics")
         archive = self.base / "remote.zip"
-        with zipfile.ZipFile(archive, "w") as packed:
-            packed.writestr("model.pt", b"weights")
-            packed.writestr("logs/curve.json", b"{}")
+        marker = io.StringIO()
+        with patch.object(cb, "REMOTE_RUNS", str(remote_runs)), contextlib.redirect_stdout(marker):
+            script = cb.pull_script("r1").replace(cb._embed("/content/brain-r1.zip"), cb._embed(str(archive)))
+            exec(script, {})
         payload = archive.read_bytes()
         self.fake.remote_files["/content/brain-r1.zip"] = payload
-        digest = hashlib.sha256(payload).hexdigest()
-        self.fake.exec_output["ado_pull.py"] = f"ADO_PULL {digest}\n"
+        self.fake.exec_output["ado_pull.py"] = marker.getvalue()
         code, out, err = self.main("pull", "--name", "r1")
         self.assertEqual(code, 0, err)
-        target = self.private / "runs" / "r1"
-        for name in ("brain-r1.zip", "model.pt", "logs/curve.json", "NOTICE.md",
+        for name in ("brain-r1.zip", "model.pt", "logs/curve.json", new, "checkpoint-epoch1.pt",
+                     "metrics-epoch1.json", "brain-epoch1.onnx", "NOTICE.md",
                      "WAYMO_DATASET_AGREEMENT.txt"):
             self.assertTrue((target / name).is_file(), name)
+        self.assertFalse((target / ".epoch-export-pending").exists())
+        self.assertFalse((target / "checkpoint-epoch2.pt").exists())
+        archived, = (target / "previous-epochs").iterdir()
+        self.assertTrue((archived / old).is_file())
+        self.assertEqual((archived / "checkpoint-epoch2.pt").read_bytes(), b"earlier epoch weights")
+        self.assertEqual((archived / "metrics.json").read_bytes(), b"earlier final metrics")
         shutil.rmtree(target)
         self.fake.exec_output["ado_pull.py"] = "ADO_PULL " + "f" * 64 + "\n"
         code, _, err = self.main("pull", "--name", "r1")
