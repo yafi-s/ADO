@@ -1381,7 +1381,7 @@ def _require(*modules):
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", module])
 
 
-def export(model, path, example, *, pass_v2=False):
+def export(model, path, example, *, pass_v2=False, threads=None):
     """Write the ONNX planner and return the largest difference from PyTorch on the example batch."""
     _require("onnx", "onnxruntime")
     import onnx
@@ -1403,7 +1403,13 @@ def export(model, path, example, *, pass_v2=False):
         entry = proto.metadata_props.add()
         entry.key, entry.value = "pass_v2", "1"  # select matching CARLA lane packing
     onnx.save(proto, str(path))
-    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    session_options = {}
+    if threads is not None:
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        session_options["sess_options"] = options
+    session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"], **session_options)
     paths, logits = session.run(["paths", "logits"], {name: example[name].numpy() for name in INPUTS})
     with torch.no_grad():
         expected_paths, expected_logits = model(*arguments)

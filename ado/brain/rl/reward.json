@@ -1,0 +1,18 @@
+{
+  "discount": 0.995,
+  "episode_ticks": 150,
+  "progress_min_m": 0.0,
+  "progress_max_m": 1.5,
+  "progress_weight": 1.0,
+  "offroad": -0.5,
+  "oncoming": -0.15,
+  "vehicle_contact": -40.0,
+  "vehicle_contact_per_mps": -8.0,
+  "cyclist_contact": -40.0,
+  "cyclist_contact_per_mps": -8.0,
+  "pedestrian_contact": -80.0,
+  "pedestrian_contact_per_mps": -10.0,
+  "object_contact": -10.0,
+  "object_contact_per_mps": -2.0,
+  "red_light": -40.0
+}
