@@ -13,7 +13,7 @@ from ..replay import MapPack, ReplayEnv, Scenario, ScenarioBank
 from ..replay.bench import nonnegative, positive, save_evidence
 from ..replay.data import seed_split
 from ..replay.fitted_response import FITTED_RESPONSE_NAME
-from .inputs import _read_starts, _within, scenario_paths, seed_range
+from .inputs import _within, fixed_evaluation_files, scenario_paths, seed_range
 from .learner import Learner, PPOConfig
 from .reward import RewardConfig
 from .rollout import evaluate
@@ -65,31 +65,27 @@ class _PairedPolicy:
 
 
 def _select_bank(args):
-    paths = scenario_paths(args.bank, args.map)
-    names = tuple(p.relative_to(args.bank).as_posix() for p in paths)
     pairs = None
     if args.eval_starts is not None:
-        _, fixed = _read_starts(args.eval_starts, names, "eval-starts")
-        selected = sorted({sid for sid, _ in fixed})
-        remap = {sid: row for row, sid in enumerate(selected)}
-        pairs = np.array([(remap[sid], tick) for sid, tick in fixed], dtype=np.intp)
+        paths, names, pairs = fixed_evaluation_files(args.bank, args.map, args.eval_starts)
     else:
-        selected = []
-        for sid, path in enumerate(paths):
+        paths = []
+        for path in scenario_paths(args.bank, args.map):
             # Filter archives using the small meta entry before loading scene arrays.
             with np.load(path, allow_pickle=False) as archive:
                 if "meta" not in archive:
                     raise ValueError(f"{path} has no scenario metadata")
                 seed = json.loads(archive["meta"].item())["seed"]
             if seed_split(seed) == args.split and _within(seed, args.eval_seeds):
-                selected.append(sid)
-    if not selected:
+                paths.append(path)
+        names = tuple(p.relative_to(args.bank).as_posix() for p in paths)
+    if not paths:
         raise ValueError(f"no scenario archives in the selected {args.split!r} split and seed range")
-    bank = ScenarioBank(Scenario.load(paths[sid]) for sid in selected)
+    bank = ScenarioBank(Scenario.load(path) for path in paths)
     if any(scenario.split != args.split or not _within(scenario.seed, args.eval_seeds)
            for scenario in bank.scenarios):
         raise ValueError("evaluation start list includes a scenario outside the selected split or seed range")
-    return bank, tuple(names[sid] for sid in selected), pairs
+    return bank, names, pairs
 
 
 def run(args):

@@ -91,8 +91,49 @@ def _encoder(inputs, dim, first=nn.Linear, **options):
     return nn.Sequential(first(inputs, dim, **options), nn.GELU(), nn.Linear(dim, dim))
 
 
+class CandidateCritic(nn.Module):
+    """Predict kept-path return, contact logit and progress in tens of metres per candidate."""
+
+    def __init__(self, dim, heads, layers):
+        super().__init__()
+        self.path = _encoder(2 * scene.FUTURE_STEPS, dim)
+        self.blocks = nn.ModuleList(Block(dim, heads, cross=True) for _ in range(layers))
+        self.norm = nn.LayerNorm(dim)
+        self.out = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 3))
+        # Preserve the planner's choices at attachment while letting this projection learn immediately.
+        nn.init.zeros_(self.out[-1].weight)
+        nn.init.zeros_(self.out[-1].bias)
+
+    def forward(self, tokens, mask, queries, paths):
+        x = queries + self.path(paths.flatten(2) / POSITION)
+        for block in self.blocks:
+            x = block(x, None, tokens, mask)
+        return self.out(self.norm(x))
+
+
+def _critic_tau(tau):
+    tau = float(tau)
+    if not math.isfinite(tau) or tau <= 0:
+        raise ValueError("critic tau must be finite and positive")
+    return tau
+
+
+def add_critic(brain, *, layers=2, tau=1.0):
+    """Attach a zero-output critic to a planner, preserving existing planner weights."""
+    if brain.critic is not None:
+        raise ValueError("planner already has a candidate critic")
+    if type(layers) is not int or layers < 0:
+        raise ValueError("critic layers must be a nonnegative integer")
+    tau = _critic_tau(tau)
+    critic = CandidateCritic(brain.config["dim"], brain.config["heads"], layers)
+    brain.critic = critic.to(brain.queries).train(brain.training)
+    brain.config["critic"] = dict(layers=layers, tau=tau)
+    return brain
+
+
 class Brain(nn.Module):
-    def __init__(self, dim=128, heads=4, layers=4, decoder_layers=2, modes=MODES, dropout=0.05, speed_dropout=0.0):
+    def __init__(self, dim=128, heads=4, layers=4, decoder_layers=2, modes=MODES, dropout=0.05, speed_dropout=0.0,
+                 critic=None):
         super().__init__()
         self.config = dict(dim=dim, heads=heads, layers=layers, decoder_layers=decoder_layers, modes=modes,
                            dropout=dropout, scene=scene.VERSION)
@@ -115,6 +156,14 @@ class Brain(nn.Module):
         control_scale = [POSITION, POSITION, 1, 1, 1, 1, 1]
         self.register_buffer("agent_scale", torch.tensor(agent_scale, dtype=torch.float32), persistent=False)
         self.register_buffer("control_scale", torch.tensor(control_scale, dtype=torch.float32), persistent=False)
+        self.critic = None
+        if critic is not None:
+            add_critic(self, **critic)
+
+    def set_critic_tau(self, tau):
+        if self.critic is None:
+            raise ValueError("changing critic tau requires an attached critic")
+        self.config["critic"]["tau"] = _critic_tau(tau)
 
     def forward(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
         """Returns paths (B, modes, FUTURE_STEPS, 2) in metres in the ego frame, and logits (B, modes)."""
@@ -124,10 +173,34 @@ class Brain(nn.Module):
 
     def forward_with_features(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
         """Also return the normalized decoder queries for a separate training-time value head."""
-        queries = self.normalized_queries(ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route)
-        return self.candidate_paths(queries), self.score(queries).squeeze(-1), queries
+        paths, logits, queries, predictions = self._candidate_outputs(ego, agents, agent_mask, lanes, lane_mask,
+                                                                       controls, control_mask, route)
+        if predictions is not None:
+            logits = logits + predictions[..., 0] / self.config["critic"]["tau"]
+        return paths, logits, queries
+
+    def forward_with_critic(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
+        """Return paths, unadjusted planner scores and the three predictions for each mode."""
+        paths, logits, _, predictions = self._candidate_outputs(ego, agents, agent_mask, lanes, lane_mask,
+                                                                controls, control_mask, route)
+        if predictions is None:
+            predictions = logits.new_zeros((*logits.shape, 3))
+        return paths, logits, predictions
+
+    def _candidate_outputs(self, *inputs):
+        if self.critic is None:
+            queries = self.normalized_queries(*inputs)
+            return self.candidate_paths(queries), self.score(queries).squeeze(-1), queries, None
+        tokens, mask, queries = self.scene_features(*inputs)
+        paths = self.candidate_paths(queries)
+        logits = self.score(queries).squeeze(-1)
+        return paths, logits, queries, self.critic(tokens, mask, queries, paths)
 
     def normalized_queries(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
+        return self.scene_features(ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route)[2]
+
+    def scene_features(self, ego, agents, agent_mask, lanes, lane_mask, controls, control_mask, route):
+        """Encode the scene and decode the normalized mode queries in one pass."""
         batch = ego.shape[0]
         tokens = torch.cat([
             (self.ego(ego) + self.kind[0])[:, None],
@@ -143,7 +216,7 @@ class Brain(nn.Module):
         queries = self.queries[None].expand(batch, -1, -1)
         for block in self.decoder:
             queries = block(queries, None, tokens, mask)
-        return self.norm(queries)
+        return tokens, mask, self.norm(queries)
 
     def candidate_paths(self, queries):
         steps = self.steps(queries).reshape(queries.shape[0], -1, scene.FUTURE_STEPS, 2) * STEP_SCALE

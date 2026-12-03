@@ -111,6 +111,8 @@ class Learner:
     def validate_score_cache(self):
         """After loading a checkpoint, verify the shared features and fixed paths against the anchor."""
         if self.score_cache:
+            if self.brain.config.get("critic") != self.anchor.config.get("critic"):
+                raise ValueError("score cache requires identical candidate critic settings")
             initial = dict((*self.anchor.named_parameters(), *self.anchor.named_buffers()))
             for name, tensor in (*self.brain.named_parameters(), *self.brain.named_buffers()):
                 if not name.startswith("score.") and not torch.equal(tensor, initial[name]):
@@ -123,6 +125,24 @@ class Learner:
                 return self.brain.normalized_queries(*inputs).float()
         return self.brain.normalized_queries(*inputs)
 
+    def _inference_policy(self, inputs):
+        """Keep planner heads and the per-mode score correction in full precision."""
+        if self.brain.critic is None:
+            queries = self._inference_queries(inputs)
+            paths = self.brain.candidate_paths(queries)
+            return paths, self.brain.score(queries).squeeze(-1), {"queries": queries}
+        if self.amp:
+            with torch.autocast("cuda", dtype=torch.float16):
+                tokens, mask, queries = self.brain.scene_features(*inputs)
+            tokens, queries = tokens.float(), queries.float()
+        else:
+            tokens, mask, queries = self.brain.scene_features(*inputs)
+        paths = self.brain.candidate_paths(queries)
+        predictions = self.brain.critic(tokens, mask, queries, paths)
+        bias = predictions[..., 0] / self.brain.config["critic"]["tau"]
+        logits = self.brain.score(queries).squeeze(-1) + bias
+        return paths, logits, {"queries": queries, "critic_bias": bias}
+
     def _logp(self, logits):
         return F.log_softmax(logits / self.config.temperature, dim=-1)
 
@@ -134,14 +154,13 @@ class Learner:
         return paths, self._logp(logits), self._value(queries)
 
     @torch.no_grad()
-    def act(self, observation, *, held_actions=None, return_queries=False):
+    def act(self, observation, *, held_actions=None, return_queries=False, return_cache=False):
         """Read today's paths for every slot. Negative held indices request a new draw."""
         inputs = _inputs(observation, self.device)
-        if return_queries or self.amp:
-            queries = self._inference_queries(inputs)
-            paths = self.brain.candidate_paths(queries)
-            logp = self._logp(self.brain.score(queries).squeeze(-1))
-            values = self._value(queries)
+        if return_queries or return_cache or self.amp:
+            paths, logits, cache = self._inference_policy(inputs)
+            logp = self._logp(logits)
+            values = self._value(cache["queries"])
         else:
             paths, logp, values = self._evaluate(inputs)
         if held_actions is None:
@@ -156,15 +175,15 @@ class Learner:
         rows = torch.arange(len(paths), device=self.device)
         chosen = paths[rows, actions[:, 0]]
         result = chosen.cpu().numpy(), actions[:, 0].cpu(), logp.gather(1, actions)[:, 0].cpu(), values.cpu()
-        return (*result, queries) if return_queries else result
+        if return_cache:
+            return (*result, cache)
+        return (*result, cache["queries"]) if return_queries else result
 
     @torch.no_grad()
     def greedy(self, observation, *, return_modes=False):
         inputs = _inputs(observation, self.device)
         if self.amp:
-            queries = self._inference_queries(inputs)
-            paths = self.brain.candidate_paths(queries)
-            logits = self.brain.score(queries).squeeze(-1)
+            paths, logits, _ = self._inference_policy(inputs)
         else:
             paths, logits = self.brain(*inputs)
         rows = torch.arange(len(paths), device=self.device)
@@ -180,11 +199,32 @@ class Learner:
         return self._value(self._inference_queries(_inputs(observation, self.device))).cpu()
 
     @torch.no_grad()
-    def pending_queries(self, observation, slots):
+    def pending_cache(self, observation, slots):
         """Convert decision starts saved by an older observation-based score checkpoint."""
-        batches = (slots[start:start + self.config.minibatch] for start in range(0, len(slots), self.config.minibatch))
-        return torch.cat([self._inference_queries(_inputs(observation, self.device, batch)).cpu()
-                          for batch in batches]).numpy()
+        parts = {}
+        for start in range(0, len(slots), self.config.minibatch):
+            batch = slots[start:start + self.config.minibatch]
+            inputs = _inputs(observation, self.device, batch)
+            if self.brain.critic is None:
+                cache = {"queries": self._inference_queries(inputs)}
+            else:
+                _, _, cache = self._inference_policy(inputs)
+            for key, tensor in cache.items():
+                parts.setdefault(key, []).append(tensor.cpu())
+        return {key: torch.cat(tensors).numpy() for key, tensors in parts.items()}
+
+    def validate_cached_rows(self, data):
+        bias = data.get("critic_bias")
+        if (bias is None) != (self.brain.critic is None):
+            raise ValueError("cached critic bias must match the planner's candidate critic")
+        if bias is not None and bias.shape != data["queries"].shape[:2]:
+            raise ValueError("cached critic bias requires one value per row and mode")
+
+    def _cached_logp(self, model, queries, samples, index):
+        logits = model.score(queries).squeeze(-1)
+        if model.critic is not None:
+            logits = logits + samples["critic_bias"][index].to(self.device)
+        return self._logp(logits)
 
     @torch.no_grad()
     def _anchor_targets(self, samples, count):
@@ -193,17 +233,19 @@ class Learner:
         for start in range(0, count, self.config.minibatch):
             index = slice(start, start + self.config.minibatch)
             if "queries" in samples:
-                logits = self.anchor.score(samples["queries"][index].to(self.device)).squeeze(-1)
+                queries = samples["queries"][index].to(self.device)
+                target = self._cached_logp(self.anchor, queries, samples, index)
             else:
                 reference, logits = self.anchor(*_inputs(samples["obs"], self.device, index))
                 paths.append(reference.cpu())
-            logp.append(self._logp(logits).cpu())
+                target = self._logp(logits)
+            logp.append(target.cpu())
         return torch.cat(paths) if paths else None, torch.cat(logp)
 
     def _evaluate_rows(self, samples, index):
         if "queries" in samples:
             queries = samples["queries"][index].to(self.device)
-            return None, self._logp(self.brain.score(queries).squeeze(-1)), self._value(queries)
+            return None, self._cached_logp(self.brain, queries, samples, index), self._value(queries)
         return self._evaluate(_inputs(samples["obs"], self.device, index))
 
     def _supervised_loss(self, batch):
@@ -217,8 +259,10 @@ class Learner:
         """Optimize valid, flattened rollout rows. supervised optionally yields imitation batches."""
         cfg, device = self.config, self.device
         actions = samples["actions"]
-        if "queries" in samples and not self.score_cache:
-            raise ValueError("cached queries require score scope with score caching enabled")
+        if "queries" in samples:
+            if not self.score_cache:
+                raise ValueError("cached queries require score scope with score caching enabled")
+            self.validate_cached_rows(samples)
         count = len(actions)
         if not count:
             raise ValueError("PPO update requires valid rollout rows")

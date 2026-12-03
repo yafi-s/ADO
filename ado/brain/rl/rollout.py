@@ -7,6 +7,7 @@ import torch
 
 from ..replay.data import DT
 from .learner import advantages
+from .obstacles import ObstacleBatch, obstacle_starts, obstacle_summary
 from .reward import CONTACT_KINDS, fatal_events
 
 
@@ -53,7 +54,7 @@ class _HeldChoices:
 
     def __init__(self, width, hold_ticks):
         self.hold_ticks = hold_ticks
-        self.data = {}  # Either scene observations or fixed normalized queries at decision starts.
+        self.data = {}  # Scene observations or frozen score inputs at decision starts.
         self.actions = np.zeros(width, np.int64)
         self.logp = np.zeros(width, np.float32)
         self.values = np.zeros(width, np.float32)
@@ -105,7 +106,8 @@ class _HeldChoices:
             getattr(held, key)[slots] = a
         if np.any(held.durations[slots] < 1) or np.any(held.durations[slots] >= hold) or np.any(held.actions < 0):
             raise ValueError("invalid pending choice action or duration")
-        data = {"queries": state["queries"]} if "queries" in state else state["obs"]
+        data = ({key: state[key] for key in ("queries", "critic_bias") if key in state}
+                if "queries" in state else state["obs"])
         for key, field in data.items():
             a = np.asarray(field)
             if a.ndim < 1 or len(a) != len(slots):
@@ -232,9 +234,12 @@ def collect(env, learner, horizon, reward, *, tracker=None, hold_ticks=1):
     cache = getattr(learner, "score_cache", False)
     if cache and held.data and "queries" not in held.data:
         slots = np.flatnonzero(held.durations)
-        queries = learner.pending_queries(held.data, slots)
-        held.data = {"queries": np.empty((width, *queries.shape[1:]), dtype=queries.dtype)}
-        held.data["queries"][slots] = queries
+        converted = learner.pending_cache(held.data, slots)
+        held.data = {key: np.empty((width, *a.shape[1:]), dtype=a.dtype) for key, a in converted.items()}
+        for key, array in converted.items():
+            held.data[key][slots] = array
+    elif cache and held.data:
+        learner.validate_cached_rows(held.data)
     elif not cache and "queries" in held.data:
         raise ValueError("pending cached queries require score caching to remain enabled")
     metrics = _Metrics(tracker)
@@ -266,8 +271,7 @@ def collect(env, learner, horizon, reward, *, tracker=None, hold_ticks=1):
         holding = held.durations > 0
         options = {"held_actions": np.where(holding, held.actions, -1)} if holding.any() else {}
         if cache:
-            paths, action, likelihood, prediction, queries = learner.act(obs, return_queries=True, **options)
-            decision_data = {"queries": queries}
+            paths, action, likelihood, prediction, decision_data = learner.act(obs, return_cache=True, **options)
         else:
             paths, action, likelihood, prediction = learner.act(obs, **options)
             decision_data = obs
@@ -367,6 +371,8 @@ def evaluate(env, learner, starts, reward, *, compact=False):
         raise ValueError("evaluation requires a nonempty array of integer (scenario, tick) pairs")
     width = env.batch_size
     metrics = _Metrics(TrackReturns(width))
+    obstacle_rows = []
+    hazards_listed = False
     steps = 0
     for offset in range(0, len(starts), width):
         pairs = starts[offset:offset + width]
@@ -376,6 +382,18 @@ def evaluate(env, learner, starts, reward, *, compact=False):
         # Every measured slot closed its tracker entry at the previous batch's boundary.
         slots = np.flatnonzero(active) if compact and not active.all() else None
         obs = env.reset(pairs) if slots is None else env.reset(pairs, observe=False)
+        requested = starts[offset:offset + width]  # Exclude repeated padding from the obstacle cohort.
+        if hasattr(env, "obstacle_starts"):
+            rows = env.obstacle_starts(requested)
+        elif hasattr(env, "bank"):
+            rows = obstacle_starts(env.bank, requested, env.episode_ticks)
+        else:
+            rows = None
+        hazards_listed |= rows is not None
+        for slot, row in (rows or {}).items():
+            row["start_index"] = offset + slot
+            obstacle_rows.append(row)
+        obstacles = ObstacleBatch(rows, width) if rows else None
         if slots is not None:
             obs = env.observe(slots=slots)
         while active.any():
@@ -387,10 +405,16 @@ def evaluate(env, learner, starts, reward, *, compact=False):
                 batch[slots] = paths
                 paths = batch
             result = env.step(paths)
-            _, _, _, end = metrics.record(result, reward, active)
+            _, valid, _, end = metrics.record(result, reward, active)
+            if obstacles is not None:
+                obstacles.record(result, valid, end)
             active &= ~end
             steps += 1
             if active.any():
                 slots = np.flatnonzero(active) if compact and not active.all() else None
                 obs = env.observe() if slots is None else env.observe(slots=slots)
-    return dict(**metrics.summary(), vector_steps=steps, executed_slot_ticks=steps * width, fixed_start_count=len(starts))
+    report = dict(**metrics.summary(), vector_steps=steps, executed_slot_ticks=steps * width,
+                  fixed_start_count=len(starts))
+    if hazards_listed:
+        report["obstacles"] = obstacle_summary(obstacle_rows)
+    return report

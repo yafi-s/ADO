@@ -14,6 +14,7 @@ from ..replay import MapPack, ReplayEnv, Scenario, ScenarioBank, StepResult
 from ..replay.env import _size
 from ..replay.scoring import _DIAGNOSTIC, _SCORED
 from . import reward
+from .obstacles import obstacle_starts
 
 
 _OBS = {k: (np.bool_ if dt == np.bool_ else np.float32, shape)
@@ -134,6 +135,8 @@ class _Shard:
             self.publish_state()
         elif op == "snapshot":
             return env.snapshot()
+        elif op == "obstacle_starts":
+            return obstacle_starts(env.bank, arg, env.episode_ticks)
         elif op == "restore":
             env.restore(arg)
             self.publish_state()
@@ -448,6 +451,10 @@ class WorkerReplayEnv:
         states = self._all("snapshot")
         return dict(version="worker-replay-1", batch_size=self.batch_size, workers=self.workers,
                     shards=[states[i] for i in range(self.workers)])
+
+    def obstacle_starts(self, pairs):
+        # Each shard has the same bank. Read metadata once for the requested releases.
+        return self._request("obstacle_starts", {0: pairs})[0]
 
     def restore(self, state):
         if (not isinstance(state, dict) or state.get("version") != "worker-replay-1"

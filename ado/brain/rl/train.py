@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import random
 from time import perf_counter
 
@@ -155,16 +156,27 @@ def _starting_planner(path, lane):
         return _load_checkpoint(path, hint)
 
 
-def _export_planners(out, observation, lane, threads):
+def export_planner(brain, path, observation, lane, threads):
+    """Publish a single planner after checking its ONNX paths and logits against PyTorch."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     example = {name: torch.from_numpy(array[:2]) for name, array in observation.items()}
-    for name, source in (("best", out / "best.pt"), ("last", latest(out))):
-        brain, _, _ = _load_checkpoint(source, lane)
-        staging = out / f".{name}.onnx.tmp"
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as staged:
+        staging = Path(staged.name)
+    try:
         with torch.random.fork_rng(devices=[]):
             error = export(brain, staging, example, pass_v2=lane, threads=threads)
         if not math.isfinite(error) or error > 1e-2:
-            raise ValueError(f"{name} ONNX differs from the checkpoint by {error:.6g}")
-        staging.replace(out / f"{name}.onnx")
+            raise ValueError(f"{path.name} ONNX differs from the checkpoint by {error:.6g}")
+        staging.replace(path)
+        return error
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _export_planners(out, observation, lane, threads):
+    for name, source in (("best", out / "best.pt"), ("last", latest(out))):
+        brain, _, _ = _load_checkpoint(source, lane)
+        export_planner(brain, out / f"{name}.onnx", observation, lane, threads)
 
 
 def run(args):
@@ -274,6 +286,8 @@ def run(args):
                 prior_settings["score_cache"] = learner.score_cache
             if prior_settings != settings:
                 raise ValueError("resume inputs or training settings differ from the checkpoint")
+            if saved["config"].get("critic") != learner.brain.config.get("critic"):
+                raise ValueError("resume candidate critic configuration differs from the starting planner")
             completed = saved["iteration"]
             if args.iters < completed:
                 raise ValueError(f"the run already completed {completed} iterations")

@@ -126,7 +126,19 @@ def scenario_paths(folder, map_path):
                         key=lambda p: p.relative_to(folder).as_posix()))
 
 
-def load_selection(folder, map_path, starts_path, train_seeds=None, eval_seeds=None):
+def fixed_evaluation_files(folder, map_path, starts_path):
+    """Resolve fixed starts against the whole bank, returning only the needed archives."""
+    folder = Path(folder)
+    paths = scenario_paths(folder, map_path)
+    names = tuple(p.relative_to(folder).as_posix() for p in paths)
+    _, pairs = _read_starts(starts_path, names, "eval-starts")
+    used = sorted({sid for sid, _ in pairs})
+    local = {sid: index for index, sid in enumerate(used)}
+    return (tuple(paths[sid] for sid in used), tuple(names[sid] for sid in used),
+            np.array([(local[sid], tick) for sid, tick in pairs], dtype=np.intp))
+
+
+def load_selection(folder, map_path, starts_path=None, train_seeds=None, eval_seeds=None):
     folder = Path(folder)
     paths = scenario_paths(folder, map_path)
     if not paths:
@@ -143,7 +155,7 @@ def load_selection(folder, map_path, starts_path, train_seeds=None, eval_seeds=N
             seed_split(seed)
             seeds.append(seed)
             towns.append(meta.get("map"))
-    _, pairs = _read_starts(starts_path, names, "eval-starts")
+    pairs = [] if starts_path is None else _read_starts(starts_path, names, "eval-starts")[1]
     for sid, tick in pairs:
         if seed_split(seeds[sid]) != "train" or not _within(seeds[sid], eval_seeds):
             raise ValueError(f"eval start {names[sid]} at tick {tick} is outside the selected training-split seeds")
@@ -168,7 +180,7 @@ def load_selection(folder, map_path, starts_path, train_seeds=None, eval_seeds=N
                     training_seeds=sorted({seeds[i] for i in train_ids}),
                     evaluation_seeds=sorted({seeds[i] for i in eval_ids}))
     return PoolSelection(tuple(paths[i] for i in train_ids), tuple(paths[i] for i in eval_ids),
-                         np.array([(eval_index[i], tick) for i, tick in pairs], dtype=np.intp), manifest,
+                         np.array([(eval_index[i], tick) for i, tick in pairs], dtype=np.intp).reshape(-1, 2), manifest,
                          names, tuple(seeds), frozenset(held_seeds), train_ids)
 
 

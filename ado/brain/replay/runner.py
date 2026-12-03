@@ -212,6 +212,8 @@ class BatchedPolicy:
         """Return one ego-frame path per slot, choosing the first highest logit."""
         return self.select(observation)[0]
 
+    greedy = act
+
 
 def run_episodes(env, policy, episodes):
     """Return the first requested episode completions from fresh replay slots.
