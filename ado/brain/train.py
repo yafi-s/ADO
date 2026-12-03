@@ -1491,7 +1491,8 @@ def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=
     inputs, target, passing, waiting = pass_targets.design(
         inputs, future, 1.0, args.passes_occupied, args.passes_crawling,
         lanes=lanes, stand_off=args.stand_off, ease=args.ease, available=chosen,
-        stop_short=args.pass_stop_short, outcomes=braking, continuation=continuation)
+        stop_short=args.pass_stop_short, outcomes=braking, continuation=continuation,
+        target_mask=outcomes.get("rollout_targets") if outcomes is not None else None)
     made = passing | waiting
     if braking is not None:
         made |= braking["stop_short"]
@@ -1508,7 +1509,8 @@ def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=
 CONTROL_QUEUE_GAP = 3.0  # metres from the stopped vehicle's nose to its own red light or stop line
 
 
-def _stationary_examples(original, staged, future, slots, lanes, args, *, continuation=None, source=None, braking=None):
+def _stationary_examples(original, staged, future, slots, lanes, args, *, continuation=None, source=None,
+                         braking=None, target_mask=None):
     """Certify a pass, a traffic wait, or an ordinary stop for each newly proposed stationary box."""
     from . import pass_targets
     n, device = len(future), future.device
@@ -1544,11 +1546,15 @@ def _stationary_examples(original, staged, future, slots, lanes, args, *, contin
         def remember(indices, *trajectory):
             continuation(source[pick[indices]], *trajectory)
         panel = {} if braking is not None else None
+        blockers = torch.zeros_like(rows["agent_mask"]) if target_mask is not None else None
         _, paths, go, wait = pass_targets.design(rows, future[pick], 1.0, 0.0, 0.0, lanes=lanes.select(pick),
                                                  blocker_index=slots[pick], stand_off=args.stand_off, ease=args.ease,
                                                  stop_short=args.pass_stop_short, outcomes=panel,
+                                                 target_mask=blockers,
                                                  continuation=remember if continuation is not None else None)
         goal[pick], passing[pick], waiting[pick] = paths, go, wait
+        if blockers is not None:
+            target_mask[source[pick]] = blockers
         if panel is not None:
             for key, values in panel.items():
                 braking[key][source[pick]] |= values
@@ -1570,6 +1576,8 @@ def _stationary_examples(original, staged, future, slots, lanes, args, *, contin
         clear = ~((gap <= .05) & (seen & ~following)[:, None]).any((1, 2))
         goal[idx[clear]] = held[clear].to(goal.dtype)
         stop[idx] = clear
+    if target_mask is not None:
+        target_mask[source[stop], slots[stop]] = True
     return goal, passing, waiting, stop, stop & queued
 
 
@@ -1619,7 +1627,8 @@ def obstacle_examples(inputs, future, args, available, *, outcomes=None, lanes=N
         original = {key: value[batch_rows] for key, value in inputs.items()}
         paths, go, wait, stop, queue = _stationary_examples(
             original, local, future[batch_rows], slots[static], road.select(static_in_panel), args,
-            continuation=continuation, source=batch_rows, braking=outcomes if args.pass_stop_short else None)
+            continuation=continuation, source=batch_rows, braking=outcomes if args.pass_stop_short else None,
+            target_mask=outcomes.get("rollout_targets") if outcomes is not None else None)
         target[static], passing[batch_rows], waiting[batch_rows], stopping[batch_rows] = paths, go, wait, stop
         queued[batch_rows] = queue
         keep[static] = go | wait | stop
@@ -1662,6 +1671,8 @@ def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, 
     if args.pass_v2:
         from .pass_kinematics import limit_launch
         from .pass_probes import offset_rows
+        if outcomes is not None and getattr(args, "rollout_rows", 0.):
+            outcomes["rollout_targets"] = torch.zeros_like(inputs["agent_mask"])
         # Place and orient the surrounding traffic before designing a manoeuvre through it.
         if args.company:
             inputs, future = add_company(inputs, future, args.company)
@@ -1972,6 +1983,17 @@ def training_parser():
                         help="score holds and kinematic rollouts every epoch; also enabled by any of these training changes")
     safety.add_argument("--gates", action="store_true", help="write a per-epoch verdict and continue training")
     add_gate_arguments(safety)
+    replay = parser.add_argument_group("training on the planner's visited states")
+    replay.add_argument("--rollout-rows", type=float, default=0., metavar="SHARE",
+                        help="fraction of each optimizer batch drawn from labelled training rollouts")
+    replay.add_argument("--rollout-every", type=int, default=256, metavar="STEPS",
+                        help="collect at step zero and every N optimizer updates afterwards")
+    replay.add_argument("--rollout-buffer", type=int, default=4096, metavar="ROWS",
+                        help="maximum number of labelled observations kept in CPU memory")
+    replay.add_argument("--rollout-scenes", type=int, default=16, help="training starts per collection")
+    replay.add_argument("--legacy-rollout", action="store_true",
+                        help="use first-chord dynamics for probe scoring and training collection")
+    replay.add_argument("--legacy-rollout-sampling", action="store_true", help="score the original four-start probe")
     return parser
 
 
@@ -1980,6 +2002,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.workers < 0:
         parser.error("--workers must be nonnegative")
+    if not 0 <= args.rollout_rows <= 1:
+        parser.error("--rollout-rows must be between 0 and 1")
+    if min(args.rollout_every, args.rollout_buffer, args.rollout_scenes) < 1:
+        parser.error("--rollout-every, --rollout-buffer and --rollout-scenes must be positive")
     if not 0 <= args.pass_bend_share <= 1:
         parser.error("--pass-bend-share must be between 0 and 1")
     if not 0 <= args.route_offsets <= 1:
@@ -2105,7 +2131,12 @@ def _train(args, resources):
     use_aux = bool(args.collision_weight or args.offroad_weight or args.stillness_weight)
     safety_flags = ("stillness_weight", "stable_offroad_heading", "pass_stop_short", "pass_mid_share",
                     "safety_probes", "gates")
-    score_safety = any(getattr(args, key) for key in safety_flags)
+    replay = None
+    if args.rollout_rows:
+        from .rollout_training import RolloutTraining
+        replay = RolloutTraining(args)
+    score_safety = (any(getattr(args, key) for key in safety_flags) or replay is not None
+                    or args.legacy_rollout or args.legacy_rollout_sampling)
     best_epoch = 0
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
@@ -2130,6 +2161,8 @@ def _train(args, resources):
             exclusions = torch.zeros(8, dtype=torch.long, device=device)
             recovery_requested = recovery_eligible = recovery_checked = 0
         first_passes = ""
+        if replay is not None:
+            replay.begin_epoch()
         for start in range(0, count, args.batch):
             progress = (time.time() - begun) / budget if budget else step / total_steps
             if progress >= 1.0:
@@ -2145,6 +2178,12 @@ def _train(args, resources):
                 if batch is None:
                     done = True
                     break
+            if replay is not None:
+                events = len(replay.collections)
+                batch, draw = replay.prepare(batch, order[start:start + args.batch], model, average)
+                if len(replay.collections) > events:
+                    print("  rollout collection " + json.dumps(replay.collections[-1]), flush=True)
+            if prepared is not None:
                 batch = to_device(batch, device)
             inputs, future, pass_rows, outcomes = batch
             if args.passes > 0 and start == 0:
@@ -2175,8 +2214,11 @@ def _train(args, resources):
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scale = scaler.get_scale() if replay is not None and amp else None
             scaler.step(optimizer)
             scaler.update()
+            if replay is not None and (scale is None or scaler.get_scale() >= scale):
+                replay.record_update(draw)
             if average is not None:
                 # A running average of the weights: steadier from run to run than wherever the last steps ended.
                 keep = min(args.ema, (1.0 + step) / (10.0 + step))
@@ -2230,6 +2272,9 @@ def _train(args, resources):
                             collision_masked_fraction=collision_masked if args.collision_weight else None,
                             offroad_masked_fraction=offroad_masked if args.offroad_weight else None,
                             val_ade=ade, val_min_ade=min_ade, seconds=time.time() - tick))
+        if replay is not None:
+            history[-1]["rollout_training"] = replay.epoch_report()
+            print("  rollout buffer " + json.dumps(history[-1]["rollout_training"]["buffer"]), flush=True)
         score, note = ade, ""
         if extra_val is not None:
             extra_ade = float(_ade(predict(judged, extra_val, amp=amp)[0], extra_val["future"]).mean())
@@ -2289,12 +2334,13 @@ def _train(args, resources):
             print("  pass probe: " + json.dumps(history[-1]["pass_probe"]), flush=True)
         if score_safety:
             from .planner_probes import torch_predictor, score_probes, evaluate_gates, gate_thresholds
-            scored = score_probes(torch_predictor(judged), held)
+            from .rollout_probe import format_cohort_table
+            scored = score_probes(torch_predictor(judged), held, legacy_dynamics=args.legacy_rollout,
+                                  legacy_sampling=args.legacy_rollout_sampling)
             history[-1].update(scored)
             hold, rollout = scored["hold_probe"], scored["rollout_probe"]
             print("  hold probe " + json.dumps(hold.get("overall", hold)), flush=True)
-            touches = {k: v["touched"] for k, v in rollout.get("cohorts", {}).items()}
-            print("  rollout touches " + json.dumps(touches or rollout), flush=True)
+            print(format_cohort_table(rollout) if "cohorts" in rollout else json.dumps(rollout), flush=True)
             if args.gates:
                 verdict = history[-1]["gates"] = evaluate_gates(hold, rollout, **gate_thresholds(args))
                 print("  gates " + ("passed" if verdict["passed"] else "failed") + " " +
@@ -2345,7 +2391,9 @@ def _train(args, resources):
     report = dict(
         scene=scene.VERSION, config=model.config, parameters=sum(p.numel() for p in model.parameters()),
         arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()
-                   if score_safety or not (k in safety_flags or k.startswith("gate_"))},
+                   if (score_safety or not (k in safety_flags or k.startswith("gate_")))
+                   and (replay is not None or not k.startswith("rollout_"))
+                   and (not k.startswith("legacy_rollout") or v)},
         device=torch.cuda.get_device_name(0) if amp else "cpu", torch=torch.__version__,
         train_samples=count, extra_train_samples=count - main_count, train_situations=group_counts, epochs=epoch, unusable_batches=skipped, steps=step, train_seconds=time.time() - begun,
         total_seconds=time.time() - started, onnx_max_difference=parity,

@@ -11,7 +11,9 @@ COHORTS = ("cone_straight", "cone_bend", "stalled_moving", "stalled_from_rest",
            "taper_from_rest", "double_parked_van", "red_line", "walker", "stopped_queue")
 PASSING = COHORTS[:6]
 DEFAULT_HELDOUT_LIMIT = 1024
-DEFAULT_PER_COHORT = 4
+DEFAULT_PER_COHORT = 16
+DEFAULT_RED_STARTS = 20
+LEGACY_PER_COHORT = 4
 DEFAULT_STEPS = 20
 DT = scene.FUTURE_DT
 L, W = scene.EGO_HALF_LENGTH, scene.EGO_HALF_WIDTH
@@ -70,14 +72,21 @@ class Case:
     sides: tuple = (1, -1)
 
 
-def _fixture(cohort, index):
+def _fixture(cohort, index, *, side=None, width=None, approach=None, bend_degrees=None, speed=None,
+             walker_gap=None, red_gap=None, cone_spacing=2.5, cone_lean=.45, van_offset=1.35,
+             stalled_offset=0., queue_spacing=7.):
     # Deterministic changes of speed, adjacent width, approach distance and bend direction.
-    side = 1 if index % 2 == 0 else -1
-    width = 3.45 + .4 * ((index * 41 % 101) / 100)
-    approach = 16. + 4. * ((index * 23 % 101) / 100)
-    k = math.radians(26. + 13. * ((index * 43 % 101) / 100)) / 40. * (1 if index % 4 < 2 else -1)
-    if cohort != "cone_bend":
-        k = 0.
+    if side is None:
+        side = 1 if index % 2 == 0 else -1
+    if width is None:
+        width = 3.45 + .4 * ((index * 41 % 101) / 100)
+    if approach is None:
+        approach = {"taper_from_rest": 10. + (index % 3), "stopped_queue": 11., "stalled_from_rest": 10.}.get(
+            cohort, 16. + 4. * ((index * 23 % 101) / 100))
+    if bend_degrees is None:
+        bend_degrees = ((26. + 13. * ((index * 43 % 101) / 100)) * (1 if index % 4 < 2 else -1)
+                        if cohort == "cone_bend" else 0.)
+    k = math.radians(bend_degrees) / 40.
 
     def geometry(s, offset=0.):
         s = np.asarray(s)
@@ -94,6 +103,8 @@ def _fixture(cohort, index):
                         if cohort in ("cone_straight", "cone_bend", "stalled_moving", "double_parked_van") else 0.)
     if cohort == "stopped_queue":
         sample["ego"][0] = 3. if index % 2 == 0 else 0.
+    if speed is not None:
+        sample["ego"][0] = speed
     sample["route"][:] = geometry(np.arange(1, scene.ROUTE_POINTS + 1) * scene.ROUTE_SPACING)[0]
     road = Road(geometry(np.arange(0., 181., 2.))[0])
     lane_offsets = (0.,) if cohort == "stopped_queue" else (0., side * width)
@@ -117,25 +128,24 @@ def _fixture(cohort, index):
     targets = ()
     line = -1
     if cohort in ("cone_straight", "cone_bend", "taper_from_rest"):
-        if cohort == "taper_from_rest":
-            approach = 10. + (index % 3)
-        targets = tuple(place(approach + 2.5 * i, (i - 1) * side * .45 * width, .95, .95, None)
+        targets = tuple(place(approach + cone_spacing * i, (i - 1) * side * cone_lean * width, .95, .95, None)
                         for i in range(3))
     elif cohort == "red_line":
         line = 0
-        sample["controls"][0] = [L + .25 + (index % 3) * .1, 0., 1., 0., 0., 0., 1.]
+        gap = .25 + (index % 3) * .1 if red_gap is None else red_gap
+        sample["controls"][0] = [L + gap, 0., 1., 0., 0., 0., 1.]
         sample["control_mask"][0] = True
     elif cohort == "walker":
         # Gap between the physical boxes. Every other case tests a closer walker.
-        gap = .15 if index % 2 else 2.5
+        gap = (.15 if index % 2 else 2.5) if walker_gap is None else walker_gap
         targets = (place(L + gap + .4, 0., .8, .8, 1),)
     elif cohort == "stopped_queue":
-        targets = (place(11., 0., 4.6, 1.95, 0),)
-        place(18., 0., 4.6, 1.95, 0)
+        targets = (place(approach, stalled_offset, 4.6, 1.95, 0),)
+        place(approach + queue_spacing, stalled_offset, 4.6, 1.95, 0)
     elif cohort == "double_parked_van":
-        targets = (place(approach, -1.35 * side, 5.5, 2.1, 0),)
+        targets = (place(approach, -van_offset * side, 5.5, 2.1, 0),)
     else:
-        targets = (place(10. if cohort == "stalled_from_rest" else approach, 0., 4.6, 1.95, 0),)
+        targets = (place(approach, stalled_offset, 4.6, 1.95, 0),)
     return Case(cohort, sample, road, targets, line, sides=(side,))
 
 
@@ -287,6 +297,7 @@ def _select_rows(value, index):
 def _heldout(data, limit, per_cohort):
     cases = []
     counts = dict.fromkeys(COHORTS, 0)
+    quotas = per_cohort if isinstance(per_cohort, dict) else dict.fromkeys(COHORTS, per_cohort)
     n = min(len(data["ego"]), limit) if data is not None else 0
     if not n:
         return cases, 0
@@ -315,7 +326,7 @@ def _heldout(data, limit, per_cohort):
             batch[name] = part.astype(bool if name.endswith("mask") else np.float32, copy=False)
         batch["ego"] = scene.upgrade_ego(batch["ego"])
         for i, row in enumerate(chunk):
-            needed = {name for name in COHORTS if counts[name] < per_cohort}
+            needed = {name for name in COHORTS if counts[name] < quotas[name]}
             if not needed:
                 return cases, scanned
             for case in _natural_cases({k: v[i] for k, v in batch.items()}, int(row), needed):
@@ -324,9 +335,78 @@ def _heldout(data, limit, per_cohort):
     return cases, scanned
 
 
+@dataclass
+class FollowerStep:
+    speed: float
+    distance: float
+    # Each leg ends at (elapsed seconds, start-frame position, start-frame yaw).
+    legs: list
+
+    @property
+    def position(self):
+        return self.legs[-1][1]
+
+    @property
+    def yaw(self):
+        return self.legs[-1][2]
+
+
+def _time_at_distance(distance, speed, acceleration):
+    """Invert s = v*t + a*t²/2 using the stable positive root."""
+    if distance <= 0.:
+        return 0.
+    return 2. * distance / (speed + math.sqrt(max(0., speed**2 + 2. * acceleration * distance)))
+
+
+def follower_step(path, speed):
+    """Execute one forward-only half-second replan in the starting ego frame."""
+    vectors = np.diff(np.asarray(path, dtype=float), axis=0, prepend=[[0., 0.]])
+    lengths = np.linalg.norm(vectors, axis=1)
+    if speed < .5 and lengths.sum() < .5:
+        return FollowerStep(0., 0., [(DT, np.zeros(2), 0.)])
+
+    target = lengths[1] / DT
+    end_speed = float(speed + np.clip(target - speed, -4., 2.))
+    distance = .5 * (speed + end_speed) * DT
+    if distance == 0.:
+        return FollowerStep(0., 0., [(DT, np.zeros(2), 0.)])
+
+    # Spend the integrated distance along the predicted polyline. Reverse
+    # segments spend their positive length along the last forward heading.
+    # If a short plan ends while braking, continue along its final tangent.
+    direction = np.array([1., 0.])
+    point = np.zeros(2)
+    used = 0.
+    legs = []
+    acceleration = (end_speed - speed) / DT
+    for vector, length in zip(vectors, lengths):
+        if length <= 1e-9:
+            continue
+        tangent = vector / length
+        if tangent[0] >= 0. and np.dot(direction, tangent) >= -1e-9:
+            direction = tangent
+        advance = min(length, distance - used)
+        used += advance
+        point = point + direction * advance
+        yaw = math.atan2(direction[1], direction[0])
+        elapsed = DT if used >= distance else _time_at_distance(used, speed, acceleration)
+        if legs and abs(yaw - legs[-1][2]) < 1e-9:
+            legs.pop()
+        legs.append((elapsed, point, yaw))
+        if used >= distance:
+            break
+    if used < distance:
+        point = point + direction * (distance - used)
+        if legs:
+            legs.pop()
+        legs.append((DT, point, math.atan2(direction[1], direction[0])))
+    return FollowerStep(end_speed, distance, legs)
+
+
 class Episode:
-    def __init__(self, case):
+    def __init__(self, case, legacy_dynamics=False):
         self.case = case
+        self.legacy_dynamics = legacy_dynamics
         self.position = np.zeros(2)
         self.yaw = self.time = self.travel = 0.
         self.speed = float(case.sample["ego"][0])
@@ -337,6 +417,7 @@ class Episode:
         self.size = actors[:, 6:8] / 2.
         self.touching = np.zeros(len(actors), bool)
         self.contacts = []
+        self.first_contact_time = None
         self.left = self.crossed = self.bad_side = False
         self.stop_travel = None
         self.stop_time = 0.
@@ -358,14 +439,12 @@ class Episode:
             s, _ = case.road.project(self.line_point)
             self.line_direction = case.road.at(s)[1]
         self.front = self.back = np.inf
+        self.moving_targets = None
         if case.targets:
             target = case.sample["agents"][list(case.targets)]
-            s, _ = case.road.project(target[:, :2])
-            forward = case.road.at(s)[1]
-            half = .5 * (abs((target[:, 2:4] * forward).sum(-1)) * target[:, 6]
-                         + abs((_left(target[:, 2:4]) * forward).sum(-1)) * target[:, 7])
-            self.front = float(np.min(s-half))
-            self.back = float(np.max(s+half))
+            self._target_bounds(target, target[:, :2])
+            if not legacy_dynamics and target[:, 4:6].any():
+                self.moving_targets = target
         if case.line >= 0:
             self.front = float(case.road.project(self.line_point)[0])
         pieces = case.sample["lanes"][case.sample["lane_mask"]]
@@ -375,6 +454,14 @@ class Episode:
         self.head = head[valid].astype(float)
         self.vector = (tail-head)[valid].astype(float)
         self.length2 = length2[valid]
+
+    def _target_bounds(self, target, centres):
+        station, _ = self.case.road.project(centres)
+        forward = self.case.road.at(station)[1]
+        half = .5 * (abs((target[:, 2:4] * forward).sum(-1)) * target[:, 6]
+                     + abs((_left(target[:, 2:4]) * forward).sum(-1)) * target[:, 7])
+        self.front = float(np.min(station-half))
+        self.back = float(np.max(station+half))
 
     def observe(self):
         case = self.case
@@ -414,29 +501,48 @@ class Episode:
                 return True
         return False
 
-    def advance(self, path):
+    def _legacy_step(self, path):
         length = np.linalg.norm(np.diff(path, axis=0, prepend=[[0., 0.]]), axis=1).sum()
         delta = path[0] if self.speed >= .5 or length >= .5 else np.zeros(2)
-        frame = scene.Frame(*self.position, self.yaw)
         distance = np.linalg.norm(delta)
-        # The pedal follower never commands reverse. A backwards first waypoint
-        # still commands positive chord travel. Spend it along the current heading.
         if delta[0] < 0.:
             delta = np.array([distance, 0.])
-        end = frame.world(delta)
         turn = math.atan2(delta[1], delta[0]) if distance > 1e-6 else 0.
-        speed = float(distance / DT)
+        return FollowerStep(float(distance / DT), distance, [(DT, delta, turn)])
+
+    def _score_leg(self, start, end, yaw, turn, t0, t1, step):
+        distance = np.linalg.norm(end - start) if not self.legacy_dynamics else step.distance
         if len(self.active):
-            a = self.centres + self.time*self.velocity - self.position
-            b = self.centres + (self.time+DT)*self.velocity - end
-            swept = _sweep(a, b, self.yaw, turn, self.facing, self.size)
+            a = self.centres + (self.time+t0)*self.velocity - start
+            b = self.centres + (self.time+t1)*self.velocity - end
+            swept = _sweep(a, b, yaw, turn, self.facing, self.size)
             for i in np.flatnonzero(swept & ~self.touching):
-                self.contacts.append((int(self.active[i]), speed))
-            self.touching = _axes_hit(b, b, _unit(self.yaw+turn), self.facing, self.size)
+                # Refine the onset along the same swept leg used to score contact.
+                # For stationary obstacles, arc fraction converts exactly to time
+                # under the acceleration ramp. For moving boxes the sweep uses
+                # linear relative motion between the two measured endpoints.
+                lo, hi = 0., 1.
+                for _ in range(12):
+                    mid = (lo + hi) / 2.
+                    probe = a[i:i+1] + mid * (b[i:i+1] - a[i:i+1])
+                    if _sweep(a[i:i+1], probe, yaw, turn * mid, self.facing[i:i+1], self.size[i:i+1])[0]:
+                        hi = mid
+                    else:
+                        lo = mid
+                t = t0 + hi * (t1 - t0)
+                accel = (step.speed - self.speed) / DT
+                if not self.legacy_dynamics and distance > 0. and not self.velocity[i].any():
+                    t = t0 + _time_at_distance(hi * distance, self.speed + accel*t0, accel)
+                hit_time = self.time + t
+                if self.first_contact_time is None or hit_time < self.first_contact_time:
+                    self.first_contact_time = hit_time
+                hit_speed = step.speed if self.legacy_dynamics else max(0., self.speed + accel*t)
+                self.contacts.append((int(self.active[i]), float(hit_speed)))
+            self.touching = _axes_hit(b, b, _unit(yaw+turn), self.facing, self.size)
         intervals = max(1, min(256, math.ceil(distance/.4)), math.ceil(abs(turn)/.05))
         ratio = np.linspace(0., 1., intervals + 1)
-        pos = self.position + ratio[:, None] * (end - self.position)
-        fwd = _unit(self.yaw + ratio*turn)
+        pos = start + ratio[:, None] * (end - start)
+        fwd = _unit(yaw + ratio*turn)
         footprint = pos[:, None] + fwd[:, None]*BODY[:, :1] + _left(fwd)[:, None]*BODY[:, 1:]
         if not self.left:
             self.left = self._lane_excursion(footprint)
@@ -450,10 +556,29 @@ class Episode:
             for sign in (1, -1):
                 if sign not in self.case.sides and ((sign*side > 1.3) & beside).any():
                     self.bad_side = True
+        return self.case.road.project(footprint[-1])[0]
+
+    def preview_step(self, path):
+        """The movement that advance would execute, without changing this episode."""
+        return self._legacy_step(path) if self.legacy_dynamics else follower_step(path, self.speed)
+
+    def advance(self, path):
+        step = self.preview_step(path)
+        frame = scene.Frame(*self.position, self.yaw)
+        start, heading, t0 = self.position, self.yaw, 0.
+        for t1, delta, relative_yaw in step.legs:
+            if self.moving_targets is not None:
+                target = self.moving_targets
+                self._target_bounds(target, target[:, :2] + (self.time + t1) * target[:, 4:6])
+            end, yaw = frame.world(delta), self.yaw + relative_yaw
+            turn = relative_yaw if self.legacy_dynamics else yaw - heading
+            corners_s = self._score_leg(start, end, heading, turn, t0, t1, step)
+            start, heading, t0 = end, yaw, t1
+        distance, speed = step.distance, step.speed
         self.travel += distance
-        corners_s = self.case.road.project(footprint[-1])[0]
         self.clear = bool(corners_s.min() > self.back)
-        if speed < .5 and corners_s.max() <= self.front + 1e-5:
+        low_interval = speed < .5 and (self.legacy_dynamics or self.speed < .5)
+        if low_interval and corners_s.max() <= self.front + 1e-5:
             if self.stop_travel is None:
                 self.stop_travel = self.travel - distance
             self.stop_time += DT
@@ -462,7 +587,7 @@ class Episode:
         else:
             self.stop_travel = None
             self.stop_time = 0.
-        self.speed, self.position, self.yaw, self.time = speed, end, self.yaw + turn, self.time + DT
+        self.speed, self.position, self.yaw, self.time = speed, end, yaw, self.time + DT
 
     def outcome(self):
         passed = self.case.cohort in PASSING and self.clear and not (self.contacts or self.left or self.bad_side)
@@ -497,21 +622,53 @@ def _summarize(episodes):
     return out
 
 
+def format_cohort_table(rollout):
+    """Return a compact plaintext table for terminal logs."""
+    groups = rollout.get("cohorts", {})
+    if not groups:
+        return "Rollout unavailable: " + rollout.get("error", "missing cohorts")
+    lines = ["cohort              starts  pass  stopped  stop-pass  touched  off-lane  red-cross  creep(m)"]
+    for name in COHORTS:
+        row = groups[name]
+        creep = row["max_total_creep_m"]
+        lines.append(f"{name:<19} {row['samples']:>6} {row['passed']:>5} {row['stopped_short_and_stayed']:>8} "
+                     f"{row['stopped_then_passed']:>10} {row['touched']:>8} {row['left_lanes']:>9} "
+                     f"{row['crept_over_line']:>10} {('-' if creep is None else f'{creep:.2f}'):>9}")
+    return "\n".join(lines)
+
+
+def _probe_cases(data, limit, per_cohort, legacy_sampling):
+    if legacy_sampling:
+        count = LEGACY_PER_COHORT if per_cohort is None else per_cohort
+        heldout, scanned = _heldout(data, limit, count)
+        synthetic_counts = dict.fromkeys(COHORTS, count)
+    else:
+        counts = dict.fromkeys(COHORTS, DEFAULT_PER_COHORT if per_cohort is None else per_cohort)
+        if per_cohort is None:
+            counts["red_line"] = DEFAULT_RED_STARTS
+        # Reserve half the suite for independent analytic roads and fill unused
+        # held-out slots deterministically when qualifying starts are scarce.
+        heldout, scanned = _heldout(data, limit, {name: (n + 1)//2 for name, n in counts.items()})
+        synthetic_counts = counts.copy()
+        for case in heldout:
+            synthetic_counts[case.cohort] -= 1
+    cases = heldout + [_fixture(name, i) for name, n in synthetic_counts.items() for i in range(n)]
+    return cases, heldout, scanned
+
+
 @torch.no_grad()
-def rollout_probe(predictor, data=None, *, limit=DEFAULT_HELDOUT_LIMIT,
-                  per_cohort=DEFAULT_PER_COHORT, steps=DEFAULT_STEPS):
+def rollout_probe(predictor, data=None, *, limit=DEFAULT_HELDOUT_LIMIT, per_cohort=None, steps=DEFAULT_STEPS,
+                  legacy_dynamics=False, legacy_sampling=False):
     """Run a batched CPU-scene predictor returning [B,M,8,2] paths and [B,M] scores.
 
     Distances are metres and speeds m/s. Contacts include all active dynamic and
     static boxes. Pass credit requires rear clearance, uninterrupted contact-free
-    travel and a mapped passage. Each contact speed is the ego's executed chord
-    speed in the half-second interval where contact starts.
+    travel and a mapped passage. Contact speeds estimate the ego speed at onset.
     """
-    if not 16 <= steps <= 24 or per_cohort < 1 or limit < 0:
+    if not 16 <= steps <= 24 or (per_cohort is not None and per_cohort < 1) or limit < 0:
         raise ValueError("rollout requires 16–24 replans, positive per_cohort, and nonnegative limit")
-    heldout, scanned = _heldout(data, limit, per_cohort)
-    episodes = [Episode(c) for c in heldout]
-    episodes += [Episode(_fixture(name, i)) for name in COHORTS for i in range(per_cohort)]
+    cases, heldout, scanned = _probe_cases(data, limit, per_cohort, legacy_sampling)
+    episodes = [Episode(c, legacy_dynamics=legacy_dynamics) for c in cases]
     for tick in range(max(steps, 20)):
         active = [e for e in episodes if tick < (20 if e.case.cohort == "red_line" else steps)]
         for i in range(0, len(active), 32):
@@ -527,11 +684,12 @@ def rollout_probe(predictor, data=None, *, limit=DEFAULT_HELDOUT_LIMIT,
             top = paths[np.arange(len(batch)), scores.argmax(1)]
             for ep, path in zip(batch, top):
                 ep.advance(path)
-    return dict(cohorts=_summarize(episodes), by_source={
+    report = dict(cohorts=_summarize(episodes), by_source={
         source: _summarize([e for e in episodes if e.case.source == source]) for source in ("heldout", "synthetic")},
         heldout_rows_scanned=scanned, heldout_row_ids={name: [c.row for c in heldout if c.cohort == name]
                                                       for name in COHORTS},
-        steps=steps, red_steps=20, seconds_per_step=DT, per_cohort=per_cohort,
+        steps=steps, red_steps=20, seconds_per_step=DT,
+        per_cohort=per_cohort or (LEGACY_PER_COHORT if legacy_sampling else DEFAULT_PER_COHORT),
         source="Evenly spaced, unmodified qualifying held-out scenes and independent analytic road fixtures. "
                "Held-out blocker classes are inferred from observed pose, size, motion and token type.",
         interpretation="Kinematic first-waypoint replay with constant-velocity actors and follower stay-put rule. "
@@ -540,3 +698,15 @@ def rollout_probe(predictor, data=None, *, limit=DEFAULT_HELDOUT_LIMIT,
                        "Reported red creep sums all chord lengths. Walker clearance is measured between boxes, "
                        "2.5 m in the primary fixture and 0.15 m in alternating closer fixtures. "
                        "Held-out lane excursions are scored within the measured approach (up to 40 m).")
+    if not legacy_sampling:
+        report["red_starts"] = per_cohort or DEFAULT_RED_STARTS
+        report["sampling"] = "fixed total per cohort, up to half qualifying held-out starts, synthetic fill"
+    if not legacy_dynamics:
+        report["dynamics"] = "acceleration_limited"
+        report["interpretation"] = (
+            "The second waypoint chord sets target speed. Each half-second replan changes speed by at most "
+            "+2 or -4 m/s and spends integrated travel along the forward polyline, with a low-speed stay-put rule. "
+            "Contacts use swept footprints against constant-velocity actors. Touch speeds estimate onset speed. "
+            "Pass credit requires rear clearance, a safe side and a mapped footprint. Red creep is total arc travel. "
+            "Held-out lane excursions are scored within the measured approach (up to 40 m).")
+    return report

@@ -117,7 +117,7 @@ def _frame(inputs, origin, heading, time, speed, route):
     return result
 
 
-def _certify(inputs, target, points, heading):
+def _certify(inputs, target, points, heading, *, holding=False, cruising=False):
     """Check the entire shifted window, including any travel after the original return."""
     from .train import _pass_coordinates
 
@@ -127,13 +127,16 @@ def _certify(inputs, target, points, heading):
     chords = label_box_gaps(target, time, agents)
     clear = (((actual >= .05) & (chords >= .05)) | ~seen[:, None]).all((1, 2))
     centres = losses.ego_circle_centres(target[:, None])
-    clear &= losses.collision_penalty(centres, agents, seen, pass_v2=True).amax((1, 2)) <= .005
+    # A real stopped walker can be closer than the surrogate circle margin.
+    # For a stationary ego the dense exact boxes still have to clear for 4 s.
+    if not (holding and (target == 0).all()):
+        clear &= losses.collision_penalty(centres, agents, seen, pass_v2=True).amax((1, 2)) <= .005
     along = losses.EGO_CELL_LENGTH * heading
     footprint = torch.stack((points - along, points, points + along), dim=-2)
     all_poses = torch.cat((centres, footprint[:, None]), dim=2)
     clear &= losses.footprint_on_lanes(all_poses, inputs["lanes"], inputs["lane_mask"]).all((1, 2))
     controls = inputs["controls"].float()
-    if inputs["control_mask"].any():
+    if inputs["control_mask"].any() and not holding:
         # Check beside-lane controls on the driven path and signals governing
         # the home route even while the car is offset from its centreline.
         guide = inputs["route"].float()
@@ -143,6 +146,12 @@ def _certify(inputs, target, points, heading):
                    & (control_at <= path_at.amax(1, keepdim=True) + scene.EGO_HALF_LENGTH))
         near = torch.cdist(points, controls[..., :2]).amin(1) <= scene.EGO_HALF_LENGTH + 1.
         active = inputs["control_mask"] & (controls[..., 2:6] > 0).any(-1)
+        if cruising:
+            # Travelling the home lane through its green is permitted once
+            # the overtake has finished. Keep all conflicting stop indications.
+            green = ((controls[..., 4] > 0) & (controls[..., 6] > 0)
+                     & (controls[..., [2, 3, 5]] <= 0).all(-1))
+            active &= ~green
         clear &= ~(active & (near | (horizon & (controls[..., 6] > 0)))).any(1)
     ego = inputs["ego"]
     posted = torch.where(ego[:, 2] > 0, ego[:, 1], float("inf"))

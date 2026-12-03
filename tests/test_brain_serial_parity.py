@@ -76,22 +76,7 @@ def onnx_signature(session):
     return (ports(session.get_inputs()), ports(session.get_outputs()), session.get_modelmeta().custom_metadata_map)
 
 
-@unittest.skipIf(torch is None, "PyTorch, onnx and onnxruntime are only installed where training runs")
-class SerialParity(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.references = []
-        for commit in (PRE_WORKER, ROUND_FIVE):
-            try:
-                found = subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT,
-                                       capture_output=True, check=False)
-            except FileNotFoundError:
-                raise unittest.SkipTest("Git is required for the training baselines")
-            if found.returncode == 0:
-                cls.references.append(commit)
-        if not cls.references:
-            raise unittest.SkipTest("Neither training baseline commit is available")
-
+class TrainingParity(unittest.TestCase):
     def run_trainer(self, source, out, tmp, options):
         env = os.environ.copy()
         env.update(PYTHONDONTWRITEBYTECODE="1", PIP_NO_INDEX="1", PYTHONPATH=str(source),
@@ -112,6 +97,23 @@ class SerialParity(unittest.TestCase):
         wanted, got = (session.run(None, inputs) for session in sessions)
         for value, target in zip(got, wanted, strict=True):
             np.testing.assert_array_equal(value, target)
+
+
+@unittest.skipIf(torch is None, "PyTorch, onnx and onnxruntime are only installed where training runs")
+class SerialParity(TrainingParity):
+    @classmethod
+    def setUpClass(cls):
+        cls.references = []
+        for commit in (PRE_WORKER, ROUND_FIVE):
+            try:
+                found = subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT,
+                                       capture_output=True, check=False)
+            except FileNotFoundError:
+                raise unittest.SkipTest("Git is required for the training baselines")
+            if found.returncode == 0:
+                cls.references.append(commit)
+        if not cls.references:
+            raise unittest.SkipTest("Neither training baseline commit is available")
 
     def assert_epoch_artifacts_equal(self, before, after, epochs, inputs):
         for epoch in range(1, epochs + 1):

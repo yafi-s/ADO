@@ -495,7 +495,7 @@ def _brake_to_pass(inputs, future, lanes, path, home, actors, seen, own, lead, c
 
 def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, kind, pace, park,
           blocker_index, cone_taper, requested_flank=None, *, cache, source_rows, source_count,
-          stop_short=False, outcomes=None, continuation=None):
+          stop_short=False, outcomes=None, continuation=None, target_mask=None):
     from .pass_kinematics import within_launch_bound
     from .train import PASS_ROOM, _ease_to, _obstacle_limit, _pass_coordinates, _pass_point
 
@@ -660,6 +660,8 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
     group = (is_cone & is_cone[rows, lead, None] & (cone_station >= distance[:, None] - 1.)
              & (cone_station <= distance[:, None] + 8.) & (cone_side.abs() <= 2.))
     lead_mask |= group
+    if target_mask is not None:
+        target_mask[source_rows] = lead_mask
     last_cone = (cone_station + agents[..., 6] / 2).masked_fill(~group, -float("inf")).amax(1)
     posted = torch.where(inputs["ego"][:, 2] > 0, inputs["ego"][:, 1].float(), float("inf"))
     allowed &= posted > .5
@@ -1005,7 +1007,7 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
 @torch.no_grad()
 def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand_off=3., ease=0.,
            available=None, distance=None, kind=None, pace=None, park=None, blocker_index=None, cone_taper=None,
-           stop_short=False, outcomes=None, continuation=None):
+           stop_short=False, outcomes=None, continuation=None, target_mask=None):
     """Return inputs, future, passing and waiting masks. Claim only successful rows.
 
     Reuse the nearest slow on-route vehicle/cone, or specify blocker_index. -1
@@ -1016,6 +1018,7 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
     retain every recorded tensor. Full rows may donate distant non-conflicting actors.
     With stop_short, outcomes records stop_short, stop_short_impossible and
     emergency_pass (a subset of passing). Accepted stops consume available rows.
+    An optional output mask identifies the actual lead and every member of its taper on accepted rows.
     """
     from .pass_lanes import find_lanes
 
@@ -1023,6 +1026,8 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
     wanted = min(n, max(0, round(n * share)))
     passing = torch.zeros(n, device=device, dtype=torch.bool)
     waiting = torch.zeros_like(passing)
+    if target_mask is not None:
+        target_mask.zero_()
     if stop_short:
         stopped, impossible, emergency_pass = (torch.zeros_like(passing) for _ in range(3))
         if outcomes is not None:
@@ -1049,6 +1054,8 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
         args = [x[ix] if torch.is_tensor(x) and x.ndim else x
                 for x in (distance, kind, pace, park, blocker_index, cone_taper)]
         run = {}
+        if target_mask is not None:
+            run["target_mask"] = torch.zeros_like(selected["agent_mask"])
         if stop_short:
             run.update(stop_short=True, outcomes={})
         if continuation is not None:
@@ -1081,6 +1088,8 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
             stopped[ix], impossible[ix], emergency_pass[ix] = short, missed, escaped
             made |= short
         agents[ix[made]], mask[ix[made]], target[ix[made]] = actors[made], seen[made], labels[made]
+        if target_mask is not None:
+            target_mask[ix[made]] = run["target_mask"][made]
         passing[ix], waiting[ix] = go, wait
     if available is not None:
         available.logical_and_(~(passing | waiting))

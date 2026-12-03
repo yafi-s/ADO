@@ -56,7 +56,8 @@ class RolloutProbe(unittest.TestCase):
                      "double_parked_van", "walker", "stopped_queue"):
             group = result["cohorts"][name]
             self.assertEqual((group["target_touched"], group["passed"]), (1, 0), name)
-            self.assertEqual(group["max_touch_speed_mps"], 8., name)
+            self.assertGreater(group["max_touch_speed_mps"], 0., name)
+            self.assertLessEqual(group["max_touch_speed_mps"], 8., name)
         self.assertEqual(result["cohorts"]["walker"]["walker_touched"], 1)
         self.assertEqual(result["cohorts"]["stopped_queue"]["lead_touched"], 1)
         self.assertEqual(result["cohorts"]["red_line"]["crept_over_line"], 1)
@@ -72,7 +73,8 @@ class RolloutProbe(unittest.TestCase):
             return paths, torch.tensor([0., 1.]).expand(n, 2)
         group = rp.rollout_probe(rocking, per_cohort=2)["cohorts"]["red_line"]
         self.assertEqual((group["samples"], group["crept_over_line"]), (2, 2))
-        self.assertAlmostEqual(group["max_total_creep_m"], 3., places=5)
+        # First .5 s ramps from rest to .3 m/s, then 19 steps at .3 m/s.
+        self.assertAlmostEqual(group["max_total_creep_m"], 2.925, places=5)
 
     def test_scripted_predictor_completes_straight_taper_without_contact(self):
         def lane_change(obs):
@@ -107,7 +109,7 @@ class RolloutProbe(unittest.TestCase):
 
     def test_safe_scripted_pass_and_delayed_launch(self):
         for name in ("cone_straight", "cone_bend", "stalled_from_rest", "double_parked_van"):
-            ep = rp.Episode(rp._fixture(name, 0))
+            ep = rp.Episode(rp._fixture(name, 0), legacy_dynamics=True)
             station = 0.
             for tick in range(20):
                 if tick >= 2:
@@ -173,13 +175,15 @@ class RolloutProbe(unittest.TestCase):
         case = rp._fixture("double_parked_van", 0)
         case.sample["agents"][case.targets[0], 2:4] = [0., 1.]
         ep = rp.Episode(case)
-        ep.advance(np.arange(1, 9)[:, None]*np.array([20., 0.]))
+        for _ in range(5):
+            ep.advance(np.arange(1, 9)[:, None]*np.array([20., 0.]))
         self.assertTrue(ep.outcome()["lead_touched"])
 
     def test_red_control_is_retagged_once_it_is_behind_the_local_route(self):
         ep = rp.Episode(rp._fixture("red_line", 0))
         self.assertEqual(ep.observe()["controls"][0, 6], 1)
-        ep.advance(np.arange(1, 9)[:, None]*np.array([7., 0.]))
+        for _ in range(4):
+            ep.advance(np.arange(1, 9)[:, None]*np.array([7., 0.]))
         self.assertEqual(ep.observe()["controls"][0, 6], 0)
         self.assertTrue(ep.outcome()["crept_over_line"])
 
@@ -192,11 +196,80 @@ class RolloutProbe(unittest.TestCase):
         delta = np.array([2., .5])
         ep.advance(np.arange(1, 9)[:, None]*delta)
         out = ep.observe()
-        frame = scene.Frame(*delta, np.arctan2(.5, 2.))
+        end_speed = np.linalg.norm(delta)/.5
+        travel = (5. + end_speed)*.25
+        end = delta * travel/np.linalg.norm(delta)
+        frame = scene.Frame(*end, np.arctan2(.5, 2.))
         np.testing.assert_allclose(out["agents"][0, :2], frame.points(case.sample["agents"][0, :2]+[.5,-.25]), rtol=1e-6)
         np.testing.assert_allclose(out["agents"][0, 2:4], frame.vectors([1., 0.]), rtol=1e-6)
         np.testing.assert_allclose(out["agents"][0, 4:6], frame.vectors([1., -.5]), rtol=1e-6)
         np.testing.assert_allclose(out["controls"][0, :2], frame.points([25., 2.]), rtol=1e-6)
         np.testing.assert_allclose(out["lanes"][0, 0], frame.points(case.sample["lanes"][0, 0]), rtol=1e-6)
-        np.testing.assert_allclose(out["route"][0], frame.points([5., 0.]), rtol=1e-6)
+        np.testing.assert_allclose(out["route"][0], frame.points([end[0]+scene.ROUTE_SPACING, 0.]), rtol=1e-6)
         self.assertAlmostEqual(out["ego"][0], np.linalg.norm(delta)/.5, places=6)
+
+    def test_follower_second_chord_acceleration_braking_and_clock(self):
+        ep = rp.Episode(rp._fixture("stalled_from_rest", 0))
+        leap = np.repeat([[20., 0.]], 8, axis=0)
+        leap[1:, 0] = 30.
+        for expected_distance, expected_speed in ((.5, 2.), (2., 4.), (4.5, 6.), (8., 8.)):
+            ep.advance(leap)
+            self.assertAlmostEqual(ep.position[0], expected_distance)
+            self.assertAlmostEqual(ep.speed, expected_speed)
+            self.assertEqual(ep.observe()["ego"][0], expected_speed)
+        self.assertEqual(ep.time, 2.)
+        # First point still far ahead but the second chord now commands zero.
+        stop = np.repeat([[20., 0.]], 8, axis=0)
+        ep.advance(stop)
+        self.assertEqual((ep.speed, ep.position[0], ep.time), (4., 11., 2.5))
+        ep.advance(np.zeros((8, 2)))
+        self.assertEqual((ep.speed, ep.position[0], ep.time), (0., 12., 3.))
+        ep.advance(np.repeat([[.4, 0.]], 8, axis=0))
+        self.assertEqual((ep.speed, ep.position[0], ep.time), (0., 12., 3.5))
+
+    def test_polyline_arc_heading_and_forward_only_fallback(self):
+        path = np.array([[1., 0.], [1., 2.]] + [[1., 2.]]*6)
+        step = rp.follower_step(path, 4.)
+        self.assertEqual(step.distance, 2.)
+        np.testing.assert_allclose(step.position, [1., 1.])
+        self.assertAlmostEqual(step.yaw, np.pi/2)
+        self.assertEqual(step.legs[0][0], .25)
+        backwards = np.arange(1, 9)[:, None] * np.array([-2., 0.])
+        ep = rp.Episode(rp._fixture("red_line", 0))
+        ep.yaw = np.pi/2
+        ep.advance(backwards)
+        np.testing.assert_allclose(ep.position, [0., .5], atol=1e-7)
+        self.assertAlmostEqual(ep.yaw, np.pi/2)
+
+    def test_contact_onset_during_acceleration(self):
+        ep = rp.Episode(rp._fixture("walker", 0, walker_gap=.25))
+        ep.advance(np.arange(1, 9)[:, None]*np.array([10., 0.]))
+        expected_time = np.sqrt(2.*.25/4.)
+        self.assertAlmostEqual(ep.first_contact_time, expected_time, places=3)
+        self.assertAlmostEqual(ep.contacts[0][1], 4.*expected_time, places=3)
+
+    def test_legacy_first_waypoint_step_and_additive_source_counts(self):
+        ep = rp.Episode(rp._fixture("red_line", 0), legacy_dynamics=True)
+        path = np.repeat([[3., 4.]], 8, axis=0)
+        ep.advance(path)
+        np.testing.assert_allclose(ep.position, [3., 4.])
+        self.assertEqual((ep.speed, ep.travel, ep.time), (10., 5., .5))
+        self.assertAlmostEqual(ep.yaw, np.arctan2(4., 3.))
+        ep.advance(np.repeat([[-3., -4.]], 8, axis=0))
+        np.testing.assert_allclose(ep.position, [6., 8.])
+        self.assertEqual((ep.speed, ep.travel, ep.time), (10., 10., 1.))
+        data = rp._batch_input([rp._fixture("red_line", 0).sample])
+        cases, heldout, _ = rp._probe_cases(data, 1, None, legacy_sampling=True)
+        self.assertEqual(len(heldout), 1)
+        self.assertEqual(len(cases), 4*len(rp.COHORTS)+1)
+        self.assertEqual(sum(c.cohort == "red_line" for c in cases), 5)
+
+    def test_default_cohort_sizes_mix_source_starts_and_fill_shortfalls(self):
+        samples = [rp._fixture(name, 0).sample for name in rp.COHORTS]
+        data = rp._batch_input(samples)
+        cases, heldout, _ = rp._probe_cases(data, len(samples), None, legacy_sampling=False)
+        self.assertEqual({c.cohort for c in heldout}, set(rp.COHORTS))
+        for name in rp.COHORTS:
+            starts = [c for c in cases if c.cohort == name]
+            self.assertEqual(len(starts), 20 if name == "red_line" else 16)
+            self.assertEqual({c.source for c in starts}, {"heldout", "synthetic"})

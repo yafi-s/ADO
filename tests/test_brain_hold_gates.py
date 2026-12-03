@@ -217,10 +217,14 @@ class PlannerProbes(unittest.TestCase):
                 actual = predict(inputs)
                 for a, b in zip(actual, expected):
                     torch.testing.assert_close(a, b)
-            with contextlib.redirect_stdout(io.StringIO()):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 probes.main(["--model", str(model_path), "--data", str(folder), "--probe", "both",
                              "--rollout-per-cohort", "1", "--gate-min-stand", ".95", "--out", str(output_path)])
             saved = json.loads(output_path.read_text())
+            self.assertEqual(json.loads(stdout.getvalue()), saved)
+            self.assertIn("touched", stderr.getvalue().splitlines()[0])
+            self.assertEqual(len(stderr.getvalue().strip().splitlines()), 10)
             reference = probes.torch_predictor(averaged)
             self.assertEqual(saved["hold"], probes.hold_probe(reference, data))
             self.assertEqual(saved["validation_split"], dict(shards=["val-1.npz"], rows=6))

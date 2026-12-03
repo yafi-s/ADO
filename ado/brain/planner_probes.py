@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import operator
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -211,7 +212,7 @@ def gate_thresholds(args):
 
 
 def main(argv=None):
-    from .rollout_probe import DEFAULT_HELDOUT_LIMIT, DEFAULT_PER_COHORT, DEFAULT_STEPS
+    from .rollout_probe import DEFAULT_HELDOUT_LIMIT, DEFAULT_STEPS, format_cohort_table
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--data", type=Path, help="folder with val-*.npz shards; optional for synthetic rollout")
@@ -219,8 +220,11 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, help="same scoring-split row limit used by the trainer")
     parser.add_argument("--out", type=Path, help="also write the JSON report here")
     parser.add_argument("--rollout-limit", type=int, default=DEFAULT_HELDOUT_LIMIT)
-    parser.add_argument("--rollout-per-cohort", type=int, default=DEFAULT_PER_COHORT)
+    parser.add_argument("--rollout-per-cohort", type=int, help="override all start counts (default 16, red 20)")
     parser.add_argument("--rollout-steps", type=int, default=DEFAULT_STEPS)
+    parser.add_argument("--legacy-rollout", action="store_true", help="use the original first-waypoint dynamics")
+    parser.add_argument("--legacy-rollout-sampling", action="store_true",
+                        help="use the original additive held-out and synthetic counts (default 4 per source)")
     add_gate_arguments(parser.add_argument_group("eligibility thresholds for --probe both"))
     args = parser.parse_args(argv)
     if args.probe != "rollout" and args.data is None:
@@ -241,7 +245,8 @@ def main(argv=None):
     if args.data is not None:
         report["validation_split"] = dict(shards=[p.name for p in selected], rows=len(data["ego"]))
     scores = score_probes(predict, data, do_hold=args.probe != "rollout", do_rollout=args.probe != "hold",
-                          limit=args.rollout_limit, per_cohort=args.rollout_per_cohort, steps=args.rollout_steps)
+                          limit=args.rollout_limit, per_cohort=args.rollout_per_cohort, steps=args.rollout_steps,
+                          legacy_dynamics=args.legacy_rollout, legacy_sampling=args.legacy_rollout_sampling)
     report.update({name.removesuffix("_probe"): result for name, result in scores.items()})
     if args.probe == "both":
         report["eligibility"] = evaluate_gates(report["hold"], report["rollout"], **thresholds)
@@ -249,6 +254,8 @@ def main(argv=None):
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(output + "\n", encoding="utf8")
+    if "rollout" in report:
+        print(format_cohort_table(report["rollout"]), file=sys.stderr)
     print(output)
     return report
 
