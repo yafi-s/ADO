@@ -7,7 +7,7 @@ import uuid
 
 
 EPOCH_ARTIFACT = re.compile(
-    r"(?:checkpoint-epoch[1-9][0-9]*\.pt|metrics-epoch[1-9][0-9]*\.json|brain-epoch[1-9][0-9]*\.onnx)")
+    r"(?:checkpoint-epoch[1-9][0-9]*\.pt|(?:metrics|gates)-epoch[1-9][0-9]*\.json|brain-epoch[1-9][0-9]*\.onnx)")
 GENERATION = re.compile(r"epoch-generation-[0-9a-f]{32}")
 
 

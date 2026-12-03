@@ -1,4 +1,4 @@
-"""Train on synthetic CPU packs and compare the serial path with the pre-worker trainer."""
+"""Compare current serial CPU training with the last two trainer revisions."""
 import io
 import json
 import os
@@ -23,7 +23,8 @@ from tests.test_brain_pass_mix import _sample
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = "c4e4942f4de55eb10cf7560e1fc91370e5aff77b"
+PRE_WORKER = "c4e4942f4de55eb10cf7560e1fc91370e5aff77b"
+ROUND_FIVE = "bbba046fc9211bf9a40b882013baa86d66512dc2"
 TRAIN = """
 import sys
 import onnxruntime as ort
@@ -40,10 +41,10 @@ raise SystemExit(train.main(sys.argv[1:]))
 """
 
 
-def baseline_sources():
-    names = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", BASELINE, "ado"], cwd=ROOT)
+def baseline_sources(commit):
+    names = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", commit, "ado"], cwd=ROOT)
     sources = [name for name in names.decode().splitlines() if name.endswith(".py")]
-    return subprocess.check_output(["git", "archive", "--format=zip", BASELINE, *sources], cwd=ROOT)
+    return subprocess.check_output(["git", "archive", "--format=zip", commit, *sources], cwd=ROOT)
 
 
 def passing_data(*names):
@@ -58,11 +59,14 @@ def metrics(path):
     for key in ("train_seconds", "total_seconds", "onnx_sha256"):
         report.pop(key)
     report["arguments"].pop("out")
-    report["arguments"].pop("workers", None)
-    report["arguments"].pop("export_every_epoch", None)
-    for epoch in report["history"]:
-        epoch.pop("seconds")
+    report["history"] = [epoch_metrics(epoch) for epoch in report["history"]]
     return report
+
+
+def epoch_metrics(record):
+    result = dict(record)
+    result.pop("seconds")
+    return result
 
 
 def onnx_signature(session):
@@ -76,13 +80,17 @@ def onnx_signature(session):
 class SerialParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            found = subprocess.run(["git", "cat-file", "-e", f"{BASELINE}^{{commit}}"], cwd=ROOT,
-                                   capture_output=True, check=False)
-        except FileNotFoundError:
-            raise unittest.SkipTest("Git is required for the pre-worker training baseline")
-        if found.returncode:
-            raise unittest.SkipTest(f"Pre-worker training commit {BASELINE[:7]} is unavailable")
+        cls.references = []
+        for commit in (PRE_WORKER, ROUND_FIVE):
+            try:
+                found = subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT,
+                                       capture_output=True, check=False)
+            except FileNotFoundError:
+                raise unittest.SkipTest("Git is required for the training baselines")
+            if found.returncode == 0:
+                cls.references.append(commit)
+        if not cls.references:
+            raise unittest.SkipTest("Neither training baseline commit is available")
 
     def run_trainer(self, source, out, tmp, options):
         env = os.environ.copy()
@@ -93,7 +101,38 @@ class SerialParity(unittest.TestCase):
                              env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
-    def test_serial_training_matches_pre_worker_commit(self):
+    def assert_onnx_equal(self, expected, actual, inputs):
+        expected_graph, actual_graph = (onnx.load(str(path)) for path in (expected, actual))
+        self.assertEqual(expected_graph.opset_import, actual_graph.opset_import)
+        ort_options = ort.SessionOptions()
+        ort_options.intra_op_num_threads = ort_options.inter_op_num_threads = 1
+        sessions = [ort.InferenceSession(str(path), ort_options, providers=["CPUExecutionProvider"])
+                    for path in (expected, actual)]
+        self.assertEqual(onnx_signature(sessions[0]), onnx_signature(sessions[1]))
+        wanted, got = (session.run(None, inputs) for session in sessions)
+        for value, target in zip(got, wanted, strict=True):
+            np.testing.assert_array_equal(value, target)
+
+    def assert_epoch_artifacts_equal(self, before, after, epochs, inputs):
+        for epoch in range(1, epochs + 1):
+            with self.subTest(epoch=epoch):
+                checkpoint, report, export = (f"checkpoint-epoch{epoch}.pt", f"metrics-epoch{epoch}.json",
+                                              f"brain-epoch{epoch}.onnx")
+                old, new = (torch.load(out / checkpoint, map_location="cpu", weights_only=True)
+                            for out in (before, after))
+                self.assertEqual(old.keys(), new.keys())
+                self.assertEqual(old["epoch"], epoch)
+                self.assertEqual(new["epoch"], epoch)
+                self.assertEqual(old["config"], new["config"])
+                self.assertEqual(old["metrics"], json.loads((before / report).read_text(encoding="utf8")))
+                self.assertEqual(new["metrics"], json.loads((after / report).read_text(encoding="utf8")))
+                self.assertEqual(epoch_metrics(old["metrics"]), epoch_metrics(new["metrics"]))
+                torch.testing.assert_close(old["state"], new["state"], rtol=0, atol=0)
+                if "ema_state" in old:
+                    torch.testing.assert_close(old["ema_state"], new["ema_state"], rtol=0, atol=0)
+                self.assert_onnx_equal(before / export, after / export, inputs)
+
+    def test_serial_training_matches_earlier_commits(self):
         from ado.brain.model import INPUTS
 
         options = ["--epochs", "2", "--batch", "4", "--dim", "16", "--layers", "1", "--decoder-layers", "1",
@@ -104,13 +143,12 @@ class SerialParity(unittest.TestCase):
                          "--obstacles", "0.4", "--ema", "0.9", "--speed-dropout", "0.3",
                          "--collision-weight", "0.2", "--offroad-weight", "0.2", "--extra-share", "0.4"]),
         ]
-        ort_options = ort.SessionOptions()
-        ort_options.intra_op_num_threads = ort_options.inter_op_num_threads = 1
+        export_epochs = ["--workers", "0", "--export-every-epoch"]
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            reference = root / "baseline"
-            with zipfile.ZipFile(io.BytesIO(baseline_sources())) as archive:
-                archive.extractall(reference)
+            for commit in self.references:
+                with zipfile.ZipFile(io.BytesIO(baseline_sources(commit))) as archive:
+                    archive.extractall(root / commit)
             for recipe, overrides in recipes:
                 with self.subTest(recipe=recipe):
                     data, extra = root / recipe, root / "extra"
@@ -128,11 +166,9 @@ class SerialParity(unittest.TestCase):
                     for name, pack in (("train-00000", train), ("val-00000", validation), ("val-00001", held)):
                         np.savez(data / f"{name}.npz", **pack)
                     command = ["--data", str(data), *options, *overrides]
-                    before, after = data / "before", data / "after"
-                    self.run_trainer(reference, before, root, command)
-                    self.run_trainer(ROOT, after, root, [*command, "--workers", "0"])
+                    after = data / "after"
+                    self.run_trainer(ROOT, after, root, [*command, *export_epochs])
                     report = metrics(after / "metrics.json")
-                    self.assertEqual(report, metrics(before / "metrics.json"))
                     self.assertEqual(report["epochs"], 2)
                     self.assertEqual(report["unusable_batches"], 0)
                     self.assertTrue(report["validation"]["scored_on_separate_shards"])
@@ -144,25 +180,31 @@ class SerialParity(unittest.TestCase):
                             self.assertGreater(epoch["pass_targets"]["extra_bend_pool"], 0)
                             self.assertIn("pass_probe", epoch)
 
-                    old, new = (torch.load(out / "checkpoint.pt", map_location="cpu", weights_only=True)
-                                for out in (before, after))
-                    self.assertEqual(old.keys(), new.keys())
-                    self.assertEqual(old["config"], new["config"])
-                    torch.testing.assert_close(old["state"], new["state"], rtol=0, atol=0)
+                    new = torch.load(after / "checkpoint.pt", map_location="cpu", weights_only=True)
                     # The last epoch's evaluated weights are the final weights when EMA is active.
                     if recipe == "passing":
                         last = torch.load(after / "checkpoint-epoch2.pt", map_location="cpu", weights_only=True)
                         torch.testing.assert_close(last["ema_state"], new["state"], rtol=0, atol=0)
 
-                    exports = [out / "brain.onnx" for out in (before, after)]
-                    graphs = [onnx.load(str(path)) for path in exports]
-                    self.assertEqual(graphs[0].opset_import, graphs[1].opset_import)
-                    sessions = [ort.InferenceSession(str(path), ort_options, providers=["CPUExecutionProvider"])
-                                for path in exports]
-                    self.assertEqual(onnx_signature(sessions[0]), onnx_signature(sessions[1]))
                     # Use the held-out shard and a different batch size from the export example.
                     inputs = {name: held[name].astype(bool if held[name].dtype == bool else np.float32)
                               for name in INPUTS}
-                    expected, actual = (session.run(None, inputs) for session in sessions)
-                    for value, wanted in zip(actual, expected, strict=True):
-                        np.testing.assert_array_equal(value, wanted)
+                    for commit in self.references:
+                        with self.subTest(reference=commit[:7]):
+                            before = data / commit
+                            flags = export_epochs if commit == ROUND_FIVE else []
+                            self.run_trainer(root / commit, before, root, [*command, *flags])
+                            expected = metrics(before / "metrics.json")
+                            actual = report
+                            if commit == PRE_WORKER:
+                                worker_args = {"workers", "export_every_epoch"}
+                                actual = dict(report, arguments={key: value for key, value in report["arguments"].items()
+                                                                 if key not in worker_args})
+                            self.assertEqual(actual, expected)
+                            old = torch.load(before / "checkpoint.pt", map_location="cpu", weights_only=True)
+                            self.assertEqual(old.keys(), new.keys())
+                            self.assertEqual(old["config"], new["config"])
+                            torch.testing.assert_close(old["state"], new["state"], rtol=0, atol=0)
+                            self.assert_onnx_equal(before / "brain.onnx", after / "brain.onnx", inputs)
+                            if commit == ROUND_FIVE:
+                                self.assert_epoch_artifacts_equal(before, after, report["epochs"], inputs)

@@ -1238,10 +1238,11 @@ def heading_onto_route(data):
     return crossing
 
 
-def situations(data, *, crossing=None):
+def situations(data, *, crossing=None, path_holds=False):
     """Label what the logged driver was doing, from the sample itself. Rare cases are scored and can be drawn more often."""
     future, speed = data["future"], data["ego"][:, 0].float()
     travel = future[:, -1].norm(dim=-1)
+    held_travel = future.float().diff(dim=1).norm(dim=-1).sum(1) if path_holds else travel
     ending = (future[:, -1] - future[:, -2]).norm(dim=-1) / scene.FUTURE_DT
     agents, controls = data["agents"].float(), data["controls"].float()
     ahead = data["agent_mask"] & (agents[..., 0] > 1.0) & (agents[..., :2].norm(dim=-1) < 50.0)
@@ -1251,7 +1252,7 @@ def situations(data, *, crossing=None):
     slowing = (speed > 3.0) & (ending < 0.5 * speed) & (speed - ending > 2.0)
     groups = {
         "launch": (speed < 0.5) & (travel > 3.0),          # standing, then pulls away
-        "hold": (speed < 0.5) & (travel < 0.5),            # standing, stays put
+        "hold": (speed < 0.5) & (held_travel < 0.5),       # standing, stays put
         "brake": (speed > 4.0) & (ending < 1.0),           # moving, comes to a stop
         "yield": slowing & lead & ~signal,                 # slows hard behind a road user, no light or sign involved
         "signal": slowing & signal,                        # slows hard for a red or yellow light or a stop sign
@@ -1278,17 +1279,19 @@ def situations(data, *, crossing=None):
     return groups, speed
 
 
-def evaluate(model, data, amp=False):
+def evaluate(model, data, amp=False, *, path_holds=False):
     future = data["future"]
-    groups, speed = situations(data)
+    groups, speed = situations(data, path_holds=path_holds)
 
     def behaviour(top):
         moved = top[:, -1].norm(dim=-1)
+        still = (top.diff(dim=1, prepend=torch.zeros_like(top[:, :1])).norm(dim=-1).sum(1) < .5
+                 if path_holds else moved < 1.0)
         ending = (top[:, -1] - top[:, -2]).norm(dim=-1) / scene.FUTURE_DT
         slows = ending < 0.5 * speed + 1.0
         rates = {"launch": moved > 1.5, "launch_clear": moved > 1.5, "launch_green": moved > 1.5,
-                 "launch_unsignalled": moved > 1.5, "hold": moved < 1.0, "hold_unexplained": moved < 1.0,
-                 "hold_idle": moved < 1.0, "hold_waiting": moved < 1.0, "brake": ending < 2.0, "yield": slows,
+                 "launch_unsignalled": moved > 1.5, "hold": still, "hold_unexplained": still,
+                 "hold_idle": still, "hold_waiting": still, "brake": ending < 2.0, "yield": slows,
                  "signal": slows, "give_way": slows}
         return {name + "_rate": float(rates[name][mask].float().mean()) if mask.any() else None
                 for name, mask in groups.items() if name in rates}
@@ -1423,6 +1426,11 @@ def save_epoch(out, model, average, metrics, example=None, *, pass_v2=False):
         report = staging / f"metrics-epoch{epoch}.json"
         report.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf8")
         report.replace(out / report.name)
+        if "gates" in metrics:
+            gates = staging / f"gates-epoch{epoch}.json"
+            result = dict(epoch=epoch, evaluated_weights=metrics["evaluated_weights"], **metrics["gates"])
+            gates.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf8")
+            gates.replace(out / gates.name)
 
         if example is None:
             return
@@ -1452,7 +1460,7 @@ def _use_rows(original, changed, mask):
             if changed[key] is not value else value for key, value in original.items()}
 
 
-def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=None, lanes=None):
+def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=None, lanes=None, continuation=None):
     """Use mapped bends first, then bend certified straight proposals to fill the requested share."""
     from . import pass_lanes, pass_targets
     from .pass_bends import bend_proposals
@@ -1479,10 +1487,16 @@ def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=
     chosen |= _pick_rows(eligible & ~chosen, wanted - int(chosen.sum()))
     if args.pass_rooms:
         inputs, _ = pass_lanes.make_passable(inputs, future, args.pass_rooms, corridors=lanes)
+    braking = {} if args.pass_stop_short else None
     inputs, target, passing, waiting = pass_targets.design(
         inputs, future, 1.0, args.passes_occupied, args.passes_crawling,
-        lanes=lanes, stand_off=args.stand_off, ease=args.ease, available=chosen)
+        lanes=lanes, stand_off=args.stand_off, ease=args.ease, available=chosen,
+        stop_short=args.pass_stop_short, outcomes=braking, continuation=continuation)
     made = passing | waiting
+    if braking is not None:
+        made |= braking["stop_short"]
+        if outcomes is not None:
+            outcomes.update(braking)
     available.logical_and_(~made)
     inputs = _use_rows(original, inputs, made)
     target = torch.where(made[:, None, None], target, recorded)
@@ -1494,7 +1508,7 @@ def pass_examples(inputs, future, args, available, *, extra_rows=None, outcomes=
 CONTROL_QUEUE_GAP = 3.0  # metres from the stopped vehicle's nose to its own red light or stop line
 
 
-def _stationary_examples(original, staged, future, slots, lanes, args):
+def _stationary_examples(original, staged, future, slots, lanes, args, *, continuation=None, source=None, braking=None):
     """Certify a pass, a traffic wait, or an ordinary stop for each newly proposed stationary box."""
     from . import pass_targets
     n, device = len(future), future.device
@@ -1527,9 +1541,17 @@ def _stationary_examples(original, staged, future, slots, lanes, args):
     pick = passable.nonzero(as_tuple=True)[0]
     if len(pick):
         rows = {key: value[pick] for key, value in staged.items()}
+        def remember(indices, *trajectory):
+            continuation(source[pick[indices]], *trajectory)
+        panel = {} if braking is not None else None
         _, paths, go, wait = pass_targets.design(rows, future[pick], 1.0, 0.0, 0.0, lanes=lanes.select(pick),
-                                                 blocker_index=slots[pick], stand_off=args.stand_off, ease=args.ease)
+                                                 blocker_index=slots[pick], stand_off=args.stand_off, ease=args.ease,
+                                                 stop_short=args.pass_stop_short, outcomes=panel,
+                                                 continuation=remember if continuation is not None else None)
         goal[pick], passing[pick], waiting[pick] = paths, go, wait
+        if panel is not None:
+            for key, values in panel.items():
+                braking[key][source[pick]] |= values
 
     if stop.any():
         logged = torch.cat((torch.zeros_like(future[stop, :1]), future[stop]), dim=1)
@@ -1551,10 +1573,15 @@ def _stationary_examples(original, staged, future, slots, lanes, args):
     return goal, passing, waiting, stop, stop & queued
 
 
-def obstacle_examples(inputs, future, args, available, *, outcomes=None, lanes=None):
+def obstacle_examples(inputs, future, args, available, *, outcomes=None, lanes=None, continuation=None):
     """Stage pedestrian, moving and roadside examples. Commit stationary obstructions only with a reason."""
     from . import pass_lanes, pass_targets
     empty = torch.zeros_like(available)
+    if args.pass_stop_short:
+        outcomes = {} if outcomes is None else outcomes
+        for key in ("stop_short", "stop_short_impossible", "emergency_pass"):
+            if key not in outcomes:
+                outcomes[key] = empty.clone()
     stop_slot = torch.full_like(available, -1, dtype=torch.long)
     draw = torch.rand(len(future), device=future.device)
     chance = args.obstacles * (1. + 2. / 3) * torch.where(inputs["ego"][:, 0] < CREEP_SPEED, 3., 1.)
@@ -1590,11 +1617,14 @@ def obstacle_examples(inputs, future, args, available, *, outcomes=None, lanes=N
         batch_rows = picked[static]
         local = {key: value[static] for key, value in staged.items()}
         original = {key: value[batch_rows] for key, value in inputs.items()}
-        paths, go, wait, stop, queue = _stationary_examples(original, local, future[batch_rows], slots[static],
-                                                           road.select(static_in_panel), args)
+        paths, go, wait, stop, queue = _stationary_examples(
+            original, local, future[batch_rows], slots[static], road.select(static_in_panel), args,
+            continuation=continuation, source=batch_rows, braking=outcomes if args.pass_stop_short else None)
         target[static], passing[batch_rows], waiting[batch_rows], stopping[batch_rows] = paths, go, wait, stop
         queued[batch_rows] = queue
         keep[static] = go | wait | stop
+        if args.pass_stop_short:
+            keep[static] |= outcomes["stop_short"][batch_rows]
 
     committed = picked[keep]
     available[committed] = False
@@ -1619,6 +1649,13 @@ def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, 
         inputs, _ = hide_exceeded_limits(inputs, future)
     empty = torch.zeros(len(future), device=future.device, dtype=torch.bool)
     passing = waiting = stopping = recovery = empty
+    continuation = None
+    if args.pass_mid_share:
+        from .pass_continuation import PassContinuations
+        continuation = PassContinuations()
+    if args.pass_stop_short:
+        outcomes = {} if outcomes is None else outcomes
+        outcomes.update(stop_short=empty.clone(), stop_short_impossible=empty.clone(), emergency_pass=empty.clone())
     if outcomes is not None:
         outcomes.update({"pass": empty, "wait": empty, "stop": empty})
     available, passable, source_lanes = None, None, None
@@ -1641,7 +1678,8 @@ def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, 
             # Unclaimed rows retain their original lanes, route and controls throughout the recipe.
             source_lanes = pass_lanes.find_lanes(inputs, future, fallback=True)
             inputs, future, passing, waiting = pass_examples(inputs, future, args, available,
-                                                            extra_rows=extra_rows, outcomes=outcomes, lanes=source_lanes)
+                                                            extra_rows=extra_rows, outcomes=outcomes, lanes=source_lanes,
+                                                            continuation=continuation)
     elif args.passes > 0:
         available = torch.ones_like(empty)
         recorded, made = inputs, None
@@ -1681,7 +1719,8 @@ def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, 
     if args.obstacles > 0:
         if args.pass_v2:
             inputs, future, go, wait, stopping = obstacle_examples(inputs, future, args, available,
-                                                                   outcomes=outcomes, lanes=source_lanes)
+                                                                   outcomes=outcomes, lanes=source_lanes,
+                                                                   continuation=continuation)
             passing, waiting = passing | go, waiting | wait
             pass_rows = passing | waiting
             if outcomes is not None and extra_rows is not None and (extra_rows & go).any():
@@ -1694,6 +1733,10 @@ def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, 
                                            slow=args.slow_leads, passable=passable, available=available,
                                            outcomes=outcomes)
     if args.pass_v2:
+        if continuation is not None:
+            inputs, future, mid = continuation.apply(inputs, future, passing, args.pass_mid_share)
+            if outcomes is not None:
+                outcomes["mid_pass"] = mid
         # Give recovery its own stream. Changing its quota cannot shift the pass
         # draws in this batch or a later batch trained with the same seed.
         recovery_seed = torch.randint(2 ** 31, (), device="cpu").item()
@@ -1701,8 +1744,11 @@ def training_examples(inputs, future, args, *, clear_to_go=None, outcomes=None, 
             generator = torch.Generator(device=future.device).manual_seed(recovery_seed)
             counts = outcomes["recovery_counts"] if outcomes is not None else None
             inputs, future, recovery = offset_rows(inputs, future, args.route_offsets, available=available,
-                                                   stats=counts, generator=generator)
+                                                   stats=counts, generator=generator,
+                                                   protect_blockers=bool(args.pass_mid_share or args.pass_stop_short))
     preserve = pass_rows | recovery if args.pass_v2 else None
+    if args.pass_stop_short:
+        preserve |= outcomes["stop_short"]
     if args.limits > 0:
         inputs, future = add_limits(inputs, future, args.limits, available=~preserve if args.pass_v2 else None)
     if args.company > 0 and not args.pass_v2:
@@ -1772,6 +1818,7 @@ def build_training_batch(data, index, args, main_count, clear_to_go=None):
 
 
 def training_parser():
+    from .planner_probes import add_gate_arguments
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -1913,6 +1960,18 @@ def training_parser():
     parser.add_argument("--extra-share", type=float, default=0.3, help="share of each pass drawn from --extra")
     parser.add_argument("--compile", action="store_true", help="torch.compile the model (slow start, faster epochs)")
     parser.add_argument("--device", default="auto")
+    safety = parser.add_argument_group("hold and rollout training checks")
+    safety.add_argument("--stillness-weight", type=float, default=0., help="winner's step error on logged holds")
+    safety.add_argument("--stable-offroad-heading", action="store_true",
+                        help="detach the carried footprint bearing on steps shorter than 0.1 m in the off-lane loss")
+    safety.add_argument("--pass-stop-short", action="store_true",
+                        help="with --pass-v2, teach braking before a blocker when a pass lacks room")
+    safety.add_argument("--pass-mid-share", type=float, default=0.,
+                        help="with --pass-v2, draw this fraction of successful passes as continuations")
+    safety.add_argument("--safety-probes", action="store_true",
+                        help="score holds and kinematic rollouts every epoch; also enabled by any of these training changes")
+    safety.add_argument("--gates", action="store_true", help="write a per-epoch verdict and continue training")
+    add_gate_arguments(safety)
     return parser
 
 
@@ -1931,6 +1990,16 @@ def main(argv=None):
         parser.error("--speed-dropout and --aux-all-modes must be between 0 and 1")
     if not all(math.isfinite(w) and w >= 0 for w in (args.collision_weight, args.offroad_weight)):
         parser.error("--collision-weight and --offroad-weight must be finite and nonnegative")
+    if not math.isfinite(args.stillness_weight) or args.stillness_weight < 0:
+        parser.error("--stillness-weight must be finite and nonnegative")
+    if not 0 <= args.pass_mid_share <= 1 or not 0 <= args.gate_min_stand <= 1:
+        parser.error("--pass-mid-share and --gate-min-stand must be between 0 and 1")
+    if (args.pass_stop_short or args.pass_mid_share) and not args.pass_v2:
+        parser.error("--pass-stop-short and --pass-mid-share require --pass-v2")
+    if not all(math.isfinite(v) and v >= 0 for v in (
+            args.gate_max_command, args.gate_max_red_creep, args.gate_max_red_crossings,
+            args.gate_max_walker_touches, args.gate_max_lead_touches, args.gate_max_taper_touches)):
+        parser.error("gate upper limits must be finite and nonnegative")
 
     with ExitStack() as resources:
         return _train(args, resources)
@@ -2033,7 +2102,11 @@ def _train(args, resources):
             extra_bends = _extra_bend_pool(train, main_count, weights, args.pass_bend_share)
 
     average = copy.deepcopy(model).eval().requires_grad_(False) if args.ema > 0 else None
-    use_aux = bool(args.collision_weight or args.offroad_weight)
+    use_aux = bool(args.collision_weight or args.offroad_weight or args.stillness_weight)
+    safety_flags = ("stillness_weight", "stable_offroad_heading", "pass_stop_short", "pass_mid_share",
+                    "safety_probes", "gates")
+    score_safety = any(getattr(args, key) for key in safety_flags)
+    best_epoch = 0
     history, best, best_state = [], float("inf"), None
     step, begun, epoch, done, skipped = 0, time.time(), 0, False, 0
     deadline = time.monotonic() + budget if pool is not None and budget else None
@@ -2046,9 +2119,14 @@ def _train(args, resources):
                     if pool is not None else None)
         running, batches, tick = 0.0, 0, time.time()
         samples, imitation_sum = 0, 0.0
+        stillness_sum = 0.
         aux_totals = torch.zeros(5, dtype=torch.float64, device=device) if use_aux else None
         if args.pass_v2:
             target_counts = torch.zeros(11, dtype=torch.long, device=device)
+            extra_counts = {key: torch.zeros((), dtype=torch.long, device=device)
+                            for key, enabled in (("mid_pass", args.pass_mid_share), ("emergency_pass", args.pass_stop_short),
+                                                 ("stop_short", args.pass_stop_short),
+                                                 ("stop_short_impossible", args.pass_stop_short)) if enabled}
             exclusions = torch.zeros(8, dtype=torch.long, device=device)
             recovery_requested = recovery_eligible = recovery_checked = 0
         first_passes = ""
@@ -2075,6 +2153,10 @@ def _train(args, resources):
                 paths, logits = step_model(**inputs)
             measured = {} if use_aux else None
             geometry = dict(pass_v2=True) if args.pass_v2 else {}
+            if args.stillness_weight:
+                geometry["stillness_weight"] = args.stillness_weight
+            if args.stable_offroad_heading:
+                geometry["stable_offroad_heading"] = True
             if args.pass_v2 and not args.no_augment:
                 geometry.update(perturbed=outcomes["perturbed"], perturb_pose=outcomes["perturb_pose"])
             loss, _, _ = planning_loss(paths.float(), logits.float(), future, args.sideways, inputs=inputs,
@@ -2104,6 +2186,10 @@ def _train(args, resources):
             batch_loss = float(loss.detach())
             running, batches, step = running + batch_loss, batches + 1, step + 1
             samples += len(future)
+            if args.stillness_weight:
+                stillness = float(measured["stillness_loss"])
+                stillness_sum += stillness * len(future)
+                print(f"step {step}  stillness_loss {stillness:.6f} m", flush=True)
             if use_aux:
                 batch_terms = torch.stack((measured["imitation_loss"], measured["collision_loss"], measured["offroad_loss"]))
                 aux_totals[:3].add_(batch_terms, alpha=len(future))
@@ -2117,6 +2203,8 @@ def _train(args, resources):
                 target_counts[8] += (outcomes["pass"] & inputs["lane_mask"].all(1)).sum()
                 target_counts[9] += outcomes["stationary_stop"].sum()
                 target_counts[10] += outcomes["queued_stop"].sum()
+                for key, total in extra_counts.items():
+                    total += outcomes[key].sum()
                 recovery_requested += outcomes["recovery_counts"]["requested"]
                 recovery_eligible += outcomes["recovery_counts"]["eligible"]
                 recovery_checked += outcomes["recovery_counts"]["checked"]
@@ -2148,6 +2236,9 @@ def _train(args, resources):
             history[-1]["extra_val_ade"] = extra_ade
             score, note = 0.5 * (ade + extra_ade), f"  extra ADE {extra_ade:.3f} m"
         aux_note = f"  collision {collision:.4f} m  offroad {offroad:.4f} m"
+        if args.stillness_weight:
+            history[-1]["stillness_loss"] = stillness_sum / samples
+            aux_note += f"  stillness {stillness_sum / samples:.4f} m"
         if use_aux:
             aux_note = f"  imitation {imitation:.4f}" + aux_note
         if args.collision_weight:
@@ -2158,6 +2249,7 @@ def _train(args, resources):
               f"best-of-{args.modes} {min_ade:.3f} m{note}  {time.time() - tick:.1f} s{first_passes}", flush=True)
         if average is not None or score < best:        # with averaging, the latest average is the model
             best, best_state = score, copy.deepcopy(judged.state_dict())
+            best_epoch = epoch
         if args.pass_v2 or time.time() - probed > args.probe_minutes * 60:
             probe = obstacle_probe(judged, val, amp=amp, limit=2000)
             history[-1]["probe"] = probe
@@ -2178,6 +2270,7 @@ def _train(args, resources):
                                                synthetic_bend_passes=bent_passes, full_lane_passes=full_lanes,
                                                collision_masked_fraction=collision_bad / n if n else None,
                                                offroad_masked_fraction=offroad_bad / n if n else None)
+            history[-1]["pass_targets"].update({key: int(total) for key, total in extra_counts.items()})
             if use_aux:
                 (followers, uncovered, partial, complete, covered_points, total_points,
                  supervised, supervised_points) = exclusions.tolist()
@@ -2188,10 +2281,24 @@ def _train(args, resources):
                 history[-1]["offroad_supervised_fraction"] = supervised / samples if args.offroad_weight else None
                 history[-1]["offroad_supervised_waypoint_fraction"] = supervised_points / total_points if total_points else None
                 weighted = args.collision_weight * collision + args.offroad_weight * offroad
+                if args.stillness_weight:
+                    weighted += args.stillness_weight * history[-1]["stillness_loss"]
                 history[-1]["auxiliary_fraction_of_loss"] = weighted / (imitation + weighted) if imitation + weighted else 0.
             history[-1]["pass_probe"] = pass_probe(judged, val, amp=amp)
             print("  pass targets: " + json.dumps(history[-1]["pass_targets"]), flush=True)
             print("  pass probe: " + json.dumps(history[-1]["pass_probe"]), flush=True)
+        if score_safety:
+            from .planner_probes import torch_predictor, score_probes, evaluate_gates, gate_thresholds
+            scored = score_probes(torch_predictor(judged), held)
+            history[-1].update(scored)
+            hold, rollout = scored["hold_probe"], scored["rollout_probe"]
+            print("  hold probe " + json.dumps(hold.get("overall", hold)), flush=True)
+            touches = {k: v["touched"] for k, v in rollout.get("cohorts", {}).items()}
+            print("  rollout touches " + json.dumps(touches or rollout), flush=True)
+            if args.gates:
+                verdict = history[-1]["gates"] = evaluate_gates(hold, rollout, **gate_thresholds(args))
+                print("  gates " + ("passed" if verdict["passed"] else "failed") + " " +
+                      ", ".join(k for k, v in verdict["gates"].items() if not v["passed"]), flush=True)
         example = inputs_at(val, slice(0, 32)) if args.export_every_epoch else None
         save_epoch(args.out, model, average, history[-1], example, pass_v2=args.pass_v2)
         if time.time() - saved > 300:       # keep something scoreable if the session dies mid-run
@@ -2199,7 +2306,7 @@ def _train(args, resources):
             (args.out / "progress.json").write_text(json.dumps(history) + "\n", encoding="utf8")
             current = copy.deepcopy(model.state_dict())
             model.load_state_dict(best_state)
-            interim = evaluate(model, held, amp=amp)
+            interim = evaluate(model, held, amp=amp, path_holds=score_safety)
             interim["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
             if args.pass_v2:
                 interim["pass_probe"] = pass_probe(model, held, amp=amp)
@@ -2215,13 +2322,18 @@ def _train(args, resources):
         raise SystemExit("Training produced no checkpoint.")
     model.load_state_dict(best_state)
     model.eval()
-    metrics = evaluate(model, held, amp=amp)
+    metrics = evaluate(model, held, amp=amp, path_holds=score_safety)
+    if score_safety:
+        # These probes used these exact weights and the scoring split, including when best ADE was an earlier epoch.
+        for key in ("hold_probe", "rollout_probe", "gates"):
+            if key in history[best_epoch - 1]:
+                metrics[key] = history[best_epoch - 1][key]
     metrics["obstacle_probe"] = obstacle_probe(model, held, amp=amp)
     if args.pass_v2:
         metrics["pass_probe"] = pass_probe(model, held, amp=amp)
     metrics["scored_on_separate_shards"] = separate
     if extra_val is not None:
-        metrics["extra"] = evaluate(model, extra_val, amp=amp)["model"]
+        metrics["extra"] = evaluate(model, extra_val, amp=amp, path_holds=score_safety)["model"]
         metrics["extra"]["samples"] = len(extra_val["ego"])
 
     torch.save({"state": best_state, "config": model.config}, args.out / "checkpoint.pt")
@@ -2232,7 +2344,8 @@ def _train(args, resources):
     manifest = args.data / "manifest.json"
     report = dict(
         scene=scene.VERSION, config=model.config, parameters=sum(p.numel() for p in model.parameters()),
-        arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
+        arguments={k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()
+                   if score_safety or not (k in safety_flags or k.startswith("gate_"))},
         device=torch.cuda.get_device_name(0) if amp else "cpu", torch=torch.__version__,
         train_samples=count, extra_train_samples=count - main_count, train_situations=group_counts, epochs=epoch, unusable_batches=skipped, steps=step, train_seconds=time.time() - begun,
         total_seconds=time.time() - started, onnx_max_difference=parity,

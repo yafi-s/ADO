@@ -12,6 +12,7 @@ EGO_RADIUS = math.hypot(EGO_CELL_LENGTH / 2, scene.EGO_HALF_WIDTH)
 COLLISION_MARGIN = 0.2              # m of clearance beyond the two footprints
 CONE_MARGIN = 0.05                  # m of separating-axis clearance around a small static box
 HEADING_MIN_STEP = 0.1              # m per waypoint before trusting its bearing
+STILLNESS_MAX_TRAVEL = 0.5          # m between the first and last target waypoints, along the path
 LANE_HALF_WIDTH = 1.75              # the scene contains centrelines, not boundaries
 LANE_MARGIN = 0.5                   # m of tolerance for variable width and map alignment
 MAX_PACKED_SEGMENT = 2 * scene.LANE_SPACING  # allow stretched augmentation, reject discontinuities
@@ -28,13 +29,25 @@ def waypoint_steps(paths, *, perturbed=None):
     return torch.cat((first, steps[:, :, 1:]), dim=2)
 
 
-def ego_circle_centres(paths, *, perturbed=None, perturb_pose=None):
+def stillness_penalty(chosen, future):
+    """Sum displacement errors on hold targets and average over the whole batch."""
+    chosen = chosen.to(dtype=torch.promote_types(chosen.dtype, torch.float32))
+    target = future.detach().to(dtype=torch.promote_types(future.dtype, torch.float32))
+    travel = torch.linalg.vector_norm(target.diff(dim=1), dim=-1).sum(dim=1)
+    hold = travel < STILLNESS_MAX_TRAVEL
+    step_error = waypoint_steps(chosen[:, None]) - waypoint_steps(target[:, None])
+    errors = torch.linalg.vector_norm(step_error[:, 0], dim=-1).sum(dim=1)
+    return errors.masked_fill(~hold, 0).mean()
+
+
+def ego_circle_centres(paths, *, perturbed=None, perturb_pose=None, stable_heading=False):
     """(B,M,T,2) predicted box centres -> (B,M,T,3,2) disc centres, in float32.
 
     Use the bearing from the previous waypoint. A logged target with a known
     transform starts at its original position and heading expressed in the new
     frame. Predictions start at the current ego origin facing +x. While stopped
-    keep the last moving heading.
+    keep the last moving heading. Stable heading also stops gradients through
+    the reused heading at those waypoints.
     """
     paths = paths.float()
     if perturb_pose is None:
@@ -51,8 +64,11 @@ def ego_circle_centres(paths, *, perturbed=None, perturb_pose=None):
     directions = steps / lengths.clamp_min(HEADING_MIN_STEP)[..., None]
     directions = torch.cat((forward, directions), dim=2)
     times = torch.arange(1, paths.shape[2] + 1, device=paths.device)
-    last = torch.where(lengths >= HEADING_MIN_STEP, times, 0).cummax(dim=2).values
+    reliable = lengths >= HEADING_MIN_STEP
+    last = torch.where(reliable, times, 0).cummax(dim=2).values
     heading = directions.gather(2, last[..., None].expand_as(paths))
+    if stable_heading:
+        heading = torch.where(reliable[..., None], heading, heading.detach())
     offset = EGO_CELL_LENGTH * heading
     return torch.stack((paths - offset, paths, paths + offset), dim=-2)
 

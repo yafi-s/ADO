@@ -140,7 +140,7 @@ class Brain(nn.Module):
 
 def planning_loss(paths, logits, future, sideways=1.0, *, inputs=None, collision_weight=0.0,
                   offroad_weight=0.0, aux_all_modes=0.1, metrics=None, pass_v2=False, perturbed=None,
-                  perturb_pose=None):
+                  perturb_pose=None, stillness_weight=0.0, stable_offroad_heading=False):
     """Train the closest candidate towards the logged path, and the scores to pick that candidate.
 
     sideways: weight on the part of the error that lies across the logged path. Errors along the road (pace) are
@@ -152,6 +152,8 @@ def planning_loss(paths, logits, future, sideways=1.0, *, inputs=None, collision
     and the number of training targets masked separately for each term. In pass v2,
     perturbed marks translated target rows. perturb_pose records the applied
     lateral offset and turn from train.perturb. Predictions start at the ego origin.
+    The optional stillness penalty trains the winner's displacements on hold targets.
+    Stable offroad heading stops gradients through reused bearings at short steps.
     """
     error = ((paths - future[:, None]) ** 2).sum(dim=-1).add(1e-6).sqrt().mean(dim=-1)      # (B, modes)
     best = error.argmin(dim=1)
@@ -183,33 +185,43 @@ def planning_loss(paths, logits, future, sideways=1.0, *, inputs=None, collision
                            offroad_coverage_full_rows=zero, offroad_coverage_partial_rows=zero,
                            offroad_coverage_waypoints=zero, offroad_total_waypoints=zero,
                            offroad_supervised_rows=zero, offroad_supervised_waypoints=zero)
+    if stillness_weight:
+        value = losses.stillness_penalty(chosen, future)
+        loss = loss + stillness_weight * value
+        if metrics is not None:
+            metrics["stillness_loss"] = value.detach()
     if collision_weight or offroad_weight:
         if inputs is None:
             raise ValueError("auxiliary losses require the scene inputs used for this prediction")
         candidates = paths if aux_all_modes else chosen[:, None]
         target = future.detach()[:, None]
-        if pass_v2 and (perturbed is not None or perturb_pose is not None):
-            centres = torch.cat((losses.ego_circle_centres(target, perturbed=perturbed, perturb_pose=perturb_pose),
-                                 losses.ego_circle_centres(candidates)), dim=1)
-        else:
-            centres = losses.ego_circle_centres(torch.cat((target, candidates), dim=1))
+
+        def footprint_centres(stable_heading):
+            if pass_v2 and (perturbed is not None or perturb_pose is not None):
+                return torch.cat((losses.ego_circle_centres(target, perturbed=perturbed, perturb_pose=perturb_pose,
+                                                           stable_heading=stable_heading),
+                                  losses.ego_circle_centres(candidates, stable_heading=stable_heading)), dim=1)
+            return losses.ego_circle_centres(torch.cat((target, candidates), dim=1), stable_heading=stable_heading)
+
+        centres = footprint_centres(False) if collision_weight or not stable_offroad_heading else None
         for name, weight, penalty, geometry, mask in (
             ("collision", collision_weight, losses.collision_penalty, "agents", "agent_mask"),
             ("offroad", offroad_weight, losses.offroad_penalty, "lanes", "lane_mask"),
         ):
             if not weight:
                 continue
+            footprint = footprint_centres(True) if name == "offroad" and stable_offroad_heading else centres
             active = inputs[mask]
             if pass_v2 and name == "collision" and metrics is not None:
                 followers = losses.following_agent_mask(inputs[geometry], active, perturb_pose=perturb_pose)
                 metrics["collision_follower_rows"] = followers.any(dim=1).sum()
             if pass_v2 and name == "collision":
-                depth = penalty(centres, inputs[geometry], active, pass_v2=True, perturb_pose=perturb_pose)
+                depth = penalty(footprint, inputs[geometry], active, pass_v2=True, perturb_pose=perturb_pose)
             elif pass_v2 and name == "offroad":
-                depth, coverage = penalty(centres, inputs[geometry], active, skip_full=True,
+                depth, coverage = penalty(footprint, inputs[geometry], active, skip_full=True,
                                           perturb_pose=perturb_pose, return_coverage=True)
             else:
-                depth = penalty(centres, inputs[geometry], active)
+                depth = penalty(footprint, inputs[geometry], active)
             masked = depth[:, 0].detach().amax(dim=-1) > LOGGED_TOLERANCE
             if pass_v2 and name == "offroad" and metrics is not None:
                 # Count the evaluated predictions before and after the unsafe-target veto.

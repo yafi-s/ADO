@@ -179,7 +179,7 @@ def _possible_recovery(inputs, spans):
     return possible
 
 
-def offset_rows(inputs, future, share, *, available=None, stats=None, generator=None):
+def offset_rows(inputs, future, share, *, available=None, stats=None, generator=None, protect_blockers=False):
     """Uniformly draw the requested fraction of the whole batch from certified recoveries.
 
     Shuffle available sources before certification and stop after filling the
@@ -200,6 +200,9 @@ def offset_rows(inputs, future, share, *, available=None, stats=None, generator=
     possible = (original >= 0) & (speed <= limit) & (limit >= 3.) & inputs["lane_mask"].any(1)
     if available is not None:
         possible &= available
+    if protect_blockers:
+        from .pass_continuation import recovery_clear
+        possible &= recovery_clear(inputs)
     # Only the lane change needs a joined neighbour. The entire four-second target
     # still undergoes mapped-footprint, timed traffic and control checks.
     duration = scene.FUTURE_DT * future.shape[1]

@@ -110,7 +110,7 @@ def _spline_pose(spline, travel):
             torch.nn.functional.normalize(h + u * (2 * a + 3 * u * b), dim=-1))
 
 
-def _curve_travel(line, speed, cruise, time, *, spline=None):
+def _curve_travel(line, speed, cruise, time, *, spline=None, emergency=False):
     """Time a launch or fast approach on a continuously differentiable curve.
 
     For every interval, bound p''(s)*v² + p'(s)*a separately on its chord
@@ -123,12 +123,13 @@ def _curve_travel(line, speed, cruise, time, *, spline=None):
     s, ds, tangent, _, _, _, first, second, _ = spline
     launch = speed < REST_MPS
     accel_bound = torch.where(launch, 2.35, 3.)[:, None]
+    brake_bound = torch.where(launch[:, None], accel_bound, 5.9) if emergency else accel_bound
     cap = torch.maximum(cruise[:, None].square(), speed[:, None].square() - 4. * s)
     lateral_bound = torch.where(launch, 3.05, 2.15)[:, None]
-    for axis, limit in ((tangent, accel_bound + .2), (_normal(tangent), lateral_bound)):
+    for axis, limit in ((tangent, brake_bound + (.1 if emergency else .2)), (_normal(tangent), lateral_bound)):
         d1 = (first * axis[:, :, None]).sum(-1).abs().amax(2)
         d2 = (second * axis[:, :, None]).sum(-1).abs().amax(2)
-        segment_cap = (limit - accel_bound * d1) / d2.clamp_min(1e-6)
+        segment_cap = (limit - brake_bound * d1) / d2.clamp_min(1e-6)
         cap = torch.minimum(cap, torch.minimum(torch.nn.functional.pad(segment_cap, (1, 0), value=float("inf")),
                                                torch.nn.functional.pad(segment_cap, (0, 1), value=float("inf"))))
     speed_gain = 3.2 * s.clamp_max(.30) + 4.7 * (s - .30).clamp_min(0)
@@ -136,7 +137,7 @@ def _curve_travel(line, speed, cruise, time, *, spline=None):
     # In v² space the acceleration bound is a constant slope in arc length.
     rise = 4.7 * s
     forward = (cap - rise).cummin(1).values + rise
-    brake = 2 * accel_bound * s
+    brake = 2 * brake_bound * s
     v2 = (forward + brake).flip((1,)).cummin(1).values.flip((1,)) - brake
     # A turn may require stronger braking than the posted-limit approach.
     # Keep that reduction while still overspeed, even as the turn straightens.
@@ -375,13 +376,138 @@ def _extend_lanes(inputs, future, lanes, end, allowed, cache=None, source_rows=N
     return offsets, coverage
 
 
+def _rest_pass(inputs, future, path, origin, heading, elapsed, lead, fallback):
+    """Recheck the actual stopped pose, moving traffic and remaining measured road."""
+    from .pass_lanes import find_lanes
+    from .train import _along, _pass_coordinates
+
+    def rotate(v):
+        axis = heading.view(len(heading), *([1] * (v.ndim - 2)), 2)
+        return torch.stack(((v * axis).sum(-1), (v * _normal(axis)).sum(-1)), dim=-1)
+
+    station, _ = _pass_coordinates(origin[:, None], path)
+    remaining = path.diff(dim=1).norm(dim=-1).sum(1, keepdim=True) - station
+    samples = torch.arange(1, path.shape[1], device=path.device)
+    step = (remaining / len(samples)).clamp(0., scene.ROUTE_SPACING)
+    route, _ = _along(path, station + step * samples)
+    stopped = dict(inputs, route=rotate(route - origin[:, None]), ego=inputs["ego"].clone())
+    stopped["ego"][:, 0] = 0.
+    for key in ("agents", "controls", "lanes"):
+        data = inputs[key].float().clone()
+        if key == "agents":
+            data[..., :2] += data[..., 4:6] * elapsed[:, None, None]
+            data[..., 2:4] = rotate(data[..., 2:4])
+            data[..., 4:6] = rotate(data[..., 4:6])
+        delta = origin.view(len(origin), *([1] * (data.ndim - 2)), 2)
+        data[..., :2] = rotate(data[..., :2] - delta)
+        stopped[key] = data
+    stationary = torch.zeros_like(future)
+    lanes = find_lanes(stopped, stationary, fallback=fallback)
+    rows = torch.arange(len(future), device=path.device)
+    # Force reuse of the staged lead. No retry, replacement or new conflict.
+    return _draw(stopped, stationary, lanes, 0., 0., 0., 0., None, 0, None, None, lead, False,
+                 requested_flank=torch.zeros_like(lead, dtype=torch.bool), cache={},
+                 source_rows=rows, source_count=len(rows))[3]
+
+
+def _brake_to_pass(inputs, future, lanes, path, home, actors, seen, own, lead, compact, speed, posted, seconds):
+    """Prefer 3 m/s². Use at most 6, and certify a clear launch from the resulting stop."""
+    from .pass_kinematics import within_launch_bound
+
+    rows = torch.arange(len(future), device=path.device)
+    spline = _spline(home)
+    arc = spline[0]
+    p, h = spline[-1], torch.cat((spline[3], spline[2][:, -1:]), dim=1)
+    v = speed[:, None]
+    # At each possible stop station, compute arrival after coasting at the
+    # observed speed and braking at 3, or braking immediately if it is closer.
+    rate = torch.maximum(torch.full_like(arc, 3.), v.square() / (2 * arc.clamp_min(.001)))
+    arrival = arc / v + .5 * v / rate
+    slots = own.any(0)
+    boxes = actors[:, slots].float()
+    facing = boxes[..., 2:4]
+    norm = facing.norm(dim=-1, keepdim=True)
+    axis = torch.where(norm > 1e-5, facing / norm.clamp_min(1e-5), boxes.new_tensor((1., 0.)))
+    relative = boxes[:, None, :, :2] + boxes[:, None, :, 4:6] * arrival[..., None, None] - p[:, :, None]
+    facing = (h[:, :, None] * axis[:, None]).sum(-1).abs()
+    across = (_normal(h)[:, :, None] * axis[:, None]).sum(-1).abs()
+    near_edge = ((relative * h[:, :, None]).sum(-1) - scene.EGO_HALF_LENGTH
+                 - .5 * (boxes[:, None, :, 6] * facing + boxes[:, None, :, 7] * across))
+    gap = near_edge.masked_fill(~own[:, None, slots], float("inf")).amin(-1)
+    obstacle = actors[rows, lead]
+    # Centred cars launch from 8 m, half-parked vans from 9 m and parked
+    # compacts from 6 m on the measured fixture. Add half a metre, and
+    # verify this particular launch with the full pass admission checks.
+    start = torch.where(compact, 6.5, torch.where(obstacle[:, 6] > 5., 9.5, 8.5))
+    desired = torch.where(obstacle[:, 8] > 0,
+                          (start - scene.EGO_HALF_LENGTH - obstacle[:, 6] / 2).clamp_min(2.), 2.)
+    reach = gap <= desired[:, None]
+    end = reach.long().argmax(1).clamp_min(1)
+    before, after = gap[rows, end - 1], gap[rows, end]
+    fraction = ((before - desired) / (before - after).clamp_min(1e-5)).clamp(0., 1.)
+    goal = torch.lerp(arc[rows, end - 1], arc[rows, end], fraction)
+    shortest = speed.square() / 12.
+    stop = torch.maximum(goal, shortest)
+    brake = (speed.square() / (2 * stop.clamp_min(.001))).clamp(3., 6.)
+    duration = speed / brake
+    coast = (stop / speed - .5 * duration).clamp_min(0.)
+    elapsed = coast + duration
+    t = seconds[None].expand(len(speed), -1)
+    braking = torch.minimum((t - coast[:, None]).clamp_min(0), duration[:, None])
+    travel = v * torch.minimum(t, coast[:, None]) + braking * (v - .5 * brake[:, None] * braking)
+    poses, yaw = _spline_pose(spline, travel)
+    target = poses[:, 4:4 * scene.FUTURE_STEPS + 1:4]
+    active = t <= torch.maximum(elapsed[:, None] + seconds[1], t.new_tensor(scene.FUTURE_DT * scene.FUTURE_STEPS))
+    slots = seen.any(0)
+    boxes, mask = actors[:, slots], seen[:, slots]
+    clearance = box_separation(poses, yaw, seconds, boxes)
+    contact = ((clearance <= .05) & mask[:, None] & active[:, :, None]).any((1, 2))
+    impossible = (goal < shortest) & ((clearance <= 0.) & own[:, None, slots] & active[:, :, None]).any((1, 2))
+    physical = (reach.any(1) & (elapsed <= seconds[-1]) & (stop < arc[:, -1]) & ~contact
+                & within_launch_bound(target, speed) & _obeys_limit(target, speed, posted))
+    # The curve parameter is arc length to spline accuracy. Bound the actual
+    # Cartesian acceleration as well, including the first interval at ego yaw.
+    dt = seconds[1]
+    velocity = poses.diff(dim=1) / dt
+    initial = torch.stack((speed, torch.zeros_like(speed)), dim=-1)
+    physical &= ((velocity[:, 0] - initial).norm(dim=-1) <= 6.01 * dt / 2)
+    physical &= (velocity.diff(dim=1).norm(dim=-1) <= 6.01 * dt).all(1)
+    idx = rows[physical]
+    if len(idx):
+        along = losses.EGO_CELL_LENGTH * yaw[idx]
+        probes = torch.stack((poses[idx] - along, poses[idx], poses[idx] + along), dim=-2)
+        centres = losses.ego_circle_centres(target[idx, None])
+        paved = _on_road(torch.cat((centres, probes[:, None]), dim=2), inputs, idx)
+        dense = seconds[:4 * scene.FUTURE_STEPS + 1]
+        chord_gaps = label_box_gaps(target[idx], dense, boxes[idx])
+        ok = ((paved[:, scene.FUTURE_STEPS:] | ~active[idx]).all(1) & paved[:, :scene.FUTURE_STEPS].all(1)
+              & ~((chord_gaps < .05) & mask[idx, None]).any((1, 2))
+              & (losses.collision_penalty(centres, boxes[idx], mask[idx], pass_v2=True).amax((1, 2)) <= .005))
+        physical[idx] = ok
+    idx = rows[physical]
+    if len(idx):
+        stop_pose, stop_heading = _spline_pose(tuple(part[idx] for part in spline), stop[idx, None])
+        staged = {key: value[idx] for key, value in dict(inputs, agents=actors, agent_mask=seen).items()}
+        physical[idx] = _rest_pass(staged, future[idx], path[idx], stop_pose[:, 0], stop_heading[:, 0],
+                                   elapsed[idx], lead[idx], lanes.fallback)
+    return target, physical, impossible
+
+
 def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, kind, pace, park,
-          blocker_index, cone_taper, requested_flank=None, *, cache, source_rows, source_count):
+          blocker_index, cone_taper, requested_flank=None, *, cache, source_rows, source_count,
+          stop_short=False, outcomes=None, continuation=None):
     from .pass_kinematics import within_launch_bound
     from .train import PASS_ROOM, _ease_to, _obstacle_limit, _pass_coordinates, _pass_point
 
     n, device = len(future), future.device
     rows = torch.arange(n, device=device)
+    if stop_short:
+        room_failure = torch.zeros(n, dtype=torch.bool, device=device)
+        short = torch.zeros_like(room_failure)
+        impossible = torch.zeros_like(room_failure)
+        emergency_pass = torch.zeros_like(room_failure)
+        if outcomes is not None:
+            outcomes.update(stop_short=short, stop_short_impossible=impossible, emergency_pass=emergency_pass)
     route = inputs["route"].float()
     path = torch.cat((torch.zeros_like(route[:, :1]), route), dim=1)
     agents, mask = inputs["agents"].clone(), inputs["agent_mask"].clone()
@@ -678,9 +804,22 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
     passed = torch.zeros_like(allowed)
     conflicted = torch.zeros_like(allowed)
     result = future.clone()
-    for order in (0, 1):
-        lane = preferred if order == 0 else 1 - preferred
+    for attempt in range(4 if stop_short else 2):
+        emergency = attempt >= 2
+        if attempt == 2:
+            ix = rows[allowed & room_failure & ~passed & ~conflicted & (speed > 0.)]
+            if not len(ix):
+                break
+            staged = {key: value[ix] for key, value in inputs.items()}
+            target, ok, cannot_stop = _brake_to_pass(staged, future[ix], lanes.select(ix), path[ix], point[ix],
+                                                      agents[ix], mask[ix], lead_mask[ix], lead[ix], compact[ix],
+                                                      speed[ix], posted[ix], seconds)
+            result[ix[ok]] = target[ok].to(result.dtype)
+            short[ix], impossible[ix] = ok, cannot_stop
+        lane = preferred if attempt % 2 == 0 else 1 - preferred
         possible = allowed & lanes.usable[rows, lane] & ~passed
+        if emergency:
+            possible &= room_failure & ~short & ~conflicted & (speed > 0.)
         if not possible.any():
             continue
         side_offsets = measured[rows, lane]
@@ -722,13 +861,27 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
         line = point[ix] + shift[ix, :, None] * _normal(direction[ix])
         spline = _spline(line)
         arc = spline[0]
-        travel, poses, yaw, can_steer = _curve_travel(line, speed[ix], cruise[ix], seconds, spline=spline)
+        if emergency:
+            travel, poses, yaw, can_steer = _curve_travel(line, speed[ix], cruise[ix], seconds,
+                                                          spline=spline, emergency=True)
+        else:
+            travel, poses, yaw, can_steer = _curve_travel(line, speed[ix], cruise[ix], seconds, spline=spline)
         end_arc = arc.gather(1, end_index[ix, None])
         rear_return = end_arc + scene.EGO_HALF_LENGTH
         active = (travel <= rear_return) | (seconds <= scene.FUTURE_DT * scene.FUTURE_STEPS)
         # Include the first dense sample after the rear clears, as well as the
         # complete four-second label. Require actual arrival inside the horizon.
         active[:, 1:] |= (travel[:, :-1] < rear_return)
+        if stop_short and not emergency and (~can_steer).any():
+            bad = ~can_steer
+            before = ix[bad]
+            others = mask[before] & ~lead_mask[before]
+            slots = others.any(0)
+            clear = torch.ones_like(before, dtype=torch.bool)
+            if slots.any():
+                gaps = box_separation(poses[bad], yaw[bad], seconds, agents[before][:, slots])
+                clear &= ~((gaps < .45) & others[:, None, slots] & active[bad, :, None]).any((1, 2))
+            room_failure[before] |= clear
         returned = (travel >= end_arc).long().argmax(1)
         lead_at_return = lead_boxes[ix, :2] + seconds[returned, None] * lead_boxes[ix, 4:6]
         position = poses[torch.arange(len(ix), device=device), returned]
@@ -783,6 +936,8 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
         # A requested flank actor can fail placement on the measured road.
         # Only the actors actually present can obstruct this trajectory.
         clear = ~blocked & ~((coarse_gap < .2) & others[:, None]).any((1, 2))
+        if stop_short and not emergency:
+            room_failure[ix] |= ~safe & clear
         centres = losses.ego_circle_centres(path_target[:, None])
         check = clear & safe & others.any(1)
         if check.any():
@@ -795,6 +950,8 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
         own_slots = own[check].any(0)
         safe[check] &= losses.collision_penalty(centres[check], boxes[check][:, own_slots], own[check][:, own_slots],
                                                 pass_v2=True).amax((1, 2)) <= .005
+        if stop_short and not emergency:
+            room_failure[ix] |= check & clear & ~safe
         check &= safe
         if not check.any():
             continue
@@ -815,7 +972,14 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
         take = clear & safe
         result[ix[take]] = path_target[take].to(future.dtype)
         passed[ix[take]] = True
-        conflicted[ix[beside & safe]] = True
+        if emergency:
+            emergency_pass[ix[take]] = True
+            impossible[ix[take]] = False
+        if continuation is not None and take.any():
+            continuation(source_rows[ix[take]], poses[take], yaw[take], travel[finish][take],
+                         spline[0][take, -1], end_arc[finish][take, 0], lead[ix[take]])
+        if not emergency:
+            conflicted[ix[beside & safe]] = True
 
     waiting = allowed & conflicted & ~passed & (lanes.green_at > lanes.stations[-1] + 5.)
     if not waiting.any():
@@ -840,7 +1004,8 @@ def _draw(inputs, future, lanes, occupied, crawling, stand_off, ease, distance, 
 
 @torch.no_grad()
 def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand_off=3., ease=0.,
-           available=None, distance=None, kind=None, pace=None, park=None, blocker_index=None, cone_taper=None):
+           available=None, distance=None, kind=None, pace=None, park=None, blocker_index=None, cone_taper=None,
+           stop_short=False, outcomes=None, continuation=None):
     """Return inputs, future, passing and waiting masks. Claim only successful rows.
 
     Reuse the nearest slow on-route vehicle/cone, or specify blocker_index. -1
@@ -849,6 +1014,8 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
     preferred passing side) support matched counterfactuals. Set cone_taper to
     request three cones across the lane. Rejected rows
     retain every recorded tensor. Full rows may donate distant non-conflicting actors.
+    With stop_short, outcomes records stop_short, stop_short_impossible and
+    emergency_pass (a subset of passing). Accepted stops consume available rows.
     """
     from .pass_lanes import find_lanes
 
@@ -856,6 +1023,10 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
     wanted = min(n, max(0, round(n * share)))
     passing = torch.zeros(n, device=device, dtype=torch.bool)
     waiting = torch.zeros_like(passing)
+    if stop_short:
+        stopped, impossible, emergency_pass = (torch.zeros_like(passing) for _ in range(3))
+        if outcomes is not None:
+            outcomes.update(stop_short=stopped, stop_short_impossible=impossible, emergency_pass=emergency_pass)
     if wanted == 0:
         return inputs, future, passing, waiting
     lanes = find_lanes(inputs, future) if lanes is None else lanes
@@ -877,22 +1048,42 @@ def design(inputs, future, share, occupied=.3, crawling=.3, *, lanes=None, stand
         source_rows = torch.arange(len(ix), device=device)
         args = [x[ix] if torch.is_tensor(x) and x.ndim else x
                 for x in (distance, kind, pace, park, blocker_index, cone_taper)]
+        run = {}
+        if stop_short:
+            run.update(stop_short=True, outcomes={})
+        if continuation is not None:
+            def record(local, *trajectory):
+                continuation(ix[local], *trajectory)
+            run["continuation"] = record
         actors, seen, labels, go, wait, synthetic, flank = _draw(
             selected, future[ix], corridor, occupied, crawling, stand_off, ease, *args,
-            cache=cache, source_rows=source_rows, source_count=len(ix))
+            cache=cache, source_rows=source_rows, source_count=len(ix), **run)
         # An impossible invented placement need not waste a training row.
         # Try once more on the *original* scene with the same traffic intent.
         # An observed lead or an explicitly requested geometry never moves.
         retry = synthetic & ~(go | wait)
+        if stop_short:
+            short = run["outcomes"]["stop_short"]
+            missed = run["outcomes"]["stop_short_impossible"]
+            escaped = run["outcomes"]["emergency_pass"]
+            retry &= ~(short | missed)
         if all(arg is None for arg in args) and retry.any():
             original = {key: value[retry] for key, value in selected.items()}
             second = _draw(original, future[ix[retry]], corridor.select(retry), occupied, crawling,
                            stand_off, ease, *args, requested_flank=flank[retry], cache=cache,
-                           source_rows=source_rows[retry], source_count=len(ix))
+                           source_rows=source_rows[retry], source_count=len(ix), **run)
             actors[retry], seen[retry], labels[retry], go[retry], wait[retry] = second[:5]
+            if stop_short:
+                short[retry], missed[retry] = run["outcomes"]["stop_short"], run["outcomes"]["stop_short_impossible"]
+                escaped[retry] = run["outcomes"]["emergency_pass"]
         made = go | wait
+        if stop_short:
+            stopped[ix], impossible[ix], emergency_pass[ix] = short, missed, escaped
+            made |= short
         agents[ix[made]], mask[ix[made]], target[ix[made]] = actors[made], seen[made], labels[made]
         passing[ix], waiting[ix] = go, wait
     if available is not None:
         available.logical_and_(~(passing | waiting))
+        if stop_short:
+            available.logical_and_(~stopped)
     return dict(inputs, agents=agents, agent_mask=mask), target, passing, waiting
