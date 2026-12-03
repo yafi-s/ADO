@@ -181,55 +181,107 @@ class TestContacts(unittest.TestCase):
 
 
 class TestTrafficAndMap(unittest.TestCase):
+    @staticmethod
+    def approach_10m_stop(d):
+        # From station 2 at tick 0, the nose crosses the scoring line at tick 20.
+        for x in np.arange(2.5, 12., .5):
+            d.step(pose(x, vx=5.), x)
+
     def test_signal_crossing_red_green_other_stop_and_conflicting_tie(self):
-        crossing = 11
+        crossing = 20
         d = Drive(ticks=crossing + 1, signals=[(10., 10., 0.)])
         d.scene.lights[1:crossing, 2] = (10., 0.)
         d.scene.light_state[1:crossing, 2] = 1
         for state, xy, expected, unknown in ((1, (10., 0.), 1, 0), (3, (10., 0.), 0, 0),
                                                (1, (10., 2.), 0, 1), (0, (10., 0.), 0, 1)):
-            d.reset(pose(11., vx=5.), 11.)
+            d.reset(pose(2., vx=5.), 2.)
             d.scene.lights[crossing, 2] = xy
             d.scene.light_state[crossing, 2] = state
-            for _ in range(crossing - 1):
-                d.step(pose(11., vx=5.), 11.)
+            self.approach_10m_stop(d)
             result = d.step(pose(12., vx=5.), 12.)
             self.assertEqual(result["red_lights"].item(), expected)
             self.assertEqual(result["unknown_light_crossings"].item(), unknown)
         d.scene.light_state[crossing] = (1, 3, 0)
         d.scene.lights[crossing, :2] = (10., 0.)
         d.scene.light_id[crossing, :2] = (7, 8)
-        d.reset(pose(11.), 11.)
-        for _ in range(crossing - 1):
-            d.step(pose(11.), 11.)
+        d.reset(pose(2., vx=5.), 2.)
+        self.approach_10m_stop(d)
         result = d.step(pose(12., vx=5.), 12.)
         self.assertEqual(result["unknown_light_crossings"].item(), 1)
         self.assertEqual(result["red_lights"].item(), 0)
 
     def test_warning_lead_window(self):
         crossing = 70
+        # Cruise at 3 m/s, then accelerate for the last second. Both the
+        # 9- and 10-tick yellow pulses leave enough room to stop.
+        t = np.arange(crossing + 1) / 10.
+        accelerating = np.maximum(t - 6., 0.)
+        station = 3. * t + 3. * accelerating**2
+        speed = 3. + 6. * accelerating
         for age, phase, persistent, expected in (
             (30, 1, True, 1), (5, 1, True, 0),           # Red stays listed after the first sighting.
             (9, 2, False, 0), (10, 2, False, 1),         # Single yellow tick at the lead boundary.
             (60, 2, False, 1), (61, 2, False, 0),
         ):
             with self.subTest(age=age):
-                d = Drive(ticks=crossing + 1, signals=[(68., 68., 0.)], separate_light_seen=True)
-                d.scene.ego[:, 0] = d.scene.station[:] = np.arange(crossing + 1)
-                d.scene.lights[:, 0] = (68., 0.)
+                d = Drive(ticks=crossing + 1, signals=[(22., 22., 0.)], separate_light_seen=True)
+                d.scene.ego[:, 0] = d.scene.station[:] = station
+                d.scene.lights[:, 0] = (22., 0.)
                 d.scene.light_state[:, 0] = 1
                 first = crossing - age
                 d.scene.light_seen[first:crossing + 1 if persistent else first + 1, 0] = phase
                 for tick in range(1, crossing + 1):
-                    terms = d.step(pose(tick, vx=10.), tick, details=(tick == crossing))
+                    terms = d.step(pose(station[tick], vx=speed[tick]), station[tick], details=(tick == crossing))
                 self.assertEqual(terms["red_lights"].item(), expected)
                 self.assertEqual(terms["unseen_red"].item(), 1 - expected)
                 self.assertEqual(terms["unknown_light_crossings"].item(), 0)
                 event = d.scorer.last_events[0][0]
                 self.assertEqual((event["state"], event["outcome"]), (1, "red" if expected else "unseen_red"))
 
+    def test_stopping_room_boundary_uses_speed_and_nose_on_warning_tick(self):
+        d = Drive(ticks=21, batch=2, route=[(0., 0.), (0., 50.)], signals=[(30., 0., 30.)],
+                  half=(2., 1.), separate_light_seen=True)
+        d.scene.lights[:, 0] = (0., 30.)
+        d.scene.light_state[:, 0] = 1
+        d.scene.light_seen[0, 0] = 2
+        # At 6 m/s the nose needs exactly 5.5 m. The second car is 1 mm nearer.
+        start = np.array([22.5, 22.501])
+        d.reset([pose(y=s, yaw=90., vy=6.) for s in start], start)
+        for tick in range(1, 21):
+            t = tick / 10.
+            station = start + 6. * t - .875 * t**2
+            vel = 6. - 1.75 * t
+            terms = d.step([pose(y=s, yaw=90., vy=vel) for s in station], station)
+        np.testing.assert_array_equal(terms["red_lights"], [1, 0])
+        np.testing.assert_array_equal(terms["unseen_red"], [0, 1])
+
+    def test_fast_car_needs_an_earlier_read_while_slow_car_can_use_the_late_one(self):
+        t = np.arange(21) / 10.
+        for slow, early, expected in ((False, False, 0), (False, True, 1), (True, False, 1)):
+            with self.subTest(slow=slow, early=early):
+                d = Drive(ticks=21, signals=[(20., 20., 0.)], separate_light_seen=True)
+                d.scene.lights[:, 0] = (20., 0.)
+                d.scene.light_state[:, 0] = 1
+                d.scene.light_seen[10, 0] = 1
+                if early:
+                    d.scene.light_seen[0, 0] = 1
+                if slow:
+                    # Two metres of room at 2.5 m/s, then accelerate through the stop.
+                    elapsed = np.maximum(t - 1., 0.)
+                    station = 14.5 + 2.5 * t + 2.5 * elapsed**2
+                    speed = 2.5 + 5. * elapsed
+                else:
+                    # At 8 m/s the early read leaves 13 m, the late read only 5 m.
+                    station = 6. + 8. * t
+                    speed = np.full_like(t, 8.)
+                d.reset(pose(station[0], vx=speed[0]), station[0])
+                for s, v in zip(station[1:], speed[1:]):
+                    terms = d.step(pose(s, vx=v), s)
+                self.assertEqual(terms["red_lights"].item(), expected)
+                self.assertEqual(terms["unseen_red"].item(), 1 - expected)
+
     def test_warning_matches_nearest_occupied_stop_observation(self):
-        crossing = 11
+        crossing = 20
         for readings, world_state, expected in (
             (((0., 0), (.25, 2)), 0, 1),
             (((0., 0), (.25, 2)), 1, 0),
@@ -245,9 +297,8 @@ class TestTrafficAndMap(unittest.TestCase):
                     d.scene.lights[1, slot] = (10., dy)
                     d.scene.light_seen[1, slot] = state
                 d.scene.light_state[1, 0] = world_state
-                d.reset(pose(11., vx=5.), 11.)
-                for _ in range(crossing - 1):
-                    d.step(pose(11., vx=5.), 11.)
+                d.reset(pose(2., vx=5.), 2.)
+                self.approach_10m_stop(d)
                 terms = d.step(pose(12., vx=5.), 12.)
                 self.assertEqual(terms["red_lights"].item(), expected)
                 self.assertEqual(terms["unseen_red"].item(), 1 - expected)
@@ -255,18 +306,16 @@ class TestTrafficAndMap(unittest.TestCase):
 
     def test_right_on_red_requires_walking_pace_in_episode_and_right_turn(self):
         for turn, expected in ((30., [1, 0, 0]), (-30., [0, 0, 0])):
-            d = Drive(ticks=12, batch=3, route=[(0., 0.), (12., 0.), (12., turn)], signals=[(10., 10., 0.)])
+            d = Drive(ticks=21, batch=3, route=[(0., 0.), (12., 0.), (12., turn)], signals=[(10., 10., 0.)])
             d.scene.lights[:, 0] = (10., 0.)
             d.scene.light_state[:, 0] = 1
-            d.reset([pose(11., vx=1.), pose(11., vx=2.), pose(11., vx=6.)], 11.)
-            for _ in range(10):
-                d.step(pose(11., vx=5.), 11.)
+            d.reset([pose(2., vx=v) for v in (1., 2., 6.)], 2.)
+            self.approach_10m_stop(d)
             terms = d.step(pose(12., vx=3.), 12.)
             np.testing.assert_array_equal(terms["right_on_red"], expected)
             np.testing.assert_array_equal(terms["red_lights"], 1 - np.array(expected))
-            d.reset(pose(11., vx=6.), 11.)
-            for _ in range(10):
-                d.step(pose(11., vx=6.), 11.)
+            d.reset(pose(2., vx=6.), 2.)
+            self.approach_10m_stop(d)
             np.testing.assert_array_equal(d.step(pose(12., vx=6.), 12.)["red_lights"], [1, 1, 1])
 
     def test_recorded_reset_recovers_only_same_valid_preceding_approach(self):

@@ -11,7 +11,7 @@ import numpy as np
 from .dynamics import FittedResponse, TableResponse
 
 
-_VERSION = 2
+_VERSION = 3
 _SLOT_ARRAYS = ("scenario_ids", "ticks", "start_ticks", "elapsed_ticks", "warmup_remaining",
                 "ego", "station", "nearest_gap_m")
 _CONTACT_ARRAYS = ("keys", "last", "ignore", "count")
@@ -159,8 +159,9 @@ def _check_arrays(values, obj, names, width=None):
 
 
 def restore(env, state):
-    if isinstance(state, dict) and state.get("version") == 1 and state.keys() == _STATE_FIELDS - {"seen_history"}:
-        # Earlier snapshots have no evidence of what the live planner was shown.
+    if isinstance(state, dict) and ((state.get("version") == 1 and state.keys() == _STATE_FIELDS - {"seen_history"})
+                                    or (state.get("version") == 2 and state.keys() == _STATE_FIELDS)):
+        # Neither older format establishes that the car had room to stop when warned.
         state = dict(state, version=_VERSION, seen_history=np.zeros_like(env.scorer.seen_history))
     if not isinstance(state, dict) or state.get("version") != _VERSION:
         raise ValueError("unsupported replay snapshot version")

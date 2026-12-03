@@ -249,43 +249,45 @@ class TestPhysicalGap(TestCase):
 class TestSignalEvidence(TestCase):
     def test_four_visits_same_stop_xy_use_independent_station_and_phase(self):
         square = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
-        d = Drive(ticks=48, route=square * 4 + [(0., 0.)],
+        d = Drive(ticks=64, route=square * 4 + [(0., 0.)],
                   signals=[(s, 5., 0.) for s in (85., 5., 125., 45.)], separate_light_seen=True)
         expected = ('red', 'clear', 'missing', 'red')
         for visit, station in enumerate((5., 45., 85., 125.)):
-            tick = 12 * visit
-            crossing = tick + 11
-            d.reset(pose(x=5., vx=4.), station + 1., tick=tick)
-            d.scene.lights[tick + 1, 0] = [5., 0.]
-            d.scene.light_seen[tick + 1, 0] = 1
+            tick = 16 * visit
+            crossing = tick + 15
+            d.reset(pose(x=1., vx=4.), station - 4., tick=tick)
+            d.scene.lights[tick, 0] = [5., 0.]
+            d.scene.light_seen[tick, 0] = 1
             d.scene.lights[crossing, 0] = [5., 0.]
             state = (1, 3, 0, 1)[visit]
             d.scene.light_state[crossing, 0] = state
             # The camera's phase at the crossing cannot override the crossing's true state.
             d.scene.light_seen[crossing, 0] = 3 if state == 1 else 1
-            for _ in range(10):
-                d.step(pose(x=5., vx=4.), station + 1.)
-            d.step(pose(x=5., vx=4.), station + 2., details=True)
+            for step in range(1, 16):
+                x = 1. + .4 * step
+                d.step(pose(x=x, vx=4.), station - 5. + x, details=(step == 15))
             self.assertEqual(d.scorer.last_events[0], [dict(type='signal', tick=crossing,
                 stop_station_m=station, state=state, outcome=expected[visit])])
 
     def test_warning_for_first_pass_does_not_qualify_next_pass_at_same_stop(self):
         square = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
-        d = Drive(ticks=14, route=square * 2 + [(0., 0.)], signals=[(5., 5., 0.), (45., 5., 0.)],
+        d = Drive(ticks=56, route=square * 2 + [(0., 0.)], signals=[(5., 5., 0.), (45., 5., 0.)],
                   separate_light_seen=True)
-        d.scene.lights[[1, 11, 13], 0] = [5., 0.]
-        d.scene.light_seen[1, 0] = 1
-        d.scene.light_state[[11, 13], 0] = 1
-        ego = pose(x=5., vx=4.)
-        d.reset(ego, 6.)
-        for _ in range(10):
-            d.step(ego, 6.)
-        self.assertEqual(d.step(ego, 7.)['red_lights'][0], 1)
-        d.step(ego, 46.)
-        terms = d.step(ego, 47., details=True)
+        d.scene.lights[[0, 15, 55], 0] = [5., 0.]
+        d.scene.light_seen[0, 0] = 1
+        d.scene.light_state[[15, 55], 0] = 1
+        d.reset(pose(x=1., vx=4.), 1.)
+        for step in range(1, 16):
+            x = 1. + .4 * step
+            terms = d.step(pose(x=x, vx=4.), x)
+        self.assertEqual(terms['red_lights'][0], 1)
+        for station in range(8, 48):
+            xy, yaw = d.scorer.routes[0].at(station)
+            angle = np.radians(yaw)
+            terms = d.step(pose(*xy, yaw, 10. * np.cos(angle), 10. * np.sin(angle)), station, details=(station == 47))
         self.assertEqual(terms['red_lights'][0], 0)
         self.assertEqual(terms['unseen_red'][0], 1)
-        self.assertEqual(d.scorer.last_events[0], [dict(type='signal', tick=13,
+        self.assertEqual(d.scorer.last_events[0], [dict(type='signal', tick=55,
             stop_station_m=45., state=1, outcome='unseen_red')])
 
     def test_right_turn_allowed_event_and_warm_history_boundary(self):

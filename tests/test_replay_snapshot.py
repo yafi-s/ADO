@@ -146,7 +146,13 @@ class ReplaySnapshotTests(unittest.TestCase):
         scene = self.bank.scenarios[0]
         seen = np.zeros_like(scene.light_state)
         seen[0, 0] = 2  # The only warning is the first warm-up observation.
-        self.bank = ScenarioBank([replace(scene, light_seen=seen, actor_kind=np.zeros_like(scene.actor_kind))])
+        ego = scene.ego.copy()
+        ego[:, 0] = .6 * np.arange(len(ego))  # Warm-up follows the recorded 6 m/s approach.
+        lights = scene.lights.copy()
+        lights[:, 0, 0] = 10.
+        self.bank = ScenarioBank([replace(scene, ego=ego, station=ego[:, 0], lights=lights, light_seen=seen,
+                                          route_signals=np.array([[10., 10., 0.]], np.float32),
+                                          actor_kind=np.zeros_like(scene.actor_kind))])
         options = dict(sampler=None, warmup_ticks=12, episode_ticks=12)
         live = self.environment(**options)
         obs = live.reset([(0, 12)] * 2)
@@ -156,10 +162,12 @@ class ReplaySnapshotTests(unittest.TestCase):
         for _ in range(13):
             live.step(self.paths)
         self.assertTrue((live.elapsed_ticks > 0).all())
-        self.assertTrue((live.station + scene.ego_half[0] < 6.).all())  # Still short of the crossing.
+        self.assertTrue((live.station + scene.ego_half[0] < 13.).all())  # Still short of the crossing.
         state = live.snapshot()
         restored, legacy = self.environment(**options), self.environment(**options)
         restored.restore(state)
+        legacy.restore(dict(state, version=2))  # Old sightings had no braking-room qualification.
+        self.assertFalse(legacy.snapshot()["seen_history"].any())
         old = dict(state, version=1)
         del old["seen_history"]
         legacy.restore(old)

@@ -22,6 +22,8 @@ _SCORED = ("progress_m", "contacts", *_BY_KIND, "red_lights", "offroad", "oncomi
 _DIAGNOSTIC = ("right_on_red", "unseen_red", "unknown_light_crossings", "ambiguous_contacts", "out_of_recording")
 SEEN_LEAD_TICKS = 10
 SEEN_WINDOW_TICKS = 60
+SEEN_BRAKE_MPS2 = 4.0             # a warning counts only if the car could still stop at this braking ...
+SEEN_MARGIN_M = 1.0               # ... with this much room to spare before the stop point
 _TIMELY_WARNING = np.uint64((1 << (SEEN_WINDOW_TICKS + 1)) - (1 << SEEN_LEAD_TICKS))
 _STOP_MATCH_M = .5
 
@@ -241,8 +243,8 @@ class ReplayScorer:
         positions = lo[indices] + np.arange(len(indices)) - starts[indices]
         return rows[indices], self.signal_order[sid][positions], lines[positions] - nose[indices]
 
-    def _record_warnings(self, ids, station, frame):
-        """Bit n records a warning shown n ticks before the upcoming endpoint."""
+    def _record_warnings(self, ids, station, speed, frame):
+        """Bit n records a warning shown n ticks before the upcoming endpoint, while the car could still stop."""
         if not self.seen_history.size:
             return
         seen = getattr(frame, "light_seen", None)
@@ -266,6 +268,8 @@ class ReplayScorer:
                 present = (frame.light_state[rows] != 0) | (seen[rows] != 0)
                 states = _red_states(stops[sig, 1:], frame.lights[rows], seen[rows], present)
                 shown = (states == 1) | (states == 2)
+                room = stops[sig, 0].astype(float) - nose[i, 0]
+                shown &= room >= speed[rows] ** 2 / (2. * SEEN_BRAKE_MPS2) + SEEN_MARGIN_M
                 self.seen_history[rows[shown], sig[shown]] |= np.uint64(1)
         # The action's input is now one tick old at the endpoint being scored.
         self.seen_history <<= 1
@@ -412,7 +416,7 @@ class ReplayScorer:
         size = len(ids)
         terms = {k: np.zeros(size, np.int32) for k in (*_SCORED, *_DIAGNOSTIC)}
         active = np.ones(size, bool) if active is None else np.broadcast_to(np.asarray(active, bool), (size,))
-        self._record_warnings(ids, prev_station, previous_frame)
+        self._record_warnings(ids, prev_station, np.hypot(prev_ego[:, 3], prev_ego[:, 4]), previous_frame)
         self.last_events, self.last_gap_m = {}, None
         if not np.any(active) and not details:
             terms["out_of_recording"] = np.zeros(size, bool)

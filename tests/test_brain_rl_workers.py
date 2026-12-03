@@ -135,8 +135,9 @@ class WorkerTests(unittest.TestCase):
         hidden = self.paths[0].with_name("hidden-red-test.npz")
         np.savez(hidden, **capture)
         pairs = [(0, 48), (0, 43), (0, 59), (0, 46), (1, 48)]
-        sampler = FocusedStartSampler([(0, 34)], 1., content_sha256="red")
-        options = dict(self.options, warmup_ticks=12)
+        sampler = FocusedStartSampler([(0, 40)], 1., content_sha256="red")
+        warmup = 20  # Include the approach before the recorded nose reaches the stop.
+        options = dict(self.options, warmup_ticks=warmup)
         with WorkerReplayEnv([path, hidden], self.map_path, 5, workers=2, sampler=sampler,
                              details=True, **options) as env:
             env.reset(pairs)
@@ -144,22 +145,23 @@ class WorkerTests(unittest.TestCase):
             actions = self.actions.copy()
             actions[:, :, 0] = np.arange(1, 9) * 5.
             expected = []
-            for _ in range(18):
+            for _ in range(warmup + 6):
                 result = env.step(actions)
                 fatal = (result.terms["red_lights"] + result.terms["contacts"]) > 0
                 rows = np.flatnonzero(fatal & ~result.done & ~result.warmup)
                 if len(rows):
                     env.reset(slots=rows)
                 expected.append((result, env.observe(), env.terminal_observation(result), env.focus_starts))
-            self.assertEqual(expected[12][0].terms["red_lights"].tolist(), [1, 0, 0, 0, 0])
-            self.assertEqual(expected[13][0].terms["red_lights"].tolist(), [0, 0, 0, 1, 0])
-            self.assertEqual(expected[14][0].terms["red_lights"].tolist(), [0, 1, 0, 0, 0])
-            self.assertTrue(expected[14][0].done[1])
-            self.assertEqual(expected[12][0].terms["unseen_red"].tolist(), [0, 0, 0, 0, 1])
-            self.assertFalse(expected[12][0].done[4])
-            self.assertFalse(expected[13][0].warmup[4])
-            self.assertEqual(expected[13][0].ticks[4], 50)
-            self.assertTrue(expected[14][0].done[4])
+            first, second, third = (entry[0] for entry in expected[warmup:warmup + 3])
+            self.assertEqual(first.terms["red_lights"].tolist(), [1, 0, 0, 0, 0])
+            self.assertEqual(second.terms["red_lights"].tolist(), [0, 0, 0, 1, 0])
+            self.assertEqual(third.terms["red_lights"].tolist(), [0, 1, 0, 0, 0])
+            self.assertTrue(third.done[1])
+            self.assertEqual(first.terms["unseen_red"].tolist(), [0, 0, 0, 0, 1])
+            self.assertFalse(first.done[4])
+            self.assertFalse(second.warmup[4])
+            self.assertEqual(second.ticks[4], 50)
+            self.assertTrue(third.done[4])
             final = env.snapshot()
             env.restore(initial)
             for reference, obs, terminal, count in expected:

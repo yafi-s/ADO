@@ -119,7 +119,7 @@ class WorkerTrainingTests(unittest.TestCase):
             return fields
 
         replay = dict(actual["replay"])
-        self.assertEqual(replay["version"], 2)
+        self.assertEqual(replay["version"], 3)
         self.assertEqual(expected["replay"]["version"], 1)
         history = replay.pop("seen_history")
         self.assertEqual(history["shape"], replay["slow_tick"]["shape"])
