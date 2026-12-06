@@ -45,6 +45,8 @@ def pack(argv):
                 answer.append(ANSWER[recorded.header["lamp_states"][row["state"]]])
                 facts.append((seed, tick, row["light"], row["distance"], row["facing"], row["bottom"] - row["top"]))
         print(f"{folder.name}: {len(pictures)} cut-outs so far", flush=True)
+    if not pictures:
+        raise ValueError("No traffic-light cut-outs found in the given drives (were they recorded with --no-cameras?).")
     with args.out.open("wb") as stream:
         np.savez_compressed(stream, picture=np.stack(pictures), answer=np.array(answer, np.int8),
                             facts=np.array(facts, np.float32))
@@ -66,13 +68,15 @@ def train(argv):
     parser.add_argument("--least-facing", type=float, default=0.3,
                         help="leave out heads turned further from the car than this (1 is square on). Town10's "
                              "heads show nothing from the side: at 0.3 to 0.5 a reader is right half the time")
+    parser.add_argument("--reach", type=float, default=100.0,
+                        help="maximum head distance in metres included in training and trusted at runtime")
     args = parser.parse_args(argv)
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
     args.out.mkdir(parents=True, exist_ok=True)
     with np.load(args.data) as data:
         picture, answer, facts = data["picture"], data["answer"].astype(np.int64), data["facts"]
-    square = facts[:, 4] >= args.least_facing
+    square = (facts[:, 4] >= args.least_facing) & (facts[:, 3] <= args.reach)
     picture, answer, facts = picture[square], answer[square], facts[square]
     held = np.isin(facts[:, 0].astype(int), args.val)
     x = torch.from_numpy(picture).permute(0, 3, 1, 2).float() / 255.0
@@ -82,10 +86,12 @@ def train(argv):
     reader = model.LampReader(len(runtime.LAMPS))
     optimiser = torch.optim.AdamW(reader.parameters(), lr=3e-3, weight_decay=0.01)
     train_index = np.flatnonzero(~held)
-    steps = args.epochs * (len(train_index) // 256 + 1)
+    steps = args.epochs * max(1, (len(train_index) + 255) // 256)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, 3e-3, total_steps=steps)
     random = np.random.default_rng(0)
     started = time.time()
+    best_val, best_state = float("inf"), None
+    h, w = runtime.LAMP_SIZE[1], runtime.LAMP_SIZE[0]
     for epoch in range(args.epochs):
         reader.train()
         random.shuffle(train_index)
@@ -93,16 +99,30 @@ def train(argv):
         for start in range(0, len(train_index), 256):
             pick = torch.from_numpy(train_index[start:start + 256])
             batch = x[pick]
-            # The cut-out is never placed twice the same: shift it a little and change its brightness.
-            shift = random.integers(-2, 3, 2)
-            batch = torch.roll(batch, (int(shift[0]), int(shift[1])), (2, 3)) * float(random.uniform(0.8, 1.2))
+            # The cut-out is never placed twice the same: shift without wrap-around so top/bottom lamps never swap.
+            dy, dx = int(random.integers(-2, 3)), int(random.integers(-2, 3))
+            padded = F.pad(batch, (2, 2, 2, 2), mode="replicate")
+            batch = padded[:, :, 2 - dy:2 - dy + h, 2 - dx:2 - dx + w] * float(random.uniform(0.8, 1.2))
             loss = F.cross_entropy(reader(batch.clamp(0, 1)), y[pick], weight=weight)
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
             schedule.step()
             total += float(loss) * len(pick)
-        print(f"epoch {epoch} loss {total / len(train_index):.4f} {(time.time() - started) / 60:.1f} min", flush=True)
+        val_note = ""
+        if held.any():
+            reader.eval()
+            with torch.no_grad():
+                val_logits = torch.cat([reader(x[held][i:i + 2048]) for i in range(0, int(held.sum()), 2048)])
+                val_loss = float(F.cross_entropy(val_logits, y[held], weight=weight))
+                val_acc = float((val_logits.argmax(1) == y[held]).float().mean())
+            if val_loss < best_val:
+                best_val = val_loss
+                best_state = {k: v.detach().clone() for k, v in reader.state_dict().items()}
+            val_note = f" val_loss {val_loss:.4f} val_acc {val_acc:.4f}"
+        print(f"epoch {epoch} loss {total / len(train_index):.4f}{val_note} {(time.time() - started) / 60:.1f} min", flush=True)
+    if best_state is not None:
+        reader.load_state_dict(best_state)
     reader.eval()
     report = dict(train_cutouts=int((~held).sum()), held_out_cutouts=int(held.sum()), by_answer=counts.tolist())
     if held.any():

@@ -296,6 +296,61 @@ class WindowsReleaseTests(unittest.TestCase):
             self.assertEqual((metadata["commit"], metadata["sha256"], metadata["models_included"]),
                              (commit, digest, False))
 
+    def test_roam_release_validates_town10_free_drive_and_r10_code(self):
+        tag = "v0.9.0"
+        self.assertTrue(release.learned_release(tag))
+        self.assertTrue(release.roam_release(tag))
+        self.assertIs(release.required_files(tag), release.ROAM_REQUIRED)
+        self.assertIn("ado/brain/r10/model.py", release.ROAM_REQUIRED)
+        self.assertFalse(any(name.endswith(release.LEARNED_WEIGHTS) for name in release.ROAM_REQUIRED))
+
+        media = release.ROAM_MEDIA
+        directory = Path(media).name
+        agreement = b"Waymo Dataset License Agreement for Non-Commercial Use"
+        terms = ("Made using a model trained on the Waymo Open Dataset. Released under the Waymo Dataset License "
+                 "Agreement for Non-Commercial Use, including Section 4. See WAYMO_DATASET_AGREEMENT.txt").encode()
+        models = dict(brain="S-v3", eyes="e14-ft", lamps="l11-multi")
+        score = dict(distance_m=1490.0, time_s=521.4, collisions=0, red_lights=0, driving_score=99.3)
+        capture = dict(trial_id=directory, first_frame=7, last_frame=8, ticks=2, captured=True, roam=True,
+                       map="Town10HD_Opt", perception_version=release.LEARNED_VERSION,
+                       cameras=list(release.LEARNED_CAMERAS), models=models, grade=None, score=score,
+                       events=[], outcome="complete", duration_s=0.2, progress_m=2.0, route_length_m=2.0)
+        replay = [dict(frame=7 + i, video_index=i, run_id=directory, perception_version=release.LEARNED_VERSION,
+                       collision_count=0, red_light_violations=0, yield_violations=0) for i in range(2)]
+        entry = dict(label="Learned driver · Town10HD free drive · seed 4", path=directory, trial_id=directory,
+                     cohort="learned", map="Town10HD_Opt", cameras=list(release.LEARNED_CAMERAS),
+                     manifest=f"./media/{directory}/manifest.json", map_url=f"./media/{directory}/town.json",
+                     replay_url=f"./media/{directory}/replay.json.gz")
+        files = {"NOTICE.md": terms, "README.md": terms, "WAYMO_DATASET_AGREEMENT.txt": agreement,
+                 "entry.json": json_bytes(entry), "manifest.json": json_bytes(capture), "town.json": b"{}",
+                 "replay.json.gz": gzip.compress(json_bytes(replay)),
+                 **{f"{camera}.mp4": camera.encode() for camera in release.LEARNED_CAMERAS}}
+        files["SHA256SUMS.txt"] = "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(files.items())).encode()
+        members = {f"{media}/{name}": data for name, data in files.items()}
+        members["waymo_training/WAYMO_DATASET_AGREEMENT.txt"] = agreement
+        url = f"{release.PUBLIC_REPO}/releases/download/{tag}"
+        listed = dict(trial_id=directory, recording_path=directory, models=models, models_included=False,
+                      notice_url=f"./media/{directory}/NOTICE.md", outcome="complete", duration_s=0.2,
+                      progress_m=2.0, route_length_m=2.0)
+        build = dict(status="evaluated", simulator=release.ROAM_PRODUCER, checkpoints={}, runs=[], showcases=[],
+                     learned_drives=[listed], evidence=[dict(url=f"./media/{directory}/NOTICE.md")],
+                     release=dict(label=tag, url=f"{release.PUBLIC_REPO}/releases/tag/{tag}",
+                                  zip_url=f"{url}/ADO-{tag}-Windows.zip", sha256_url=f"{url}/SHA256SUMS.txt"))
+        members.update({name: b"source" for name in release.ROAM_REQUIRED if name not in members})
+        members.update({"web/media/build.json": json_bytes(build),
+                        "web/media/viewer-catalog.json": json_bytes([entry])})
+        self.check_package(members, tag=tag)
+
+        # Reject a roam drive with a collision
+        bad_capture = dict(capture, score=dict(score, collisions=1))
+        bad_members = dict(members)
+        bad_members[f"{media}/manifest.json"] = json_bytes(bad_capture)
+        names = sorted(n for n in bad_members if n.startswith(f"{media}/") and not n.endswith("SUMS.txt"))
+        bad_members[f"{media}/SHA256SUMS.txt"] = "".join(
+            f"{sha256(bad_members[n])}  {Path(n).name}\n" for n in names).encode()
+        with self.assertRaisesRegex(ValueError, "collision-free"):
+            self.check_package(bad_members, tag=tag)
+
     def check_learned(self, members, build, records, verify_video=None):
         with TemporaryDirectory() as folder, fixture_zip(members) as archive:
             with patch.object(release, "verify_video") as probe:

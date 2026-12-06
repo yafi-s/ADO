@@ -1,9 +1,9 @@
 # ADO for Windows
 
-Download `ADO-v0.8.1-Windows.zip` and `SHA256SUMS.txt` from the same release. With both files in the same folder, run the following command in PowerShell and compare the full hash with the value in `SHA256SUMS.txt`.
+Download `ADO-v0.9.0-Windows.zip` and `SHA256SUMS.txt` from the same release. With both files in the same folder, run the following command in PowerShell and compare the full hash with the value in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash .\ADO-v0.8.1-Windows.zip -Algorithm SHA256
+Get-FileHash .\ADO-v0.9.0-Windows.zip -Algorithm SHA256
 ```
 
 ## Watch the learned driver's recording
@@ -16,9 +16,9 @@ py -3.12 -m ado.show serve web\media
 
 Python's own `http.server` can serve the folder too (open `/web/`), but it cannot seek inside the films, so links to a frame show the right scene with the film out of step.
 
-v0.8.1 is v0.8.0 with the display's night look restyled; the drive, its grade and its files are the same. The v0.8 package is the source of both drivers and one recording: the learned two-network driver's passing drive on City Maneuvers seed 348, in `ADO\web\media\learned-drive-348`. [How that driver is built, trained and tested](learned-driver.md) · [What the display draws](learned-display.md) · [v0.8.1 release](https://github.com/yafi-s/ADO/releases/tag/v0.8.1) · [The recording on the site](https://yafi-s.github.io/ADO/)
+v0.9.0 upgrades the learned driver to the 42.02M-parameter `R10-v2` (`S-v3`) World-Model Judge with 27-candidate Defensive Split-Decay Search and purely kinematic temporal continuity (`ado/brain/r10/`), multi-town live Eyes (`e14-ft` + `l11-multi`), 11 visualization/tracker fixes, and a full 1.5 km Town10HD free-drive recording in `ADO\web\media\learned-drive-town10-v3-s4` (complete, 99.3/100 score, 0 collisions, 0 red lights, 0.0 s off-road, 0 towed obstacles — all 4 reached hazards actively passed without stopping — 5,214 ticks). Earlier v0.8.0–v0.8.1 Town03 learned recordings (`learned-drive-348`) remain in their release tags. [Architecture, training, what worked & benchmarks](learned-driver.md) · [What the display draws](learned-display.md) · [v0.9.0 release](https://github.com/yafi-s/ADO/releases/tag/v0.9.0) · [The recording on the site](https://yafi-s.github.io/ADO/)
 
-The planner in that drive was trained on the Waymo Open Dataset, so the recording is released under the Waymo Dataset License Agreement for Non-Commercial Use; the notice, the attribution and a copy of the agreement are in the recording's folder. The trained models of the learned driver are not in the package, so it replays this drive but cannot drive it again. Training them yourself is described in [the learned-driver page](learned-driver.md#running-it). [Attribution and terms](../web/media/learned-drive-348/NOTICE.md) · [Waymo research terms](../waymo_training/NOTICE.md)
+The planner in that drive was trained on the Waymo Open Dataset, so the recording is released under the Waymo Dataset License Agreement for Non-Commercial Use; the notice, the attribution, the SHA-256 checksums and a copy of the agreement are in the recording's folder. The trained models of the learned driver are not in the package, so it replays this drive but cannot drive it again. Training them yourself is described in [the learned-driver page](learned-driver.md#running-it). [Attribution and terms](../web/media/learned-drive-town10-v3-s4/NOTICE.md) · [Waymo research terms](../waymo_training/NOTICE.md)
 
 The recordings, films and evaluation evidence of the earlier drivers are not in this package or on the site. They are in the releases v0.1 to v0.7, described below, and in the Git history. The unit tests and the earlier drivers' study tools read the evaluation summaries under `results`, so they run from a clone of the repository, not from the package. [All releases](https://github.com/yafi-s/ADO/releases)
 
@@ -55,6 +55,7 @@ The [v0.3 release](https://github.com/yafi-s/ADO/releases/tag/v0.3.0) includes t
 Install Git and Python 3.12 or later. Put `ffprobe` from FFmpeg on PATH for the video checks. Commit the evaluated manifest, summaries, compressed traces, recordings, and Builds & logs index with the code and models. Build from the exact release commit or from the tag after it has been created. Use a separate output folder for each version so its checksum file stays with the matching archive.
 
 ```powershell
+py -3.12 tools/build_windows_release.py --ref v0.9.0 --tag v0.9.0 --output "$env:LOCALAPPDATA\ADO\learned\release\v0.9.0"
 py -3.12 tools/build_windows_release.py --ref v0.8.1 --tag v0.8.1 --output "$env:LOCALAPPDATA\ADO\learned\release\v0.8.1"
 py -3.12 tools/build_windows_release.py --ref v0.8.0 --tag v0.8.0 --output "$env:LOCALAPPDATA\ADO\learned\release\v0.8.0"
 py -3.12 tools/build_windows_release.py --ref v0.7.0 --tag v0.7.0 --output "$env:LOCALAPPDATA\ADO\city-maneuvers\release\v0.7.0" --film-master "C:\Path\To\Capture\master\chase.mp4"
@@ -66,7 +67,7 @@ py -3.12 tools/build_windows_release.py --ref v0.2.0 --tag v0.2.0 --output .loca
 py -3.12 tools/build_windows_release.py --ref v0.1.0 --tag v0.1.0 --output .local/release/v0.1.0
 ```
 
-From v0.8 the build takes no `--film-master`. It archives the source and the learned recording without `results`, then checks that the ZIP holds no other film, lists no earlier drive, distributes no trained model of the learned driver, and that the recording matches its checksums, its passing grade, its frame sequence and its five films, with the Waymo notice and agreement beside it. Upload the ZIP and `SHA256SUMS.txt` to the release. The older versions are built from their own tags, whose trees still hold their recordings.
+From v0.8 the build takes no `--film-master`. It archives the source and the learned recording without `results`, then checks that the ZIP holds no other film, lists no earlier drive, distributes no trained model of the learned driver, and that the recording matches its checksums, its clean completion (`0` collisions, `0` red lights), its frame sequence and its five H.264 films, with the Waymo notice and agreement beside it. From v0.9 it also verifies the `ado/brain/r10/` planner package, `ado/brain/hazardous_city.py`, and the Town10HD free-drive recording (`web/media/learned-drive-town10-v3-s4`). Upload the ZIP and `SHA256SUMS.txt` to the release. The older versions are built from their own tags, whose trees still hold their recordings.
 
 `--film-master` supplies the chase master from the featured capture and is required from v0.5 onward. The build checks its size, hash, frame count and encoding against the committed manifest. It also checks the populated drives' safety and density totals against the native frame data and verifies the historical Urban Pace review. For v0.7 it verifies the matched trial captures and checks the two passes, the occupied-gap wait, and the return to lane against the full drive's native evidence. Keep each release asset below 2 GiB. Upload the versioned ZIP, `SHA256SUMS.txt` and staged chase master to the matching GitHub release. `release-metadata.json` records the archived commit and the sizes and SHA-256 hashes of the ZIP and chase master. The ZIP uses the selected Git tree for the committed source, media and evidence. The external CARLA runtime, virtual environments, local experiments and private Waymo records stay outside the ZIP.
 

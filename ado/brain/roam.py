@@ -46,7 +46,7 @@ HAZARDS = ("stalled", "double-parked", "cones", "slow-lead", "jaywalker", "bysta
 PASSING = ("stalled", "double-parked", "cones", "slow-lead")        # hazards the car should get past, not wait behind
 RIGHT_TURN_DEG, RIGHT_ON_RED_STOP_WITHIN, RIGHT_ON_RED_PACE = 45.0, 15.0, 2.0   # deg, m before the line, m/s it must have slowed to
 RED_PAST = 3.0                   # m the nose must be past a red light's stop point to count as running it
-PENALTY = dict(pedestrian=0.5, vehicle=0.6, cyclist=0.6, object=0.65, red_light=0.7)      # as CARLA's leaderboard
+PENALTY = dict(pedestrian=0.5, vehicle=0.6, cyclist=0.6, object=0.65, red_light=0.7, towed=0.65)      # as CARLA's leaderboard + tow penalty
 
 
 MEMORY_LIMIT_GB = 6.0            # a drive whose process has committed more than this is stopped: one ran away to 85 GB
@@ -88,20 +88,42 @@ def same_way(a, b):
     return a is not None and b is not None and a.lane_id * b.lane_id > 0
 
 
-def choose_route(road_map, rng, length, start=None):
-    """A seeded walk along the town's lanes: follows the lane, picks a branch at each junction. Returns waypoints."""
+def choose_route(road_map, rng, length, start=None, *, prefer_new=True):
+    """A seeded walk along the town's lanes: follows the lane, picks a branch at each junction.
+    When prefer_new=True, prefers unvisited road/lane branches so city drives explore distinct streets
+    instead of circling the same block."""
     spawns = sorted(road_map.get_spawn_points(), key=lambda p: (round(p.location.x, 1), round(p.location.y, 1)))
-    for _ in range(200):
+    best_wps = None
+    best_unique = -1
+    attempts = 200 if start is None else 1
+    for _ in range(attempts):
         wps = [road_map.get_waypoint((start or rng.choice(spawns)).location)]
+        visited = {(wps[0].road_id, wps[0].lane_id)}
         while (len(wps) - 1) * STEP < length:
             options = wps[-1].next(STEP)
             if not options:
                 break
-            wps.append(rng.choice(sorted(options, key=lambda w: (w.road_id, w.lane_id))))
+            ordered = sorted(options, key=lambda w: (w.road_id, w.lane_id))
+            if prefer_new and len(ordered) > 1:
+                unseen = [w for w in ordered if (w.road_id, w.lane_id) not in visited]
+                if unseen:
+                    ordered = unseen
+            pick = rng.choice(ordered)
+            wps.append(pick)
+            visited.add((pick.road_id, pick.lane_id))
         if start is None and any(wp.is_junction for wp in wps[:25]):
             continue                    # a spawn point just past a stop line leaves the car in the junction's mouth
         if (len(wps) - 1) * STEP >= length or start is not None:
-            return wps
+            if not prefer_new or start is not None:
+                return wps
+            # Check how many distinct road segments this walk explores; pick a high-variety route quickly.
+            unique_roads = len({w.road_id for w in wps if not w.is_junction})
+            if unique_roads > best_unique:
+                best_unique, best_wps = unique_roads, wps
+            if unique_roads >= max(6, int(length / 180.0)):
+                return wps
+    if best_wps is not None:
+        return best_wps
     raise RuntimeError("No route of the asked length from any spawn point tried.")
 
 
@@ -334,7 +356,7 @@ class Hazard:
         carla = _carla()
         if self.triggered is None and ahead < 90.0:
             self.triggered, self.ready = now, False         # never a free spot out of sight: not staged on this drive
-        if self.triggered is None and ahead < SLOW_SET_DOWN_M:
+        if self.triggered is None and ahead < SLOW_SET_DOWN_M + 20.0:
             pose = self.wp.transform                        # wait for its spot to be free of traffic
             busy = any(v.id != ego and v.get_location().distance(pose.location) < 20.0
                        for v in _live_actors(self.world.get_actors().filter("vehicle.*")))
@@ -611,7 +633,7 @@ class Hazard:
                 self.beside = lane_beside(self.wp)
                 self.actors, self.broke_down, self.ready = [lead], True, True
                 ahead = self.station - station
-            elif self.triggered is None and 45.0 < ahead < 110.0 and self._clear(ego, station):
+            elif self.triggered is None and 45.0 < ahead < 130.0 and self._clear(ego, station):
                 if self._set_down(ego):
                     self.triggered, self.ready = now, True
             elif self.triggered is None and ahead <= 45.0:
@@ -772,7 +794,7 @@ LARGE = dict(CITY, name="city-large", oversize=0.4)
 OVERSIZE_PACE = 20.0            # % under the limit at least, for an oversize vehicle
 PRESETS = dict(legacy=LEGACY, city=CITY, **{"city-calm": CALM, "city-large": LARGE, "city-lane-changes": LANE_CHANGES})
 DEFAULT_PRESET = "city"
-CITY_VERSION = "2026-12-01 z"   # changes with the city's behaviour; the world audit records it
+CITY_VERSION = "2026-12-05 a"   # changes with the city's behaviour; the world audit records it
 LIGHT_CLEAR_M, LIGHT_MEMORY_S = 5.0, 120.0
 YIELD_DECEL = 3.5               # m/s^2 a driver slowing for a pedestrian plans on: firm, not an emergency stop
 YIELD_SHORT_M = 2.5             # stops this far short of the pedestrian
@@ -790,6 +812,7 @@ WAVED_ON_S = 6.0                # a pedestrian who has stood this long at the ed
 PAUSE_MAX_S = 8.0               # after waiting this long at the kerb, look for another place on the pavement
 KERB_CLEAR_S = 24.0             # allow room inside 30 s for the next snapshot and normal speed-command release
 WALK_PACE_MAX = 1.8             # m/s: the fastest pace assigned to the city's walkers
+KERB_DANGER_MPS = 0.5           # m/s: moving vehicles faster than this hold walkers at the kerb
 KERB_REACH_M = 9.0              # m: seed 11's walker was 7.8 m from a moving car just before stepping off
 KERB_GRID_M, KERB_WINDOW_M = 0.25, 15.0   # standing-room grid spacing and horizontal search radius
 GAP_S = 4.0                     # s: a vehicle setting off leaves this much time before anything on the move reaches it
@@ -803,7 +826,7 @@ NUDGE_S = 10.0                  # a car stood this long for a pedestrian who doe
 # Through a bend no faster than this sideways pull. The Traffic Manager takes junction turns at up to 8 m/s and
 # runs wide out of them: a lone car on Town10HD strayed over its lane line on 24% of samples (a Tesla), 8% (the
 # Lincoln); 30% slower, 5% and 2%. Run wide, cars side-swipe the oncoming lane and clip the map's parked cars.
-CURVE_PULL = 2.0                # m/s^2: an ordinary city turn
+CURVE_PULL = 1.2                # m/s^2: keeps TM vehicles inside inner bend lanes (e.g. Town10HD Road 6)
 CURVE_DECEL = 2.5               # m/s^2 to slow for a bend ahead
 CLOSURE_REACH_M = 60.0          # how far before a lane closure drivers in that lane start to merge out
 # A lane change takes room: begun closer than this to the obstruction, the car clips it on the way out, so a driver
@@ -1055,8 +1078,10 @@ class _ReadLight:
     light_id: int
     seen: float
     stop: object = None
+    junction_m: float | None = None
     lane_key: tuple | None = None
     cleared: bool = False
+    held: bool = False
     awaiting_entry: bool | None = None   # None until we have seen a mapped approach or junction
 
 
@@ -1069,29 +1094,61 @@ class _CityLights:
         self.unavailable_stops = set()
         self.entries = []
 
+    @staticmethod
+    def _junction_distance(wp):
+        """Metres from a stop waypoint to its junction entry along the lane (None if unavailable)."""
+        if getattr(wp, "is_junction", False):
+            return 0.0
+        step, total, cur = 0.5, 0.0, wp
+        for _ in range(24):
+            nxt = getattr(cur, "next", None)
+            if not callable(nxt):
+                return None
+            try:
+                follow = nxt(step)
+            except (AttributeError, TypeError, RuntimeError):
+                return None
+            if not follow:
+                return None
+            cur = follow[0]
+            total += step
+            if getattr(cur, "is_junction", False):
+                return total
+        return None
+
     def _stop(self, read, lane_key, pose):
         stops = self.stops.get(read.light_id)
         if stops is None:
             if read.light_id in self.unavailable_stops:
-                return read.stop
+                return read.stop, read.junction_m
             try:
                 stops = read.light.get_stop_waypoints()
             except (AttributeError, TypeError, RuntimeError):
                 stops = ()
             if not stops:
                 self.unavailable_stops.add(read.light_id)  # retry next tick, once per signal
-                return read.stop
+                return read.stop, read.junction_m
             self.stops[read.light_id] = stops
-        options = [wp for wp in stops if (wp.road_id, wp.lane_id) == lane_key]
+        same_way = [wp for wp in stops if abs(
+            (wp.transform.rotation.yaw - pose.rotation.yaw + 180.0) % 360.0 - 180.0) < 90.0]
+        options = [wp for wp in same_way if (wp.road_id, wp.lane_id) == lane_key]
         if not options:
             if read.stop is not None:
-                return read.stop                    # a connector past the stop can have another road ID
-            options = [wp for wp in stops if abs(
-                (wp.transform.rotation.yaw - pose.rotation.yaw + 180.0) % 360.0 - 180.0) < 90.0]
+                return read.stop, read.junction_m          # a connector past the stop can have another road ID
+            options = same_way
         if options:
             # Use the light's actual stop line. The planner display can move its own stop target.
-            return min(options, key=lambda wp: wp.transform.location.distance(pose.location)).transform
-        return None
+            chosen = min(options, key=lambda wp: wp.transform.location.distance(pose.location))
+            return chosen.transform, self._junction_distance(chosen)
+        return None, None
+
+    def _resolve_stop(self, read, associated, lane, pose):
+        key = (lane.road_id, lane.lane_id) if lane is not None else None
+        if not associated and read.lane_key is not None:
+            key = read.lane_key                     # retry missing stop geometry on the last observed approach
+        if read.stop is None or (associated and key is not None and read.lane_key != key):
+            read.stop, read.junction_m = self._stop(read, key, pose)
+            read.lane_key = key
 
     def _entered(self, read, lane, associated, previous_pose):
         if lane is None:
@@ -1108,23 +1165,43 @@ class _CityLights:
             return previous is not None and not previous.is_junction
         return bool(outside)
 
-    def _hold(self, read, associated, phase, lane, v, pose):
+    def _hold(self, read, associated, phase, lane, v, pose, speed):
         if read.cleared and not associated:
+            read.held = False
             return False                            # only a new reading can arm a cleared stop
-        key = (lane.road_id, lane.lane_id) if lane is not None else None
-        if not associated and read.lane_key is not None:
-            key = read.lane_key                     # retry missing stop geometry on the last observed approach
-        if read.stop is None or (associated and key is not None and read.lane_key != key):
-            read.stop = self._stop(read, key, pose)
-            read.lane_key = key
         if read.stop is None:
+            read.held = False
             return False
         at = read.stop.location
         fx, fy = _yaw_vectors(read.stop.rotation.yaw)
         past = max((p.x - at.x) * fx + (p.y - at.y) * fy for p in v.bounding_box.get_world_vertices(pose))
-        read.cleared = past > LIGHT_CLEAR_M
+        cutoff = read.junction_m if read.junction_m is not None else LIGHT_CLEAR_M
+        if lane is not None:
+            if lane.is_junction:
+                read.cleared = True
+        else:
+            origin_past = (pose.location.x - at.x) * fx + (pose.location.y - at.y) * fy
+            if origin_past > cutoff:
+                read.cleared = True
+        if read.cleared:
+            read.held = False
+            return False
+        if associated and past < -0.5:
+            # Still approaching upstream of the stop line: let Traffic Manager roll up cleanly to the line.
+            read.held = False
+            return False
         states = _carla().TrafficLightState
-        return not associated and past < LIGHT_CLEAR_M and phase in (states.Red, states.Yellow)
+        if phase == states.Red:
+            read.held = True
+            return True
+        if phase == states.Yellow:
+            room = max(cutoff - past, 0.0)
+            stoppable = speed < 2.0 or speed * speed / (2.0 * YIELD_DECEL) <= room
+            should = (not associated) or read.held or stoppable
+            read.held = should
+            return should
+        read.held = False
+        return False
 
     def _sample(self, light, light_type, phases):
         if light is None:
@@ -1175,15 +1252,19 @@ class _CityLights:
                         read = _ReadLight(current, light_id, now)
                     else:
                         read.light, read.seen = current, now
+                self._resolve_stop(read, associated, lane, pose)
+                # Discard opposing-direction trigger-volume bleed: stops exist for this light, none match our direction.
+                if read.stop is None and read.light_id not in self.unavailable_stops:
+                    continue
                 if self._entered(read, lane, associated, before.get(v.id)):
                     if phase == carla.TrafficLightState.Red and v.id != hero:
                         self.entries.append(dict(t=round(now, 2), vehicle_id=v.id, vehicle_type=v.type_id,
                                                  vehicle_mps=round(speed, 2), light_id=light_id))
-                if control and self._hold(read, associated, phase, lane, v, pose):
+                if control and self._hold(read, associated, phase, lane, v, pose, speed):
                     holds[v.id] = light_id
-                # Past the control cutoff only the pending junction observation needs this light.
+                # Past the junction entry only a new reading can arm this light again.
                 if read.cleared and not associated:
-                    read.stop = read.lane_key = None
+                    read.stop = read.lane_key = read.junction_m = None
                 if associated or read.awaiting_entry is not False or (control and not read.cleared):
                     self.reads[v.id] = read
             except RuntimeError as error:
@@ -2187,12 +2268,13 @@ class City:
         best = int(gap.argmin())
         return float(np.concatenate([[0.0], np.cumsum(lengths)])[best] + t[best] * lengths[best]), float(gap[best])
 
-    def _body_walker(self, v, x, y, yaw, hl, hw, distances, xy, people, poses):
-        """First walker within half a metre of the observed body, including the rear corners."""
+    def _body_walker(self, v, x, y, yaw, hl, hw, distances, xy, people, poses, *, speed=0.0):
+        """First walker within 0.5 m of a standing body, or walking into a slowly moving body's flank."""
         box = getattr(v, "bounding_box", None)
         physical = hasattr(box, "get_world_vertices")
         radius = box.location.length() + box.extent.length() if physical else math.hypot(hl, hw)
-        indices = np.flatnonzero(distances <= radius + 0.5)
+        margin = 0.5 if speed < 0.3 else 1.5
+        indices = np.flatnonzero(distances <= radius + margin)
         if not len(indices):
             return None
         points = xy[indices]
@@ -2212,7 +2294,23 @@ class City:
             local = (points - (x, y)) @ np.column_stack((forward, _side(forward)))
             extents = (hl, hw)
         gap = np.maximum(np.abs(local) - extents, 0.0)
-        hits = np.flatnonzero(np.sum(gap * gap, axis=1) <= 0.5 ** 2)
+        d2 = np.sum(gap * gap, axis=1)
+        if speed < 0.3:
+            hits = np.flatnonzero(d2 <= 0.5 ** 2)
+            return people[indices[hits[0]]][0].id if len(hits) else None
+        # For a moving vehicle, catch a walking pedestrian whose 0.5 s step closes into the vehicle's body/flank.
+        vel = np.array([[people[i][3], people[i][4]] for i in indices], dtype=np.float64)
+        walking = np.hypot(vel[:, 0], vel[:, 1]) > 0.3
+        if not walking.any():
+            return None
+        future_pts = points + 0.5 * vel
+        if physical:
+            future_local = np.column_stack((future_pts, z)) @ inverse[:3, :3].T + inverse[:3, 3]
+        else:
+            future_local = (future_pts - (x, y)) @ np.column_stack((forward, _side(forward)))
+        fgap = np.maximum(np.abs(future_local) - extents, 0.0)
+        fd2 = np.sum(fgap * fgap, axis=1)
+        hits = np.flatnonzero(walking & (fd2 <= 0.35 ** 2) & (fd2 < d2 - 1e-4))
         return people[indices[hits[0]]][0].id if len(hits) else None
 
     def _yield(self, cars, commanded, people, want, *, poses=None):
@@ -2242,10 +2340,9 @@ class City:
                     continue
                 reach = half_len + speed * 1.5 + speed ** 2 / (2 * YIELD_DECEL) + 8.0
                 distances = np.hypot(xy[:, 0] - x, xy[:, 1] - y)
-                if speed < 0.3:
-                    walker = self._body_walker(v, x, y, yaw, half_len, half_wide, distances, xy, people, poses)
-                    if walker is not None:
-                        body_walkers[v.id] = walker
+                walker = self._body_walker(v, x, y, yaw, half_len, half_wide, distances, xy, people, poses, speed=speed)
+                if walker is not None:
+                    body_walkers[v.id] = walker
                 close = distances < reach + 2.0
                 if not close.any():
                     continue
@@ -2319,12 +2416,17 @@ class City:
         """Return the cap and whether the driver has selected the marked crossing as its stop."""
         walker, px, py, vx, vy, in_road = person
         s, off = self._along(path, px, py)
-        if s <= half_len * 0.5 or s > reach:
-            return None, False                  # beside or behind the vehicle, or beyond where it matters
-        arrive = min(max(s - half_len, 0.0) / max(speed, 1.5), 3.0)
-        _, off2 = self._along(path, px + vx * arrive, py + vy * arrive)
+        if s <= 0.0 or s > reach:
+            return None, False                  # behind the vehicle or beyond where it matters
+        denom = max(speed, 1.5)
+        t_front = min(max(s - half_len, 0.0) / denom, 3.0)
+        t_rear = min(max(s + half_len, 0.0) / denom, 3.0)
+        t_mid = 0.5 * (t_front + t_rear)
+        off2 = min(self._along(path, px + vx * t, py + vy * t)[1] for t in (t_front, t_mid, t_rear))
         clearance = half_wide + 0.9
         walking = math.hypot(vx, vy) > 0.3
+        if s <= half_len * 0.5 and not (walking and off2 < off and off2 < clearance):
+            return None, False
         # On the carriageway near the path; walking onto it; or standing where the path itself runs (some junction
         # lanes cut across the corner of the pavement).
         # A car goes by a standing pedestrian only with SIDE_ROOM between its side and them: the audit found cars
@@ -2339,7 +2441,8 @@ class City:
                 return 0.0, True                # already on the marking
             marked = math.isfinite(crossing_room) and (
                 crossing_stop or speed * speed / (2.0 * YIELD_DECEL) <= crossing_room)
-            room = crossing_room if marked else max(s - half_len - YIELD_SHORT_M, 0.0)
+            person_room = max(s - half_len - YIELD_SHORT_M, 0.0)
+            room = min(person_room, crossing_room) if marked else person_room
             target = math.sqrt(2.0 * YIELD_DECEL * room)
             return (0.0 if target < 1.0 else target), marked
         if off < half_wide + SIDE_ROOM + 0.7:
@@ -2674,7 +2777,7 @@ class City:
 
     @staticmethod
     def _danger(cars, px, py):
-        return any(speed > WALK_PACE_MAX and math.hypot(x - px, y - py) <= KERB_REACH_M
+        return any(speed > KERB_DANGER_MPS and math.hypot(x - px, y - py) <= KERB_REACH_M
                    for _, x, y, _, speed, *_ in cars)
 
     def _kerb_destination(self, at, vx, vy):
@@ -3486,7 +3589,7 @@ class _RouteProgress:
 
 def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, hazards=6, readable=True, hold=2.0,
           eyes_reach=True, record=None, make_reader=None, on_tick=None, kinds=HAZARDS, say=print, tow=60.0,
-          on_start=None, *, rules_engine=None):
+          on_start=None, *, rules_engine=None, course="roam", variant=0):
     """One drive. make_reader(world, ego, route_points) may supply a reader that perceives from sensors instead.
 
     tow: a hazard the car has stood at for this many seconds is taken away and counted as not passed, so one
@@ -3499,7 +3602,11 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
     road_map = world.get_map()
     # The planner is shown 60 m of route and slows for its end, so the route runs 80 m past where the drive is
     # scored to end: the car arrives there driving, not creeping up to the end of its line.
-    wps = choose_route(road_map, rng, length + 80.0)
+    if course == "hazardous-city":
+        from . import hazardous_city
+        wps = hazardous_city.hazardous_route(road_map, variant=variant, length=length + 80.0)
+    else:
+        wps = choose_route(road_map, rng, length + 80.0)
     points = [wp.transform.location for wp in wps]
     progress = _RouteProgress([(p.x, p.y) for p in points])
     route = sim.Route(progress.route.points)
@@ -3514,7 +3621,11 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         bp = world.get_blueprint_library().find("vehicle.lincoln.mkz")
         bp.set_attribute("role_name", "hero")
         ego = world.spawn_actor(bp, carla.Transform(start.location + carla.Location(z=0.4), start.rotation))
-        sites = hazard_sites(wps, rng, hazards, kinds)
+        if course == "hazardous-city":
+            from . import hazardous_city
+            sites = hazardous_city.hazardous_sites(wps, variant=variant)
+        else:
+            sites = hazard_sites(wps, rng, hazards, kinds)
         for index, kind in sites:
             staged.append(Hazard(world, tm, wps, index, kind, random.Random(rng.random()), staged=staged, ego=ego.id))
         keep_clear = [(start.location.x, start.location.y, 25.0)] + [
@@ -3531,7 +3642,9 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         if on_start is not None:                            # e.g. a recorder that mounts its own camera on the car
             on_start(dict(world=world, ego=ego, reader=reader, route=[(p.x, p.y, p.z) for p in points], staged=staged,
                           seed=seed, town=road_map.name.rsplit("/", 1)[-1]))
-        follower = sim.Follower(drag_by_speed=True, near_in_bends=True, stop_where_planned=True)
+        if hasattr(planner, "reset"):
+            planner.reset()
+        follower = sim.Follower(drag_by_speed=True, near_in_bends=True, stop_where_planned=True, smooth=True)
         score = Score(world, ego, wps, route)
         anchored_reader = isinstance(reader, sim.SceneReader)
         if anchored_reader and record is not None:
@@ -3644,9 +3757,17 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
         for contact in own:
             factor *= PENALTY.get(contact["kind"], PENALTY["object"])
         factor *= PENALTY["red_light"] ** len(score.red_lights)
+        towed_count = sum(1 for row in staged_rows if row.get("towed"))
+        factor *= PENALTY["towed"] ** towed_count
         for row in staged_rows:
             row["passed"] = row["passed"] and not row["towed"]
         passing = _scored_passing_hazards(staged_rows)
+        steers_arr = np.array([row["steer"] for row in trace], dtype=np.float64)
+        vs_arr = np.array([row["v"] for row in trace], dtype=np.float64)
+        mov_mask = vs_arr > 1.5
+        mov_min = max(float(mov_mask.sum()) * dt / 60.0, 1e-6)
+        ds_arr = np.diff(steers_arr) if len(steers_arr) > 2 else np.zeros(0)
+        steer_rev_pm = round(float(((ds_arr[1:] * ds_arr[:-1] < 0) & (np.abs(ds_arr[1:]) > 0.02) & mov_mask[2:]).sum()) / mov_min, 2) if len(ds_arr) > 1 else 0.0
         bystanders = [row for row in staged_rows if row["kind"] == "bystander" and row["reached"] and row["approach_mps"]]
         city_contact_summary = city_contacts.finish(final_snapshot, city.stats.get("kerb_retirements", ()))
         city_contact_summary["red_entries"] = list(city.red_entries)
@@ -3670,6 +3791,7 @@ def drive(world, tm, planner, seed, length=1800.0, vehicles=35, walkers=50, haza
             hardest_pull_mps2=round(float(np.percentile(accel, 99.8)), 2),
             braking_over_3_s=round(float((accel < -3.0).sum() * dt), 1),
             hazards=staged_rows, hazards_passed=sum(row["passed"] for row in passing), hazards_to_pass=len(passing),
+            towed_hazards=towed_count, steer_reversals_per_min=steer_rev_pm,
             hazard_lost_s=round(float(np.mean([row["lost_s"] for row in passing if "lost_s" in row])), 1) if any(
                 "lost_s" in row for row in passing) else None,
             bystander_slowdown=round(float(np.mean([1 - row["slowest_mps"] / row["approach_mps"] for row in bystanders])), 2)
@@ -3787,7 +3909,8 @@ def run(args):
                 summary, trace = drive(world, tm, planner, seed, args.length, args.vehicles, args.walkers, args.hazards,
                                        readable=not args.all_lights, hold=args.light_hold, eyes_reach=not args.full_list,
                                        record=folder / "scenes.jsonl.gz" if args.record else None, tow=args.tow,
-                                       make_reader=make_reader, rules_engine=rules_engine)
+                                       make_reader=make_reader, rules_engine=rules_engine,
+                                       course=getattr(args, "course", "roam"), variant=getattr(args, "variant", 0))
             except Exception as problem:
                 print(f"seed {seed}: could not run ({type(problem).__name__}: {problem})"[:300], flush=True)
                 continue
@@ -3814,6 +3937,10 @@ def _deal(args, todo):
         command += ["--record"] if args.record else []
         command += ["--all-lights"] if args.all_lights else []
         command += ["--full-list"] if args.full_list else []
+        command += ["--eyes", str(args.eyes)] if args.eyes else []
+        command += ["--lamps", str(args.lamps)] if args.lamps else []
+        if getattr(args, "course", "roam") != "roam":
+            command += ["--course", str(args.course), "--variant", str(getattr(args, "variant", 0))]
         args.out.mkdir(parents=True, exist_ok=True)
         log = (args.out / f"worker-{port}.log").open("ab")
         workers.append((subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT), log))
@@ -3857,6 +3984,8 @@ def main(argv=None):
     parser.add_argument("--vehicles", type=int, default=35)
     parser.add_argument("--walkers", type=int, default=50)
     parser.add_argument("--hazards", type=int, default=6)
+    parser.add_argument("--course", choices=("roam", "hazardous-city"), default="roam")
+    parser.add_argument("--variant", type=int, default=0, help="hazardous-city tour variant (0, 1, 2)")
     parser.add_argument("--rules-engine", choices=("python", "native"),
                         help="city traffic rules implementation (default: python)")
     parser.add_argument("--light-hold", type=float, default=2.0)

@@ -61,7 +61,8 @@ def export(detector, target, meta):
 def grid_meta(args):
     return dict(format="ado-eyes-detector-v1", lidar=bev.LIDAR, x_range=bev.X_RANGE, y_range=bev.Y_RANGE, cell=bev.CELL,
                 stride=bev.STRIDE, channels=bev.CHANNELS, past=bev.PAST, now_slices=bev.NOW_SLICES,
-                past_slices=bev.PAST_SLICES, radar=not args.no_radar, width=args.width)
+                past_slices=bev.PAST_SLICES, radar=not args.no_radar, width=args.width, depth=list(args.depth),
+                teach_parked=args.teach_parked)
 
 
 def main(argv=None):
@@ -76,6 +77,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--width", type=int, default=48)
+    parser.add_argument("--depth", type=int, nargs=3, default=(2, 3, 3))
     parser.add_argument("--stride", type=int, default=2, help="train on every n-th tick (with a random offset)")
     parser.add_argument("--val-stride", type=int, default=10)
     parser.add_argument("--no-radar", action="store_true")
@@ -102,9 +104,14 @@ def main(argv=None):
         log.write(line + chr(10))
         log.flush()
 
-    folders = sorted((p for root in args.data for p in root.iterdir()
-                      if (p / "labels.npz").is_file() and (p / "eyes.json").is_file() and p.name.split("-", 1)[0].isdigit()),
-                     key=lambda p: p.name)
+    seen_paths, folders = set(), []
+    for p in sorted((p for root in args.data for p in root.iterdir()
+                     if (p / "labels.npz").is_file() and (p / "eyes.json").is_file() and p.name.split("-", 1)[0].isdigit()),
+                    key=lambda p: p.name):
+        key = (p.resolve(), p.name)
+        if key[0] not in seen_paths:
+            seen_paths.add(key[0])
+            folders.append(p)
     if args.seeds:
         folders = [p for p in folders if seed_of(p) in args.seeds]
     train_folders = [p for p in folders if seed_of(p) not in args.val][:args.limit_drives]
@@ -116,14 +123,16 @@ def main(argv=None):
     val_set = Ticks([data.Drive(p, lean=True, parked=args.teach_parked) for p in val_folders], args.val_stride,
                     use_radar=not args.no_radar)
     note(f"{len(train_set)} training ticks an epoch, {len(val_set)} held-out ticks")
+    if not len(train_set):
+        raise SystemExit("No training ticks found for the selected --data / --seeds / --val.")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = True                   # every batch has the same shape
     loader = dict(batch_size=args.batch, num_workers=args.workers, persistent_workers=args.workers > 0,
                   pin_memory=device.type == "cuda", worker_init_fn=partial(_grid, bev.X_RANGE, bev.Y_RANGE))
-    train_loader = DataLoader(train_set, shuffle=True, drop_last=True, **loader)
+    train_loader = DataLoader(train_set, shuffle=True, drop_last=len(train_set) >= args.batch, **loader)
     val_loader = DataLoader(val_set, shuffle=False, **loader) if len(val_set) else None
 
-    detector = model.Detector(width=args.width).to(device).to(memory_format=torch.channels_last)
+    detector = model.Detector(width=args.width, depth=tuple(args.depth)).to(device).to(memory_format=torch.channels_last)
     optimiser = torch.optim.AdamW(detector.parameters(), lr=args.lr, weight_decay=0.01)
     steps = args.epochs * len(train_loader)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, args.lr, total_steps=steps, pct_start=0.1)
@@ -152,9 +161,11 @@ def main(argv=None):
             scaler.scale(total).backward()
             scaler.unscale_(optimiser)
             torch.nn.utils.clip_grad_norm_(detector.parameters(), 10.0)
+            scale_before = scaler.get_scale()
             scaler.step(optimiser)
             scaler.update()
-            schedule.step()
+            if scaler.get_scale() >= scale_before:
+                schedule.step()
         return float(total.detach()), parts
 
     out_of_time = False

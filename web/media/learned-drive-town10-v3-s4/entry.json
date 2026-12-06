@@ -1,0 +1,17 @@
+{
+ "label": "Learned driver \u00b7 Town10HD free drive \u00b7 seed 4",
+ "path": "learned-drive-town10-v3-s4",
+ "cameras": [
+  "front",
+  "left",
+  "right",
+  "rear_left",
+  "rear_right"
+ ],
+ "trial_id": "learned-drive-town10-v3-s4",
+ "manifest": "./media/learned-drive-town10-v3-s4/manifest.json",
+ "cohort": "learned",
+ "map_url": "./media/learned-drive-town10-v3-s4/town.json",
+ "map": "Town10HD_Opt",
+ "replay_url": "./media/learned-drive-town10-v3-s4/replay.json.gz"
+}

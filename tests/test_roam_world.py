@@ -1183,12 +1183,25 @@ class Town10RememberedLight(unittest.TestCase):
         replay.associate(other, lamp)
         self.assertEqual(replay.tick(1.0, lamp), [])
         self.assertEqual(lamp.get_stop_waypoints.call_count, 1)
-        self.assertEqual(replay.tick(1.1), [("set_desired_speed", 778, 0.0)])
+        self.assertEqual(replay.tick(1.1), [("set_desired_speed", 778, 0.0), ("set_desired_speed", 779, 0.0)])
         self.assertEqual(replay.tick(1.2), [])
         replay.associate(other, None)
-        self.assertEqual(replay.tick(1.3), [("set_desired_speed", 779, 0.0)])
+        self.assertEqual(replay.tick(1.3), [])
         self.assertEqual(lamp.get_state.call_count, 4)           # one phase check on each of four ticks
         self.assertEqual(lamp.get_stop_waypoints.call_count, 2)  # one empty read, one successful read
+
+    def test_opposing_direction_light_bleed_is_discarded_not_logged(self):
+        from tests.test_city_native import LightReplay
+        replay = LightReplay(self, self.road, "python")
+        # Car heading opposite (yaw=180 deg) to eastbound light 11 (stop yaw=0 deg): trigger-volume bleed.
+        replay.pose(76.65, 24.90, 7.5)
+        replay.car.transform.rotation.yaw = 180.0
+        self.assertEqual(replay.tick(1.0, replay.lamp), [])
+        self.assertNotIn(778, replay.city._lights.reads)
+        replay.pose(83.10, 24.91, 7.5)
+        replay.car.transform.rotation.yaw = 180.0
+        self.assertEqual(replay.tick(1.1, None), [])
+        self.assertEqual(replay.city.red_entries, [])
 
 
 class HazardSetDown(unittest.TestCase):
@@ -1830,11 +1843,13 @@ class Kerb(unittest.TestCase):
 
     def test_standing_and_walking_pace_traffic_allow_crossing_and_a_new_mover_stops_it_again(self):
         self.made._look(self.near, self.approaching, 1.0)
-        slow = [self.car(2, 1.0, 0.0, 90.0, 0.0), self.car(3, 2.0, 0.0, 90.0, roam.WALK_PACE_MAX)]
+        slow = [self.car(2, 1.0, 0.0, 90.0, 0.0), self.car(3, 2.0, 0.0, 90.0, roam.KERB_DANGER_MPS)]
         self.made._look(slow, self.stopped, 1.1)
         self.assertNotIn(1, self.made.paused)
         self.assertIs(self.made.goal[1][1], self.target)
-        self.made._look(self.near, self.stopped, 1.2)
+        # Moving at 1.76 m/s (above KERB_DANGER_MPS) still holds the kerb walker.
+        creeping = [self.car(3, 2.0, 0.0, 90.0, 1.76)]
+        self.made._look(creeping, self.stopped, 1.2)
         self.assertIn(1, self.made.paused)
         self.assertEqual(self.commands, [("speed", 0.0), ("speed", 1.5), ("speed", 0.0)])
 

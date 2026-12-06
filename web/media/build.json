@@ -1,49 +1,49 @@
 {
   "status": "evaluated",
-  "title": "Learned two-network driver",
+  "title": "Learned two-network driver (R10-v2 / S-v3)",
   "simulator": {
     "server_version": "1.0",
     "client_version": "1.0",
-    "map": "Town03_Opt"
+    "map": "Town10HD_Opt"
   },
   "release": {
-    "label": "v0.8.1",
-    "url": "https://github.com/yafi-s/ADO/releases/tag/v0.8.1",
-    "zip_url": "https://github.com/yafi-s/ADO/releases/download/v0.8.1/ADO-v0.8.1-Windows.zip",
-    "sha256_url": "https://github.com/yafi-s/ADO/releases/download/v0.8.1/SHA256SUMS.txt"
+    "label": "v0.9.0",
+    "url": "https://github.com/yafi-s/ADO/releases/tag/v0.9.0",
+    "zip_url": "https://github.com/yafi-s/ADO/releases/download/v0.9.0/ADO-v0.9.0-Windows.zip",
+    "sha256_url": "https://github.com/yafi-s/ADO/releases/download/v0.9.0/SHA256SUMS.txt"
   },
   "checkpoints": {},
   "evidence": [
     {
-      "label": "How the learned driver is built, trained and tested",
-      "url": "https://github.com/yafi-s/ADO/blob/v0.8.1/docs/learned-driver.md"
+      "label": "How the learned driver (R10-v2 / S-v3) is built, trained and tested",
+      "url": "https://github.com/yafi-s/ADO/blob/v0.9.0/docs/learned-driver.md"
     },
     {
       "label": "What the in-car display draws and where it comes from",
-      "url": "https://github.com/yafi-s/ADO/blob/v0.8.1/docs/learned-display.md"
+      "url": "https://github.com/yafi-s/ADO/blob/v0.9.0/docs/learned-display.md"
     },
     {
-      "label": "Seed 348 drive · grade and sources",
-      "url": "./media/learned-drive-348/manifest.json"
+      "label": "Town10HD seed 4 drive · summary and sources",
+      "url": "./media/learned-drive-town10-v3-s4/manifest.json"
     },
     {
-      "label": "Seed 348 drive · frame data",
-      "url": "./media/learned-drive-348/replay.json.gz"
+      "label": "Town10HD seed 4 drive · frame data",
+      "url": "./media/learned-drive-town10-v3-s4/replay.json.gz"
     },
     {
-      "label": "Seed 348 drive · notes",
-      "url": "./media/learned-drive-348/README.md"
+      "label": "Town10HD seed 4 drive · notes",
+      "url": "./media/learned-drive-town10-v3-s4/README.md"
     },
     {
       "label": "Waymo attribution and non-commercial terms for this recording",
-      "url": "./media/learned-drive-348/NOTICE.md"
+      "url": "./media/learned-drive-town10-v3-s4/NOTICE.md"
     },
     {
       "label": "Waymo dataset agreement",
-      "url": "./media/learned-drive-348/WAYMO_DATASET_AGREEMENT.txt"
+      "url": "./media/learned-drive-town10-v3-s4/WAYMO_DATASET_AGREEMENT.txt"
     },
     {
-      "label": "Earlier drivers and their recordings · releases v0.1 to v0.7",
+      "label": "Earlier drivers and their recordings · releases v0.1 to v0.8.1",
       "url": "https://github.com/yafi-s/ADO/releases"
     }
   ],
@@ -51,35 +51,28 @@
   "showcases": [],
   "learned_drives": [
     {
-      "label": "Learned driver · seed 348",
-      "trial_id": "learned-drive-348",
-      "recording_path": "learned-drive-348",
+      "label": "Learned driver · Town10HD free drive · seed 4",
+      "trial_id": "learned-drive-town10-v3-s4",
+      "recording_path": "learned-drive-town10-v3-s4",
       "cohort": "learned",
-      "scenario": "journey",
-      "destination": "market-loop",
-      "seed": 348,
-      "schedule": "continuous",
-      "map": "Town03_Opt",
+      "scenario": "roam",
+      "destination": "Town10HD free drive",
+      "seed": 4,
+      "map": "Town10HD_Opt",
       "outcome": "complete",
-      "duration_s": 345.3,
-      "progress_m": 1718.292,
-      "route_length_m": 1718.89,
+      "duration_s": 521.4,
+      "progress_m": 1490.002,
+      "route_length_m": 1641.94,
+      "driving_score": 99.3,
       "collision_events": 0,
       "red_light_violations": 0,
-      "yield_violations": 0,
-      "encounters_handled": 13,
-      "encounters": 13,
+      "hazards_passed": 2,
+      "hazards_to_pass": 2,
       "passed": true,
       "models": {
-        "brain": "v10m-third",
-        "eyes": "e8-long-grid",
-        "lamps": "l7-seven-drives",
-        "lights": "",
-        "follower": {
-          "drag_by_speed": true,
-          "near_in_bends": true,
-          "stop_where_planned": true
-        }
+        "brain": "S-v3",
+        "eyes": "e14-ft",
+        "lamps": "l11-multi"
       },
       "models_included": false,
       "cameras": [
@@ -89,16 +82,16 @@
         "rear_left",
         "rear_right"
       ],
-      "manifest_url": "./media/learned-drive-348/manifest.json",
-      "replay_url": "./media/learned-drive-348/replay.json.gz",
-      "map_url": "./media/learned-drive-348/town.json",
-      "notice_url": "./media/learned-drive-348/NOTICE.md",
-      "selection_note": "One drive by the learned two-network driver, chosen because it passed the course. The sealed test results, including the drives that did not pass every check, are in docs/learned-driver.md. The trained models are not part of the package."
+      "manifest_url": "./media/learned-drive-town10-v3-s4/manifest.json",
+      "replay_url": "./media/learned-drive-town10-v3-s4/replay.json.gz",
+      "map_url": "./media/learned-drive-town10-v3-s4/town.json",
+      "notice_url": "./media/learned-drive-town10-v3-s4/NOTICE.md",
+      "selection_note": "Full-stack Town10HD free drive by the 42M R10-v2 (S-v3) World-Model Judge planner with multi-town live Eyes (e14-ft + l11-multi): complete (1,490.0 m in 521.4 s), 99.3/100 score, 0 collisions, 0 red-light violations, 0.0 s off-road, 0 towed obstacles (4/4 reached hazards — jaywalker, bystander, stalled car, double-parked van — actively passed with 0.0 s stopped), 4.88 steer rev/min (1.22 hard), 0.130 m median open-road lane offset. Multi-town benchmarks (Town10HD, Town05 Hazardous City, unseen Town03, 614-start replay exam) and known limits are in docs/learned-driver.md. Trained models are not part of the package."
     }
   ],
   "native_replays": [],
   "development_runs": [],
   "maps": [
-    "Town03_Opt"
+    "Town10HD_Opt"
   ]
 }

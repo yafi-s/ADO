@@ -1,10 +1,10 @@
 # The learned driver on the in-car display
 
-The Drive page can play a City Maneuvers drive made by the learned two-network driver: the "eyes" (lidar and radar detector, tracker and traffic-light lamp reader, `ado/eyes`) feeding the "brain" (planner, `ado/brain`). The page is the same one that plays v0.7 recordings. What it draws for such a drive comes from the networks, and it says so.
+The Drive page plays recordings made by the learned two-network driver: the "eyes" (lidar and radar detector, tracker and traffic-light lamp reader, `ado/eyes`) feeding the "brain" (42M `R10-v2` geometric World-Model Judge planner, `ado/brain/r10/`). The page is the same one that plays earlier recordings. What it draws for such a drive comes strictly from the networks, and it says so.
 
 ## Run it
 
-One recording is published with the site: `web/media/learned-drive-348` (planner v10m-third, detector e8-long-grid, lamp reader l7, seed 348). It is the first row of `web/media/viewer-catalog.json`, so the public Drive page opens on it, and it needs no server beyond plain static files. The planner was trained on the Waymo Open Dataset, so the recording carries `NOTICE.md` and a copy of the Waymo Dataset License Agreement for Non-Commercial Use in its folder, and the "Learned driver" card shows that sentence with a link to the notice. The Console, Map and frame inspector pages play it too; the Console outlines the traffic-light cut-outs the lamp reader was shown, since this driver has no camera object detector.
+The current recording published with the site (`v0.9.0`) is `web/media/learned-drive-town10-v3-s4` (planner `S-v3`, multi-town detector `e14-ft`, 3-town lamp reader `l11-multi`, Town10HD free drive seed 4: 1,490.0 m complete in 521.4 s, 99.3/100 score, 0 collisions, 0 red lights, 0.0 s off-road, 0 towed obstacles — all 4 reached hazards actively passed without stopping — 5,214 ticks). It is the entry in `web/media/viewer-catalog.json`, so the public Drive page opens on it, and it needs no server beyond plain static files. The earlier v0.8 Town03 recording (`learned-drive-348`) remains in the `v0.8.1` release tag. The planner was trained on the Waymo Open Dataset, so the recording carries `NOTICE.md` and a copy of the Waymo Dataset License Agreement for Non-Commercial Use in its folder, and the "Learned driver" card shows that sentence with a link to the notice. The Console, Map and frame inspector pages play it too; the Console outlines the traffic-light cut-outs the lamp reader was shown (scaled accurately to the source `front_optical` 1280×720 view), since this driver has no camera object detector.
 
 Every other recording of the learned driver, the drives they are built from and the trained model files stay outside the repository, under `A:\ADO-Private-Research\show`. The commands below build and play those. A recording is copied into `web/media` by hand, with its notice and licence files, only when it is to be published. Three commands, all from the repository root with `.venv-city`:
 
@@ -35,6 +35,26 @@ drives the course again with the traffic schedule and crossing delay the paired 
 exports what the display needs to draw a town (lanes and buildings into `web/media/towns`, signal posts, lane paint and crossings into `web/media/map-features`) from the simulator's own road description. It starts the simulator without rendering, so it needs no graphics card time. Town03, Town10HD and Eixample are there.
 
 A free drive through a town has no staged course. Its harness makes one `ado.show.recorder.Recorder` and calls it once per tick with what the driver saw and decided; the module's opening text lists what to pass. The folder it leaves is built like a course drive. Such a recording shows a "Hazard" line and hazard marks on the timeline where the course showed its encounters, and its card heading gives the distance driven and the collisions and red lights counted, since there is no course grade. Those come from the harness's own bookkeeping and are listed under "Given".
+
+```
+.venv-city\Scripts\python.exe -m ado.show roam --brain <search.onnx> --eyes <eyes.onnx> --lamps <lamps.onnx> --town Town10HD_Opt --seed 4 --length 1500 --vehicles 45 --walkers 50 --hazards 6 --name learned-drive-town10-v3-s4
+```
+
+drives a full Town10HD (or `--town Town05_Opt --course hazardous-city --variant 1`) route with traffic and staged hazards using live Eyes and Brain, keeps all five onboard cameras plus a 1280 × 720 chase camera, thinned lidar/radar, tracker IDs, accurately sized lamp cut-outs and all candidate paths, and builds both the display recording and `chase.mp4` into `A:\ADO-Private-Research\show\<name>`. The published `learned-drive-town10-v3-s4` recording was made with exactly this command (`S-v3/search.onnx`, `e14-ft/eyes.onnx`, `l11-multi/lamps.onnx`).
+
+### Display & tracker fidelity fixes (v0.9.0 v3 rework)
+
+Visual inspection of earlier recordings revealed 11 display and tracker artifacts, all fixed and verified on live WebGL renders:
+1. **Cones & barriers** now map cleanly to `traffic_cone` / `barrier` instead of spinning gray `unknown` cubes (`ado/show/screen.py`, `web/learned-drive.mjs`).
+2. **Stationary car jitter** damped with stationary position/velocity/yaw deadbands and gentler size EMA (`ado/eyes/track.py`).
+3. **Pedestrian ↔ vehicle cross-pairing** blocked in the tracker alongside cross-class exclusion in `e14-ft` (`ado/eyes/track.py`, `ado/eyes/bev.py`).
+4. **Sidewalk ghost vehicles** filtered via `weak_confirm=4` hits for low-confidence stationary vehicles (`ado/eyes/track.py`).
+5. **Traffic-light pole & mast-arm alignment** matches `governs_yaw` within `50°` and `14 m` with one arm per `(post, light)` group (`ado/show/screen.py`, `web/signal-heads.js`).
+6. **Behind-camera looming signal booms** fade out automatically behind the follow camera (`web/signal-heads.js`, `web/perception-scene.js`).
+7. **Underpass road clipping & seams** fixed by lowering the scene floor below `minZ - 0.25` and overlapping lane end-caps in both 3D and `city.html` (`web/perception-scene.js`, `web/city-view.js`).
+8. **Multi-level overpass height jumps** prevented by bounding `height(x, z, near)` within `3.5 m` of `near` (`web/perception-scene.js`).
+9. **Front-camera lamp box scaling** now carries the true `front_optical` (`1280×720`) image dimensions instead of defaulting to `front` (`640×360`) (`ado/show/roam.py`, `ado/show/recorder.py`).
+10. **Hazardous City course labels** flow cleanly from `roam.py` into `entry.json` and `manifest.json` (`ado/show/roam.py`, `ado/show/build.py`).
 
 ```
 py -3.12 -m ado.show film A:\ADO-Private-Research\show\<recording>

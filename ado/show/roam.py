@@ -155,9 +155,46 @@ class Keeper:
         pictures = {name: got[name] for name in CAMERAS if name in got}
         if self.chase is not None:
             pictures["chase"] = self.chase.picture(frame)
-        lamps = [[light, head, "front" if self.views[camera] == "front_optical" else self.views[camera], *box]
-                 for light, head, camera, *box in Lamps.take()]
+        lamps = []
+        for light, head, camera, *box in Lamps.take():
+            src = self.views[camera]
+            view = "front" if src == "front_optical" else src
+            arr = got.get(src)
+            if arr is not None:
+                lamps.append([light, head, view, *box, int(arr.shape[1]), int(arr.shape[0])])
+            else:
+                lamps.append([light, head, view, *box])
         steer, throttle, brake = tick["control"]
+        staged_list = tick.get("staged") or ()
+        at_h = next((h for h in staged_list if h.in_encounter and not h.towed), None)
+        upcoming_h = at_h or min(
+            (h for h in staged_list if h.ready and not h.towed and h.passed is None and -15.0 <= h.station - tick["station"] <= 80.0),
+            key=lambda h: abs(h.station - tick["station"]),
+            default=None,
+        )
+        hazard_xy = None
+        hazard_kind = None
+        if upcoming_h is not None:
+            loc = upcoming_h.actors[0].get_location() if upcoming_h.actors and upcoming_h.actors[0].is_alive else upcoming_h.wp.transform.location
+            hazard_xy = [round(float(loc.x), 2), round(float(loc.y), 2)]
+            hazard_kind = str(upcoming_h.kind)
+        events_tick = [
+            dict(
+                id=f"hazard-{idx}",
+                kind=str(h.kind),
+                label=words(h.kind)[:1].upper() + words(h.kind)[1:],
+                station_m=round(float(h.station), 1),
+                phase=("towed" if h.towed else "passed" if h.passed is not None else "active" if h.in_encounter else "ready" if h.ready else "upcoming"),
+                triggered=bool(h.triggered is not None or h.entered is not None),
+                cleared=bool(h.passed is not None and not h.towed),
+                exposed=bool(h.entered is not None),
+                exposed_s=round(float(h.entered), 1) if h.entered is not None else None,
+                passed=bool(h.passed is not None and not h.towed),
+                handled=bool(h.passed is not None and not h.towed),
+                violation=bool(h.towed),
+            )
+            for idx, h in enumerate(staged_list)
+        ]
         self.recorder.tick(
             frame=frame, sim_time=tick["t"],
             pose=(pose.location.x, pose.location.y, pose.location.z, pose.rotation.pitch, pose.rotation.yaw,
@@ -168,9 +205,10 @@ class Keeper:
             lamps=lamps, pictures=pictures, lidar=got[reader.eyes.detector.lidar],
             radar={name: got[name] for name in reader.eyes.layout["radars"] if name in got},
             limit_kmh=tick["limit_kmh"], hazard=words(tick["hazard"]) if tick["hazard"] else None,
-            collisions=tick["collisions"], red_lights=tick["red_lights"])
+            collisions=tick["collisions"], red_lights=tick["red_lights"],
+            events=events_tick, active_event=hazard_kind, hazard_xy=hazard_xy, hazard_kind=hazard_kind)
 
-    def close(self, summary, tow):
+    def close(self, summary, tow, **extra):
         """After the drive. Returns the summary the recorder wrote."""
         if self.chase is not None:
             self.chase.close()
@@ -187,7 +225,8 @@ class Keeper:
         # Without times from the harness, the timeline marks come from the hazard named tick by tick.
         return self.recorder.close(outcome=summary.get("outcome", "complete"), score=score,
                                    hazards=rows if timed else None, staged=rows, traffic=summary.get("traffic"),
-                                   chase_missed=self.chase.missed if self.chase is not None else None, harness=summary)
+                                   chase_missed=self.chase.missed if self.chase is not None else None, harness=summary,
+                                   **extra)
 
     def abandon(self):
         if self.chase is not None:
@@ -209,6 +248,8 @@ def main(argv=None):
     parser.add_argument("--vehicles", type=int, default=45)
     parser.add_argument("--walkers", type=int, default=50)
     parser.add_argument("--hazards", type=int, default=6)
+    parser.add_argument("--course", choices=("roam", "hazardous-city"), default="roam")
+    parser.add_argument("--variant", type=int, default=0, help="hazardous-city tour variant (0, 1, 2)")
     parser.add_argument("--tow", type=float, default=60.0, help="take a hazard away after the car stood at it this long")
     parser.add_argument("--no-chase", action="store_true", help="no chase camera (one camera less to render)")
     parser.add_argument("--name", help="the recording's name; default roam-<town>-<seed>")
@@ -230,18 +271,21 @@ def main(argv=None):
     from ado.eyes import live
     from crosswalk import runtime
 
+    dest = (f"{args.town.removesuffix('_Opt')} Hazardous City · tour {args.variant}"
+            if args.course == "hazardous-city" else None)
     keeper = Keeper(folder, dict(brain=str(args.brain), eyes=str(args.eyes), lamps=str(args.lamps)),
-                    chase=not args.no_chase)
+                    chase=not args.no_chase, destination=dest)
     planner = Planner(args.brain)
     try:
         with runtime.simulator(args.port, map_name=args.town, with_manager=True, quality="Low") as (world, tm):
             world.set_weather(carla.WeatherParameters.ClearNoon)
             summary, trace = roam.drive(
                 world, tm, planner, args.seed, args.length, args.vehicles, args.walkers, args.hazards, tow=args.tow,
+                course=args.course, variant=args.variant,
                 make_reader=lambda world, ego, points: live.Reader(world, ego, points, args.eyes, args.lamps,
                                                                  pass_v2=planner.pass_v2),
                 on_start=keeper.on_start, on_tick=keeper.on_tick)
-            kept = keeper.close(summary, args.tow)
+            kept = keeper.close(summary, args.tow, course=args.course, variant=args.variant)
     except BaseException:
         keeper.abandon()
         raise

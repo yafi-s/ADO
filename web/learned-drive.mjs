@@ -10,6 +10,7 @@ export const LEARNED = 'learned-v1';
 
 const finite = Number.isFinite;
 const WHEELED = new Set(['car', 'truck', 'bus', 'motorcycle', 'bicycle']);
+const OBJECTS = new Set(['traffic_cone', 'barrier', 'chain_barrier']);
 
 export const isLearned = frame => frame?.perception_version === LEARNED;
 
@@ -29,13 +30,13 @@ export function learnedObjects(ctx, deps = {}) {
     seen.add(track.id);
     const [x, z, heading] = track.world;
     const ground = deps.groundAt?.(x, z, h);
-    const label = track.label === 'person' || WHEELED.has(track.label) ? track.label : 'unknown';
+    const label = track.label === 'person' || WHEELED.has(track.label) || OBJECTS.has(track.label) ? track.label : 'unknown';
     const speed = finite(track.speed_mps) ? track.speed_mps : 0;
     drawn.push({key: 'eyes-' + track.id, sourceId: track.id, label,
-      family: label === 'person' ? 'person' : WHEELED.has(label) ? 'wheeled' : 'unknown',
+      family: label === 'person' ? 'person' : WHEELED.has(label) ? 'wheeled' : OBJECTS.has(label) ? 'object' : 'unknown',
       x, y: finite(ground) ? ground : h, z, heading, length: track.length, width: track.width, height: track.height,
       opacity: 1, held: false, leaving: false, why: null, turned: false,
-      moving: speed > (label === 'person' ? .30 : .55), speed});
+      moving: OBJECTS.has(label) ? false : speed > (label === 'person' ? .30 : .55), speed});
   }
   return drawn;
 }

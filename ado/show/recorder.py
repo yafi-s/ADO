@@ -158,8 +158,12 @@ class Recorder:
                         confidence=np.round(confidence, 4).tolist(),
                         chosen=int(plan.get("chosen", confidence.argmax())))
         cuts = []
-        for light, head, camera, left, top, right, bottom in lamps:
-            height, width = self.sizes.get(camera, (0, 0))
+        for item in lamps:
+            light, head, camera, left, top, right, bottom = item[:7]
+            if len(item) >= 9:
+                width, height = int(item[7]), int(item[8])
+            else:
+                height, width = self.sizes.get(camera, (0, 0))
             cuts.append([int(light), int(head), camera, int(left), int(top), int(right), int(bottom),
                          int(width), int(height)])
         sensors = {}

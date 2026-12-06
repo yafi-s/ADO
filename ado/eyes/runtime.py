@@ -85,10 +85,27 @@ class LampReader:
 class LightWatch:
     """Keeps the last colour read on each mapped light, and forgets it when it has not been seen for a while."""
 
-    def __init__(self, table, reader, hold=20, sure=0.6):
+    def __init__(self, table, reader, hold=20, sure=0.6, hold_near=60):
         self.table, self.reader, self.hold, self.sure = table, reader, hold, sure
+        self.hold_near = max(int(hold), int(hold_near))
         self.stops = {row["id"]: [stop[:2] for stop in row["stops"]] for row in table}
+        self._stop_rows = {row["id"]: [list(stop) for stop in row["stops"]] for row in table}
         self.state = {}                                   # light id -> (name, ticks since read)
+
+    def _near_stop(self, key, pose):
+        """True while approaching or stopped right before a stop line of this light (before 3 m past it)."""
+        px, py = float(pose[0]), float(pose[1])
+        for stop in self._stop_rows.get(key, ()):
+            dx, dy = float(stop[0]) - px, float(stop[1]) - py
+            if len(stop) >= 4:
+                ax, ay = float(stop[2]), float(stop[3])
+                along = dx * ax + dy * ay
+                across = -dx * ay + dy * ax
+                if -3.0 <= along <= 16.0 and abs(across) <= 5.0:
+                    return True
+            elif np.hypot(dx, dy) <= 16.0:
+                return True
+        return False
 
     def see(self, pose, pictures, cameras, reach):
         """-> lights as SceneReader.raw() lists them: [name, x, y] per stop point within `reach` of the car."""
@@ -98,7 +115,8 @@ class LightWatch:
         """found: (facts, RGB cut-out) pairs of this tick, as lights.cutouts or a tape gives them."""
         votes = {}
         if self.reader is not None:
-            found = [(facts, crop) for facts, crop in found if self.reader.trusted(facts)]
+            found = [(facts, crop) for facts, crop in found
+                     if crop.size and facts["light"] in self.stops and self.reader.trusted(facts)]
         if found and self.reader is not None:
             odds = self.reader.read([crop for _, crop in found])
             for (facts, crop), row in zip(found, odds):
@@ -107,7 +125,8 @@ class LightWatch:
         for key in list(self.state):
             name, age = self.state[key]
             self.state[key] = (name, age + 1)
-            if age + 1 > self.hold:
+            limit = self.hold_near if name in ("red", "yellow") and self._near_stop(key, pose) else self.hold
+            if age + 1 > limit:
                 del self.state[key]
         for key, vote in votes.items():
             share = vote / max(float(vote.sum()), 1e-9)

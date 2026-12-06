@@ -147,11 +147,14 @@ class Drive:
 
     def _static(self):
         """The map's own parked vehicles as right-handed world rows (x, y, heading, length, width)."""
-        rows = [(x, -y, -math.radians(yaw), 2 * ex, 2 * ey) for _, _, x, y, _, ex, ey, _, yaw in self.header["static"]]
+        # Some map meshes (e.g. mirrored Nissan Patrol props in Town05_Opt) report negative Unreal extents.
+        rows = [(x, -y, -math.radians(yaw), 2 * abs(ex), 2 * abs(ey))
+                for _, _, x, y, _, ex, ey, _, yaw in self.header["static"]]
         # The same ones as the planner's free-roam reader lists them: no slivers, and one of two that the map
         # holds in the same place. Rows: x, y, heading, length, width, kind, centre height, half height.
         listed = []
         for name, _, x, y, z, ex, ey, ez, yaw in self.header["static"]:
+            ex, ey, ez = abs(ex), abs(ey), abs(ez)
             if name in PARKED and ex > 0.3 and ey > 0.15 and not any(math.hypot(x - r[0], -y - r[1]) < 1.2 for r in listed):
                 listed.append((x, -y, -math.radians(yaw), 2 * ex, 2 * ey, PARKED[name], z, ez))
         self.parked = np.array(listed, np.float64).reshape(-1, 8)

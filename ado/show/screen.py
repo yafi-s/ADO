@@ -55,15 +55,17 @@ def hazard_events(hazards):
 
 # The eyes name four kinds. The display has a symbol per label, so a "vehicle" gets the symbol its listed length
 # suggests. Heights are not listed by the eyes at all: these are stand-ins for drawing only.
-HEIGHT = dict(car=1.55, truck=3.0, bus=3.1, person=1.75, bicycle=1.6, unknown=1.0)
+HEIGHT = dict(car=1.55, truck=3.0, bus=3.1, person=1.75, bicycle=1.6, traffic_cone=0.75, barrier=1.05, unknown=1.0)
 LIGHT_REACH = 120.0         # metres within which a mapped head is put on the screen
 
 
-def label_of(kind, length):
+def label_of(kind, length, width=0.0):
     if kind == "pedestrian":
         return "person"
     if kind == "cyclist":
         return "bicycle"
+    if kind == "object":
+        return "traffic_cone" if max(length, width) < 0.95 else "barrier"
     if kind != "vehicle":
         return "unknown"
     return "car" if length < 6.5 else "truck" if length < 9.5 else "bus"
@@ -81,7 +83,7 @@ def tracks(actors, ids, ego):
     for number, row in zip(ids, actors):
         kind, x, y, heading, vx, vy, half_length, half_width = row[:8]
         length, width = 2.0 * half_length, 2.0 * half_width
-        label = label_of(kind, length)
+        label = label_of(kind, length, width)
         dx, dy = x - ex, y - ey
         out.append(dict(id=int(number), label=label, kind=kind,
                         x=round(cos * dx + sin * dy, 3), y=round(-sin * dx + cos * dy, 3),
@@ -131,12 +133,23 @@ class Lights:
         posts: the map's signal posts (web/media/map-features), so a head can be joined to its pole."""
         self.heads, self.by_stop = [], {}
         for row in table:
+            stop_yaws = []
             for stop in row["stops"]:
                 self.by_stop[(round(stop[0], 1), round(stop[1], 1))] = row["id"]
+                if len(stop) >= 4 and (stop[2] or stop[3]):
+                    stop_yaws.append(math.degrees(math.atan2(float(stop[3]), float(stop[2]))))
             for index, corners in enumerate(row["heads"]):
                 x, y, z = np.asarray(corners, dtype=np.float64).mean(axis=0)
-                post = min(posts, key=lambda p: math.hypot(p["post"][0] - x, p["post"][1] - y), default=None)
-                near = post is not None and math.hypot(post["post"][0] - x, post["post"][1] - y) <= 18.0
+                aligned = []
+                if stop_yaws:
+                    for p in posts:
+                        if "governs_yaw" in p:
+                            pyaw = float(p["governs_yaw"])
+                            if any(abs((pyaw - sy + 180.0) % 360.0 - 180.0) <= 50.0 for sy in stop_yaws):
+                                aligned.append(p)
+                pool = aligned or posts
+                post = min(pool, key=lambda p: math.hypot(p["post"][0] - x, p["post"][1] - y), default=None)
+                near = post is not None and math.hypot(post["post"][0] - x, post["post"][1] - y) <= 14.0
                 self.heads.append(dict(light=row["id"], head=index, id=f"light/{x:.2f}/{y:.2f}/{z:.2f}",
                                        map_id=str(post["id"]) if near else f"light-{row['id']}",
                                        x=round(float(x), 3), y=round(float(y), 3), z=round(float(z), 3)))
@@ -199,7 +212,7 @@ def frame(index, trace, seen, *, route, ids, signals, plan=None, ego_z=None, sen
                video_index=index, video_time=round(index * dt, 3), detections=[], detection_age_s=0.0)
     path = [[round(x, 2), round(y, 2)] for x, y in route[:-1:4]] + [[round(v, 2) for v in route[-1]]]
     out["observer_map"] = dict(path=path, ego=[round(ego[0], 3), round(ego[1], 3), round(ego[2], 3)], others=[],
-                               traffic=None, hazard=None, hazard_type=None)
+                               traffic=None, hazard=trace.get("hazard_xy"), hazard_type=trace.get("hazard_kind"))
     if ego_z is not None:
         out["observer_map"]["ego_z"] = round(ego_z, 3)
     out["tracks"] = tracks(seen["actors"], ids, ego)

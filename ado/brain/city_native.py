@@ -143,7 +143,7 @@ class _Rules:
         self.bend_params = np.array([roam.CURVE_PULL, roam.CURVE_DECEL])
         self.closure_params = np.array([roam.CLOSURE_REACH_M, roam.CLOSURE_MERGE_M,
                                         roam.CLOSURE_WAIT_M, roam.MERGE_ROOM_M])
-        self.kerb_params = np.array([roam.WALK_PACE_MAX, roam.KERB_REACH_M])
+        self.kerb_params = np.array([roam.KERB_DANGER_MPS, roam.KERB_REACH_M])
 
     @staticmethod
     def frame(cars, people=(), *, now=0.0, still=None):

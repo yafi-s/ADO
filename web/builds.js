@@ -135,8 +135,13 @@ function renderLearnedDrive(drive) {
   name.textContent = drive.label || drive.trial_id;
   const grade = document.createElement('span');
   grade.className = 'trial-outcome';
-  grade.dataset.outcome = drive.passed ? 'complete' : 'failed';
-  grade.textContent = drive.passed ? 'Course passed' : 'Course not passed';
+  const isRoam = drive.scenario === 'roam';
+  const ok = isRoam
+    ? drive.outcome === 'complete' && drive.collision_events === 0 && drive.red_light_violations === 0
+      && (!Number.isFinite(drive.hazards_to_pass) || drive.hazards_passed >= drive.hazards_to_pass)
+    : Boolean(drive.passed);
+  grade.dataset.outcome = ok ? 'complete' : 'failed';
+  grade.textContent = isRoam ? (ok ? 'Route complete' : words(drive.outcome)) : (drive.passed ? 'Course passed' : 'Course not passed');
   name.append(' ', grade);
   const facts = document.createElement('dl');
   facts.className = 'build-meta';
@@ -155,8 +160,11 @@ function renderLearnedDrive(drive) {
   fact('Distance', Number.isFinite(drive.progress_m) && Number.isFinite(drive.route_length_m)
     ? `${decimal.format(drive.progress_m)} of ${decimal.format(drive.route_length_m)} m` : null);
   fact('Duration', Number.isFinite(drive.duration_s) ? `${decimal.format(drive.duration_s)} s` : null);
+  fact('Driving score', Number.isFinite(drive.driving_score) ? `${decimal.format(drive.driving_score)} / 100` : null);
   fact('Encounters handled', Number.isFinite(drive.encounters_handled) && Number.isFinite(drive.encounters)
     ? `${drive.encounters_handled} of ${drive.encounters}` : null);
+  fact('Hazards passed', Number.isFinite(drive.hazards_passed) && Number.isFinite(drive.hazards_to_pass)
+    ? `${drive.hazards_passed} of ${drive.hazards_to_pass}` : null);
   fact('Collisions', count(drive.collision_events));
   fact('Red-light violations', count(drive.red_light_violations));
   fact('Yield violations', count(drive.yield_violations));

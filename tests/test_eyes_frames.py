@@ -141,6 +141,11 @@ class Lights(unittest.TestCase):
         self.assertIsNone(lights.project(self.head(-20.0, 0.0, 3.0), camera, 1280, 720))
         self.assertIsNone(lights.project(self.head(11.3, 10.0, 3.0), camera, 1280, 720))
         self.assertIsNone(lights.project(self.head(400.0, 0.0, 3.0), camera, 1280, 720))
+        # Overhead head slightly grazing the top edge (~95% visible) stays readable; mostly clipped (<85%) is dropped.
+        mild_top = lights.project(self.head(11.3, 0.0, 6.72), camera, 1280, 720)
+        self.assertIsNotNone(mild_top)
+        self.assertEqual(mild_top[1], 0)
+        self.assertIsNone(lights.project(self.head(11.3, 0.0, 7.10), camera, 1280, 720))
 
     def test_a_side_camera_sees_what_is_beside_the_car(self):
         camera = lights.mount_matrix(1.3, 0.75, 1.65, 70.0)

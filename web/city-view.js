@@ -46,9 +46,21 @@ function mesh(geometry, material, group) {
 
 // Each input polyline is one lane center, sampled in metres. Build joined ribbons
 // in CARLA XY and carry the waypoint elevation into the Three.js Y coordinate.
-function ribbon(lines, width, up, material) {
+function ribbon(lines, width, up, material, reach = 1.6) {
   const positions = [], indices = [];
-  for (const line of lines) {
+  for (const raw of lines) {
+    if (raw.length < 2) continue;
+    let line = raw;
+    if (reach > 0) {
+      const f = raw[0], f1 = raw[1], l0 = raw[raw.length - 2], l = raw[raw.length - 1];
+      const sd = Math.hypot(f1[0] - f[0], f1[1] - f[1]) || 1;
+      const ed = Math.hypot(l[0] - l0[0], l[1] - l0[1]) || 1;
+      line = [
+        [f[0] - (f1[0] - f[0]) / sd * reach, f[1] - (f1[1] - f[1]) / sd * reach, f[2]],
+        ...raw,
+        [l[0] + (l[0] - l0[0]) / ed * reach, l[1] + (l[1] - l0[1]) / ed * reach, l[2]],
+      ];
+    }
     const base = positions.length / 3;
     for (let i = 0; i < line.length; i++) {
       const [x, y, h] = line[i], a = line[Math.max(0, i - 1)], b = line[Math.min(i + 1, line.length - 1)];

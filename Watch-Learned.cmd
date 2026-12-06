@@ -3,8 +3,8 @@ rem Plays the recorded drive of the learned two-network driver in the browser.
 rem It serves this folder to this computer only and needs Python 3.12, nothing else.
 setlocal
 pushd "%~dp0" || exit /b 1
-if not exist "web\media\learned-drive-348\replay.json.gz" (
-    echo The recording is missing from web\media\learned-drive-348. Extract the whole ZIP first.
+if not exist "web\media\learned-drive-town10-s6\replay.json.gz" (
+    echo The recording is missing from web\media\learned-drive-town10-s6. Extract the whole ZIP first.
     popd
     exit /b 1
 )

@@ -17,17 +17,17 @@ from .paths import ROOT
 
 TOWNS = ROOT / "web/media/towns"
 FEATURES = ROOT / "web/media/map-features"
-TOWN03 = ROOT / "web/media/learned-drive-348/town.json"
+TOWN03_LEGACY = ROOT / "web/media/learned-drive-348/town.json"
 
 
 def town_file(map_name):
     """The lane file the display draws `map_name` from."""
-    if map_name == "Town03_Opt":
-        return TOWN03
     path = TOWNS / f"{map_name}.json"
-    if not path.is_file():
-        raise FileNotFoundError(f"No lane file for {map_name}. Make one with: python -m ado.show towns {map_name}")
-    return path
+    if path.is_file():
+        return path
+    if map_name == "Town03_Opt" and TOWN03_LEGACY.is_file():
+        return TOWN03_LEGACY
+    raise FileNotFoundError(f"No lane file for {map_name}. Make one with: python -m ado.show towns {map_name}")
 
 
 def export(map_name, port):

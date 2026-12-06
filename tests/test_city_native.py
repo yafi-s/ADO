@@ -272,13 +272,13 @@ def seed22_light(test, road, engine, entry_phase):
             replay.lamp.get_state.return_value = getattr(replay.carla.TrafficLightState, entry_phase)
         commands = replay.tick(tenth / 10, replay.lamp if tenth <= 675 else None)
         expected = []
-        if tenth == 676:
+        if tenth == 668:      # front bumper is already at the stop line on Red/Yellow
             expected = [("set_desired_speed", 778, 0.0)]
-        elif tenth == 694:    # logged nose goes from +4.93 m to +5.26 m
+        elif tenth == 702:    # holds until actual junction entry rather than releasing at fixed +5 m
             expected = [("vehicle_percentage_speed_difference", 778, 13.0)]
         test.assertEqual(commands, expected, (engine, tenth))
         reason = replay.city.why.get(778)
-        test.assertEqual(reason, "traffic light 11" if 676 <= tenth < 694 else None, (engine, tenth))
+        test.assertEqual(reason, "traffic light 11" if 668 <= tenth < 702 else None, (engine, tenth))
         test.assertEqual(len(replay.city.red_entries), int(tenth == 702 and entry_phase == "Red"))
         result.append((commands, reason))
     test.assertEqual(replay.tick(70.3), [])
@@ -311,25 +311,25 @@ def light_associations(test, road, engine):
         result.append((commands, dict(replay.city.why)))
 
     red, yellow, green = (carla.TrafficLightState.Red, carla.TrafficLightState.Yellow, carla.TrafficLightState.Green)
-    # Acquire from far enough back that the adjacent lane's upstream stop is closer.
+    # Acquire from far enough back that the adjacent lane's upstream stop is closer (and upstream of the stop line).
     replay.pose(70.0, 24.88, 0.0)
-    tick(1.0, replay.lamp, [])
+    tick(1.0, replay.lamp, [("set_desired_speed", 779, 0.0)])
     replay.pose(76.65, 24.90, 0.0)
     replay.associate(other, None)
     second_lamp.get_state.return_value = yellow
-    tick(1.1, None, [("set_desired_speed", 778, 0.0), ("set_desired_speed", 779, 0.0)])
+    tick(1.1, None, [("set_desired_speed", 778, 0.0)])
     replay.lamp.get_state.return_value = green
     tick(1.2, None, [("vehicle_percentage_speed_difference", 778, 13.0)])
     test.assertEqual(replay.city.why[779], "traffic light 12")
-    # A new association replaces 779's yellow light. TM takes over on the association tick.
+    # A new Red association at the stop line keeps 779 held immediately rather than letting TM creep into Red.
     replay.lamp.get_state.return_value = red
     replay.pose(80.52, 24.91, 0.0)
     replay.associate(other, replay.lamp)
-    tick(1.3, None, [("vehicle_percentage_speed_difference", 779, 7.0)])
+    tick(1.3, None, [])
     second_lamp.get_state.return_value = green
     replay.associate(other, None)
     replay.pose(83.10, 24.91, 4.21)  # 778 last saw green before the light returned to red
-    tick(1.4, None, [("set_desired_speed", 779, 0.0)])
+    tick(1.4, None, [])
     test.assertEqual(replay.city.red_entries, [])
     replay.lamp.get_state.return_value = green
     tick(1.5, None, [("vehicle_percentage_speed_difference", 779, 7.0)])
@@ -367,8 +367,9 @@ def invalid_light_handles(test, road, engine):
 
     hold = [("set_desired_speed", vid, 0.0)]
     release = [("vehicle_percentage_speed_difference", vid, 13.0)]
-    test.assertEqual(replay.tick(2.0, replay.lamp), [])
-    test.assertEqual(replay.tick(2.1, plain), hold)
+    # Associated right at the stop line on Red holds immediately and survives an invalid handle on the next tick.
+    test.assertEqual(replay.tick(2.0, replay.lamp), hold)
+    test.assertEqual(replay.tick(2.1, plain), [])
     test.assertEqual(city.stats["invalid_light_handles"], len(bad) + 1)
     test.assertEqual(city._lights.reads[vid].seen, 2.0)
     test.assertIs(city._lights.reads[vid].light, replay.lamp)
@@ -376,8 +377,8 @@ def invalid_light_handles(test, road, engine):
     test.assertEqual(replay.tick(2.2), release)
 
     replay.lamp.get_state.return_value = red
-    test.assertEqual(replay.tick(2.3, replay.lamp), [])
-    test.assertEqual(replay.tick(2.4), hold)
+    test.assertEqual(replay.tick(2.3, replay.lamp), hold)
+    test.assertEqual(replay.tick(2.4), [])
     city._lights.reads[vid].light = plain
     test.assertEqual(replay.tick(2.5), release)
     test.assertNotIn(vid, city._lights.reads)
@@ -394,13 +395,12 @@ def invalid_light_handles(test, road, engine):
 
 def stationary_light(test, road, engine):
     replay = LightReplay(test, road, engine)
-    # At the 67.6 association loss the original nose was +2.15 m. Stop after
-    # another 25 cm in this fixture to exercise a stationary car at +2.40 m.
-    test.assertEqual(replay.tick(67.5, replay.lamp), [])
-    replay.pose(76.65, 24.90, 0.59)
+    # At the 67.5 association the ambulance is already at the stop line (+2.15 m), so it holds immediately.
     hold = [("set_desired_speed", 778, 0.0)]
     release = [("vehicle_percentage_speed_difference", 778, 13.0)]
-    test.assertEqual(replay.tick(67.6), hold)
+    test.assertEqual(replay.tick(67.5, replay.lamp), hold)
+    replay.pose(76.65, 24.90, 0.59)
+    test.assertEqual(replay.tick(67.6), [])
     replay.pose(76.90, 24.90, 0.0)
     for now in (68.0, 70.2, 73.8):
         test.assertEqual(replay.tick(now), [])
@@ -411,8 +411,8 @@ def stationary_light(test, road, engine):
 
     # A separate red cycle lasts longer than the memory. Losing the association never renews it.
     replay.lamp.get_state.return_value = replay.carla.TrafficLightState.Red
-    test.assertEqual(replay.tick(80.0, replay.lamp), [])
-    test.assertEqual(replay.tick(80.1), hold)
+    test.assertEqual(replay.tick(80.0, replay.lamp), hold)
+    test.assertEqual(replay.tick(80.1), [])
     test.assertEqual(replay.tick(199.9), [])
     test.assertEqual(replay.city.why.get(778), "traffic light 11")
     test.assertEqual(replay.tick(200.0), release)
@@ -421,16 +421,15 @@ def stationary_light(test, road, engine):
     test.assertEqual(replay.tick(200.1), [])
     test.assertEqual(replay.city.red_entries, [])
 
-    # Bracket 5 m tightly enough that dropping the box's +0.23 m offset gives
-    # the wrong answer. The lane direction and physical front determine the crossing.
+    # Held all the way to actual junction entry (83.10 m); reversing back cannot re-arm a cleared stop.
     replay.pose(76.57, 24.90, 0.0)
-    test.assertEqual(replay.tick(210.0, replay.lamp), [])
-    replay.pose(79.48, 24.90, 0.0)
-    test.assertEqual(replay.tick(210.1), hold)
+    test.assertEqual(replay.tick(210.0, replay.lamp), hold)
     replay.pose(79.52, 24.90, 0.0)
-    test.assertEqual(replay.tick(210.2), release)
+    test.assertEqual(replay.tick(210.1), [])      # still upstream of junction -> stays held
+    replay.pose(83.10, 24.91, 0.0)
+    test.assertEqual(replay.tick(210.2), release)  # entered junction -> released
     replay.pose(76.90, 24.90, 0.0)
-    test.assertEqual(replay.tick(210.3), [])  # reversing behind the cutoff cannot re-arm a cleared stop
+    test.assertEqual(replay.tick(210.3), [])  # reversing behind the junction cannot re-arm a cleared stop
 
 
 def stop_corner_clearance(car, path, stop, edge):
@@ -1466,12 +1465,12 @@ class CityNativeParity(unittest.TestCase):
 
     def test_kerb_distance_speed_and_priority_edges(self):
         delta = 1e-10
-        for speed in (roam.WALK_PACE_MAX - delta, roam.WALK_PACE_MAX, roam.WALK_PACE_MAX + delta):
+        for speed in (roam.KERB_DANGER_MPS - delta, roam.KERB_DANGER_MPS, roam.KERB_DANGER_MPS + delta):
             cars = [Vehicle(1, (0, 0, 0), speed).row]
             for distance in (roam.KERB_REACH_M - delta, roam.KERB_REACH_M, roam.KERB_REACH_M + delta):
                 expected = roam.City._danger(cars, distance, 0.0)
                 self.assertEqual(self.native.danger(cars, distance, 0.0), expected, (speed, distance))
-                self.assertEqual(expected, speed > roam.WALK_PACE_MAX and distance <= roam.KERB_REACH_M)
+                self.assertEqual(expected, speed > roam.KERB_DANGER_MPS and distance <= roam.KERB_REACH_M)
         priority = [(0.0, 0.0, 0.0)]
         for x in (-delta, 0.0, delta, 18.0 - delta, 18.0, 18.0 + delta):
             for y in (0, -8.0, 8.0 - delta, 8.0, 8.0 + delta):

@@ -720,18 +720,22 @@ export class PerceptionScene {
       const described=new Map((features?.lanes||[]).map(lane=>[endsKey(lane.a,lane.b),lane]));
       const records=lanes.map(lane=>described.get(endsKey(lane[0],lane.at(-1))));
       const paints=features?records:null;
-      const streets=new T.Mesh(surfaceGeometry(lanes,1.75,.008,roadIndex(lanes),1.1,paints),streetMaterial(this.tones));
+      const streets=new T.Mesh(surfaceGeometry(lanes,1.82,.008,roadIndex(lanes),2.2,paints),streetMaterial(this.tones));
       const sidewalks=ink(this.tones.curb);sidewalks.side=T.DoubleSide;
       this.curbs=sidewalks;
       // A sidewalk band beside every lane; under the street surface it also closes junction corners.
-      const curbs=new T.Mesh(surfaceGeometry(lanes,3.75,-.028,null,2.4),sidewalks);
+      const curbs=new T.Mesh(surfaceGeometry(lanes,3.85,-.028,null,3.0),sidewalks);
       this.map.add(curbs,streets);
       this.laneAxis=laneAxes(lanes,records.map(record=>record?.forward));
+      let minZ=0;
       for(const lane of lanes)for(const p of lane){
+        if(p[2]<minZ)minZ=p[2];
         const key=Math.floor(p[0]/8)+','+Math.floor(p[1]/8);
         if(!this.elevation.has(key))this.elevation.set(key,[]);
         this.elevation.get(key).push(p);
       }
+      // Keep the ground plane beneath the lowest surveyed lane so downhill/underpass roads never clip through it.
+      this.floor.position.y=Math.min(-.10,minZ-.25);
       const boxes=(town.buildings||[]).filter(b=>coord(b.center,3)&&coord(b.extent,3)&&b.extent.every(v=>v>0));
       if(boxes.length){
         this.buildings=architecture(boxes,this.tones,this.at);
@@ -768,7 +772,10 @@ export class PerceptionScene {
   // Legacy logs may explicitly record an observer state for a mapped pole. Without a
   // per-fixture observation its head stays unlit, including during scripted signal events.
   lightSignals(frame,ctx) {
-    this.measuredSignals.update(ctx.located?frame:null);
+    this.measuredSignals.update(
+      ctx.located?frame:null,
+      ctx.located?{x:ctx.x,z:ctx.z,degrees:ctx.degrees,follow:this.view==='follow'}:null
+    );
     if(Array.isArray(frame.signals)||frame.perception_version==='surround-v1'){
       // A surveyed pole can carry multiple real heads. Their measured positions replace the
       // single schematic mast used by recordings with no fixture observations.
@@ -800,15 +807,17 @@ export class PerceptionScene {
     }
   }
 
-  height(x,z){
-    if(!this.elevation)return 0;
-    let distance=Infinity,h=0;
+  height(x,z,near=null){
+    if(!this.elevation)return finite(near)?near:0;
+    const ref=finite(near)?near:null;
+    let bestD=Infinity,bestH=ref??0,nearD=Infinity,nearH=ref??0;
     const ix=Math.floor(x/8),iz=Math.floor(z/8);
     for(let i=-1;i<=1;i++)for(let j=-1;j<=1;j++)for(const p of this.elevation.get((ix+i)+','+(iz+j))||[]){
       const d=(p[0]-x)**2+(p[1]-z)**2;
-      if(d<distance){distance=d;h=p[2];}
+      if(d<bestD){bestD=d;bestH=p[2];}
+      if(ref!==null&&Math.abs(p[2]-ref)<=3.5&&d<nearD){nearD=d;nearH=p[2];}
     }
-    return h;
+    return nearD<Infinity?nearH:bestH;
   }
 
   setPath(points) {
@@ -838,12 +847,12 @@ export class PerceptionScene {
     this.path.material.uniforms.uOverview.value=Number(this.view==='overview');
   }
 
-  setPreview(points) {
+  setPreview(points, near = null) {
     this.previewSpan=0;
     if(Array.isArray(points)&&points.length>1&&points.every(p=>coord(p))){
       const waypoints=[];
       for(const [x,y] of points){
-        const p=V(x,this.height(x,y),y);
+        const p=V(x,this.height(x,y,near),y);
         if(!waypoints.length||p.distanceToSquared(waypoints.at(-1))>.0001)waypoints.push(p);
       }
       this.previewSpan=layBand(this.preview,waypoints,.075);
@@ -853,7 +862,7 @@ export class PerceptionScene {
   }
 
   // The band behind the car: its own recorded positions, newest first, back over the last stretch driven.
-  setDriven(x,z,reset) {
+  setDriven(x,z,reset,near=null) {
     const points=[[x,z]];
     let length=0;
     const take=(px,pz)=>{
@@ -874,7 +883,7 @@ export class PerceptionScene {
       if(this.drivenLive.length>90)this.drivenLive.shift();
       for(let i=this.drivenLive.length-1;i>=0;i--)if(!take(...this.drivenLive[i]))break;
     }
-    this.drivenSpan=layBand(this.driven,points.map(([px,pz])=>V(px,this.height(px,pz),pz)),.06);
+    this.drivenSpan=layBand(this.driven,points.map(([px,pz])=>V(px,this.height(px,pz,near),pz)),.06);
     this.driven.material.uniforms.uSpan.value=Math.max(this.drivenSpan,DRIVEN*.6);
     this.showPaths();
   }
@@ -1015,10 +1024,10 @@ export class PerceptionScene {
       this.to.set(next.x,next.h,next.z);this.toYaw=-next.degrees*rad;
     }
     this.setPath(located?m.path:null);
-    this.setPreview(located?frame.plan_xy:null);
-    if(located)this.setDriven(x,z,reset);else{this.drivenSpan=0;this.showPaths();}
+    this.setPreview(located?frame.plan_xy:null,located?h:null);
+    if(located)this.setDriven(x,z,reset,h);else{this.drivenSpan=0;this.showPaths();}
     this.candidates.setColor(this.candidateTone.copy(this.tones.pathNear).lerp(WHITE,.35));
-    this.candidates.update(located?candidatePaths(frame):[],(px,pz)=>this.height(px,pz));
+    this.candidates.update(located?candidatePaths(frame):[],(px,pz)=>this.height(px,pz,h));
     this.stationFrom=reset?this.station(x,z):(this.path?.material.uniforms.uStation.value||0);
     this.stationTo=this.station(x,z);
     if(replay){this.stationFrom=this.stationTo;this.stationTo=this.station(this.to.x,this.to.z);}
@@ -1102,7 +1111,7 @@ export class PerceptionScene {
       while(history.length&&(t-history[0].t>1.65||history.length>=30))history.shift();
       const last=history.at(-1);
       if(object.moving&&(!last||Math.hypot(last.x-object.x,last.z-object.z)>.09)){
-        history.push({t,x:object.x,y:this.height(object.x,object.z)+.065,z:object.z});
+        history.push({t,x:object.x,y:this.height(object.x,object.z,object.y)+.065,z:object.z});
       }
       reviseTrail(track.trail,history,t,object.moving?object.speed:0);
     }

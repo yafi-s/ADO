@@ -28,11 +28,13 @@ def mount_matrix(x, y, z, yaw_deg):
     return out
 
 
-def project(vertices, to_camera, width, height, hfov_deg=90.0, pad=0.3, least_height=4.0):
-    """Pixel rectangle (left, top, right, bottom) around a head whose corners are all in the picture, or None.
+def project(vertices, to_camera, width, height, hfov_deg=90.0, pad=0.3, least_height=4.0, min_top_visible=0.85):
+    """Pixel rectangle (left, top, right, bottom) around a head visible in the picture, or None.
 
     vertices: (8, 3) corners in the frame `to_camera` maps from. pad: share of
     the head's size added on every side. Heads shorter than `least_height` pixels are left out.
+    Allows mild top-edge clipping (keeping heads with at least `min_top_visible` of their height
+    inside the frame) so overhead signal heads stay readable when stopped close to a stop line.
     """
     points = np.asarray(vertices, dtype=np.float64)
     forward, right, up = (points @ to_camera[:3, :3].T + to_camera[:3, 3]).T
@@ -40,11 +42,13 @@ def project(vertices, to_camera, width, height, hfov_deg=90.0, pad=0.3, least_he
         return None
     focal = width / (2.0 * math.tan(math.radians(hfov_deg) / 2.0))
     u, v = width / 2.0 + focal * right / forward, height / 2.0 - focal * up / forward
-    if u.min() < 0 or u.max() > width - 1 or v.min() < 0 or v.max() > height - 1:
+    if u.min() < 0 or u.max() > width - 1 or v.max() > height - 1:
         return None
-    if v.max() - v.min() < least_height:
+    full_v = float(v.max() - v.min())
+    visible_v = float(v.max() - max(0.0, float(v.min())))
+    if full_v < least_height or visible_v < least_height or visible_v < min_top_visible * full_v:
         return None
-    grow_u, grow_v = pad * (u.max() - u.min()) + 1.0, pad * (v.max() - v.min()) + 1.0
+    grow_u, grow_v = pad * (u.max() - u.min()) + 1.0, pad * full_v + 1.0
     return (max(0, int(math.floor(u.min() - grow_u))), max(0, int(math.floor(v.min() - grow_v))),
             min(width, int(math.ceil(u.max() + grow_u)) + 1), min(height, int(math.ceil(v.max() + grow_v)) + 1))
 
@@ -77,6 +81,8 @@ def cutouts(table, pose, pictures, cameras, reach=REACH, least_facing=FACING):
     names = [*cameras, SHARP]
     found = []
     for row in table:
+        if not row.get("stops") or not row.get("heads"):
+            continue
         arrows = np.array([stop[2:4] for stop in row["stops"]])
         for index, head in enumerate(row["heads"]):
             head = np.asarray(head, dtype=np.float64)
@@ -88,7 +94,7 @@ def cutouts(table, pose, pictures, cameras, reach=REACH, least_facing=FACING):
             for name in names:
                 if name not in pictures or (name == "front" and SHARP in pictures):
                     continue
-                cam = cameras["front" if name == SHARP else name]
+                cam = cameras["front" if name == SHARP and name not in cameras else name]
                 picture = pictures[name]
                 rect = project(head, mount_matrix(cam["x"], cam["y"], cam["z"], cam["yaw"]) @ from_world,
                                picture.shape[1], picture.shape[0], cam["hfov"])
@@ -97,7 +103,7 @@ def cutouts(table, pose, pictures, cameras, reach=REACH, least_facing=FACING):
             if best is None:
                 continue
             name, (left, top, right, bottom) = best
-            cam = cameras["front" if name == SHARP else name]
+            cam = cameras["front" if name == SHARP and name not in cameras else name]
             eye = here + np.array([cam["x"] * math.cos(yaw) - cam["y"] * math.sin(yaw),
                                    cam["x"] * math.sin(yaw) + cam["y"] * math.cos(yaw)])
             found.append((dict(light=row["id"], head=index, camera=names.index(name), left=left, top=top, right=right,
@@ -119,6 +125,8 @@ def in_view(table, x, y, yaw_deg, cameras, least_facing=0.5, reach=REACH, sharp_
     here = np.array([x, y], dtype=np.float64)
     seen = {}
     for row in table:
+        if not row.get("stops") or not row.get("heads"):
+            continue
         arrows = np.array([stop[2:4] for stop in row["stops"]])
         for head in row["heads"]:
             head = np.asarray(head, dtype=np.float64)

@@ -117,7 +117,8 @@ def targets(boxes, care=None):
         if not (0 <= row < rows and 0 <= column < columns):
             continue
         kind = int(box[7])
-        spread = float(np.clip(0.3 * math.sqrt(box[5] * box[6]) / size, 0.8, 3.0))
+        bw, bh = max(abs(float(box[5])), 0.05), max(abs(float(box[6])), 0.05)
+        spread = float(np.clip(0.3 * math.sqrt(bw * bh) / size, 0.8, 3.0))
         reach = int(math.ceil(3 * spread))
         r0, r1, c0, c1 = max(0, row - reach), min(rows, row + reach + 1), max(0, column - reach), min(columns, column + reach + 1)
         if not taught:
@@ -128,16 +129,18 @@ def targets(boxes, care=None):
         heat[kind, r0:r1, c0:c1] = np.maximum(heat[kind, r0:r1, c0:c1], bump)
         judged[kind, r0:r1, c0:c1] = 1.0
         heat[kind, row, column] = 1.0
-        answers[:, row, column] = (du, dv, math.log(max(box[5], 0.05)), math.log(max(box[6], 0.05)),
+        answers[:, row, column] = (du, dv, math.log(bw), math.log(bh),
                                    math.sin(box[2]), math.cos(box[2]), box[3] / SPEED_UNIT, box[4] / SPEED_UNIT)
         centres[row, column] = 1.0
     return heat, answers, centres, judged
 
 
-def decode(heat, answers, least=0.3, most=64):
+def decode(heat, answers, least=0.3, most=64, nms_radius=0.85):
     """The network's answer -> (N, 9) box rows with a confidence in the last column, most confident first.
 
-    heat: (KINDS, R, C) probabilities. A cell is a detection when no neighbour of the same kind beats it.
+    heat: (KINDS, R, C) probabilities. A cell is a detection when no neighbour of the same kind beats it,
+    followed by class-aware NMS so one cone/pole cannot emit both an object and a pedestrian box and one
+    large vehicle cannot emit split boxes, while a real pedestrian beside a cone or car is kept.
     """
     kinds, rows, columns = heat.shape
     padded = np.pad(heat, ((0, 0), (1, 1), (1, 1)), constant_values=-1.0)
@@ -145,7 +148,7 @@ def decode(heat, answers, least=0.3, most=64):
                      for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr, dc) != (0, 0)], axis=0)
     kind, row, column = np.nonzero((heat >= least) & (heat >= around))
     score = heat[kind, row, column]
-    order = np.argsort(-score, kind="stable")[:most]
+    order = np.argsort(-score, kind="stable")[:max(most * 4, most)]
     kind, row, column, score = kind[order], row[order], column[order], score[order]
     got = answers[:, row, column]
     size = CELL * STRIDE
@@ -157,4 +160,31 @@ def decode(heat, answers, least=0.3, most=64):
     out[:, 5:7] = np.exp(np.clip(got[2:4].T, -4.0, 4.0))
     out[:, 7] = kind
     out[:, 8] = score
+    if nms_radius > 0.0 and len(out) > 1:
+        kept = []
+        r_cross2 = float(nms_radius) ** 2
+        r_small2 = min(float(nms_radius), 0.65) ** 2
+        r_tie2 = min(float(nms_radius), 0.35) ** 2
+        r_veh2 = max(float(nms_radius), 1.2) ** 2
+        for idx in range(len(out)):
+            x, y, k, sc = out[idx, 0], out[idx, 1], int(out[idx, 7]), out[idx, 8]
+            drop = False
+            for j in kept:
+                kj = int(out[j, 7])
+                d2 = (x - out[j, 0]) ** 2 + (y - out[j, 1]) ** 2
+                if k == kj:
+                    if (k == 0 and d2 < r_veh2) or d2 < r_tie2:
+                        drop = True
+                        break
+                elif d2 < r_small2 or (d2 < r_cross2 and (k == 0 or kj == 0 or sc < 0.65 * out[j, 8])):
+                    drop = True
+                    break
+            if drop:
+                continue
+            kept.append(idx)
+            if len(kept) >= most:
+                break
+        out = out[kept]
+    elif len(out) > most:
+        out = out[:most]
     return out

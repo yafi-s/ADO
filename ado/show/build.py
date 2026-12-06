@@ -144,7 +144,11 @@ def build(drive, out, table_path=DEFAULT_TABLE, brain=None, threads=2):
     models = summary.get("models", {})
     label = f"Learned driver · seed {header.get('seed', summary.get('seed'))}"
     if roam:
-        label = f"Learned driver · {header['map'].removesuffix('_Opt')} free drive · seed {header.get('seed')}"
+        town_short = header["map"].removesuffix("_Opt")
+        if summary.get("course") == "hazardous-city":
+            label = f"Learned driver · {town_short} Hazardous City · tour {summary.get('variant', 0)}"
+        else:
+            label = f"Learned driver · {town_short} free drive · seed {header.get('seed')}"
     entry = dict(label=label, path=name, cameras=cameras, trial_id=name, manifest=f"./media/{name}/manifest.json",
                  cohort="learned", map_url=f"./media/{name}/town.json", map=header["map"],
                  replay_url=f"./media/{name}/replay.json.gz")

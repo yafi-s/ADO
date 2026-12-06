@@ -206,6 +206,8 @@ MANEUVERS_REQUIRED = (
       for case in sorted(MANEUVERS_TRIAL_CASES) for name in ("summary.json", "front.mp4", *TRIAL_ARTIFACTS)),
 )
 LEARNED_MEDIA = "web/media/learned-drive-348"
+ROAM_MEDIA = "web/media/learned-drive-town10-v3-s4"
+ROAM_PRODUCER = {"server_version": "1.0", "client_version": "1.0", "map": "Town10HD_Opt"}
 LEARNED_VERSION = "learned-v1"
 LEARNED_CAMERAS = ("front", "left", "right", "rear_left", "rear_right")
 LEARNED_NOTICES = ("NOTICE.md", "README.md", "WAYMO_DATASET_AGREEMENT.txt")
@@ -218,7 +220,7 @@ LEARNED_PACKAGE_PATHS = (
     "requirements.txt", "setup.ps1", "ado", "assets", "crosswalk", "data", "docs", "models", "tools", "vendor",
     "waymo_training", "web",
 )
-LEARNED_REQUIRED = (
+LEARNED_BASE_REQUIRED = (
     "LICENSE", "README.md", "Watch-Learned.cmd", "requirements.txt", "setup.ps1", "docs/release.md",
     "ado/__init__.py", "ado/__main__.py", "crosswalk/drive.py", "crosswalk/city_maneuvers.py",
     "waymo_training/NOTICE.md", "waymo_training/WAYMO_DATASET_AGREEMENT.txt",
@@ -227,9 +229,22 @@ LEARNED_REQUIRED = (
     "ado/eyes/model.py", "ado/eyes/runtime.py", "ado/eyes/track.py", "ado/eyes/lamps.py",
     "ado/show/build.py", "ado/show/paths.py", "ado/show/screen.py", "ado/show/serve.py",
     "docs/learned-driver.md", "docs/learned-display.md", "web/learned-drive.mjs", "web/learned-paths.js",
+)
+LEARNED_REQUIRED = (
+    *LEARNED_BASE_REQUIRED,
     *(f"{LEARNED_MEDIA}/{name}" for name in (*LEARNED_NOTICES, "SHA256SUMS.txt", "entry.json", "manifest.json",
                                            "replay.json.gz", "town.json")),
     *(f"{LEARNED_MEDIA}/{camera}.mp4" for camera in LEARNED_CAMERAS),
+)
+ROAM_REQUIRED = (
+    *LEARNED_BASE_REQUIRED,
+    "ado/brain/roam.py", "ado/brain/hazardous_city.py", "ado/show/roam.py", "ado/show/film.py",
+    "ado/brain/r10/__init__.py", "ado/brain/r10/model.py", "ado/brain/r10/search.py",
+    "ado/brain/r10/losses.py", "ado/brain/r10/practice.py", "ado/brain/r10/data.py",
+    "ado/brain/r10/muon.py", "ado/brain/r10/fast_muon.py", "ado/brain/r10/train.py", "ado/brain/r10/export.py",
+    *(f"{ROAM_MEDIA}/{name}" for name in (*LEARNED_NOTICES, "SHA256SUMS.txt", "entry.json", "manifest.json",
+                                        "replay.json.gz", "town.json")),
+    *(f"{ROAM_MEDIA}/{camera}.mp4" for camera in LEARNED_CAMERAS),
 )
 CITY_MODEL_FOLDERS = {
     "ado-behavior-v2": "behavior-v2", "ado-city-policy-v1": "city-v1",
@@ -294,6 +309,18 @@ def learned_release(tag):
     return tuple(map(int, tag[1:].split("."))) >= (0, 8, 0)
 
 
+def roam_release(tag):
+    return tuple(map(int, tag[1:].split("."))) >= (0, 9, 0)
+
+
+def learned_media(tag):
+    return ROAM_MEDIA if roam_release(tag) else LEARNED_MEDIA
+
+
+def learned_producer(tag):
+    return ROAM_PRODUCER if roam_release(tag) else CITY_PRODUCER
+
+
 def featured_recording(tag):
     if maneuvers_release(tag):
         return MANEUVERS_MEDIA, MANEUVERS_MASTER, MANEUVERS_SCHEMA
@@ -313,6 +340,8 @@ def release_paths(tag):
 
 
 def required_files(tag):
+    if roam_release(tag):
+        return ROAM_REQUIRED
     if learned_release(tag):
         return LEARNED_REQUIRED
     if progress_release(tag):
@@ -327,11 +356,20 @@ def required_files(tag):
     return (*REQUIRED, *BEHAVIOR_REQUIRED) if behavior_release(tag) else REQUIRED
 
 
+def learned_exclusions(tag):
+    if roam_release(tag):
+        return (LEARNED_MEDIA,)
+    return ()
+
+
 def package_inventory(commit, tag):
     records = git("ls-tree", "-r", "-z", commit, "--", *release_paths(tag))
+    excluded = tuple(f"{path}/" for path in learned_exclusions(tag))
     files = set()
     for record in records.decode("utf-8").split("\0")[:-1]:
         attributes, name = record.split("\t", 1)
+        if excluded and any(name.startswith(prefix) for prefix in excluded):
+            continue
         mode, _, _ = attributes.split()
         path = PurePosixPath(name)
         require(mode in {"100644", "100755"}, f"Release file is not an ordinary Git blob: {name}")
@@ -420,10 +458,12 @@ def verify_behavior_release(archive, files, build, *, derivative_required=False)
         verify_behavior_study(archive, derivative_required=derivative_required)
 
 
-def verify_learned_recording(archive, files, build, viewer_records, scratch):
-    """The learned driver's recording: complete, as graded, under the Waymo terms, and without the trained models."""
-    directory = PurePosixPath(LEARNED_MEDIA).name
-    checksums = archive.read(f"{PREFIX}{LEARNED_MEDIA}/SHA256SUMS.txt").decode("ascii").splitlines()
+def verify_learned_recording(archive, files, build, viewer_records, scratch, tag="v0.8.0"):
+    """The learned driver's recording: complete, clean, under the Waymo terms, and without the trained models."""
+    media = learned_media(tag)
+    producer = learned_producer(tag)
+    directory = PurePosixPath(media).name
+    checksums = archive.read(f"{PREFIX}{media}/SHA256SUMS.txt").decode("ascii").splitlines()
     covered = set()
     for line in checksums:
         match = re.fullmatch(r"([0-9a-f]{64})  ([a-zA-Z0-9_.-]+)", line)
@@ -431,32 +471,32 @@ def verify_learned_recording(archive, files, build, viewer_records, scratch):
         digest, name = match.groups()
         require(name not in covered, f"Duplicate learned recording checksum: {name}")
         covered.add(name)
-        verify_digest(archive, f"{LEARNED_MEDIA}/{name}", digest)
-    require(covered == {name.removeprefix(f"{LEARNED_MEDIA}/") for name in files
-                        if name.startswith(f"{LEARNED_MEDIA}/")} - {"SHA256SUMS.txt"},
+        verify_digest(archive, f"{media}/{name}", digest)
+    require(covered == {name.removeprefix(f"{media}/") for name in files
+                        if name.startswith(f"{media}/")} - {"SHA256SUMS.txt"},
             "Learned recording checksum coverage is incomplete")
 
     # The planner was trained on Waymo data, so the recording travels with the notice and the agreement.
-    require(archive.read(f"{PREFIX}{LEARNED_MEDIA}/WAYMO_DATASET_AGREEMENT.txt")
+    require(archive.read(f"{PREFIX}{media}/WAYMO_DATASET_AGREEMENT.txt")
             == archive.read(f"{PREFIX}waymo_training/WAYMO_DATASET_AGREEMENT.txt"),
             "The learned recording carries a different copy of the Waymo agreement")
     for name in ("NOTICE.md", "README.md"):
-        notice = archive.read(f"{PREFIX}{LEARNED_MEDIA}/{name}").decode("utf8")
+        notice = archive.read(f"{PREFIX}{media}/{name}").decode("utf8")
         require("Waymo Open Dataset" in notice and "Non-Commercial Use" in notice and "Section 4" in notice
                 and "WAYMO_DATASET_AGREEMENT.txt" in notice, f"The learned recording's {name} lacks the Waymo terms")
     require(not any(name.endswith(LEARNED_WEIGHTS) and name.startswith(("ado/brain/", "ado/eyes/", "ado/show/",
-                                                                         "models/learned", f"{LEARNED_MEDIA}/"))
+                                                                         "models/learned", f"{media}/"))
                     for name in files), "Trained models of the learned driver stay outside the package")
 
-    entry = read_json(archive, f"{LEARNED_MEDIA}/entry.json")
-    capture = read_json(archive, f"{LEARNED_MEDIA}/manifest.json")
+    entry = read_json(archive, f"{media}/entry.json")
+    capture = read_json(archive, f"{media}/manifest.json")
     require(viewer_records and viewer_records[0] == entry, "The learned drive is not the default recording")
     require(entry["trial_id"] == capture["trial_id"] == entry["path"] == directory and entry["cohort"] == "learned"
             and tuple(entry["cameras"]) == tuple(capture["cameras"]) == LEARNED_CAMERAS
             and entry["manifest"] == f"./media/{directory}/manifest.json"
             and entry["map_url"] == f"./media/{directory}/town.json"
             and entry["replay_url"] == f"./media/{directory}/replay.json.gz"
-            and entry["map"] == capture["map"] == CITY_PRODUCER["map"], "Wrong learned recording catalog entry")
+            and entry["map"] == capture["map"] == producer["map"], "Wrong learned recording catalog entry")
     listed = [row for row in build.get("learned_drives", []) if row["trial_id"] == capture["trial_id"]]
     require(len(listed) == 1 and listed[0]["recording_path"] == directory
             and listed[0]["models"] == capture["models"]
@@ -464,27 +504,36 @@ def verify_learned_recording(archive, files, build, viewer_records, scratch):
             and all(listed[0][key] == capture[key] for key in ("outcome", "duration_s", "progress_m", "route_length_m")),
             "Builds & logs lists a different learned drive")
 
-    grade = capture["grade"]
-    require(capture["perception_version"] == LEARNED_VERSION and capture["captured"] is True
-            and capture["outcome"] == grade["outcome"] == "complete" and grade["passed"] is True
-            and not grade["failure_reasons"] and not grade["unhandled"]
-            and grade["collisions"] == grade["red_light_violations"] == grade["yield_violations"] == 0
-            and grade["encounters_handled"] == grade["encounters"] == len(capture["events"])
-            and all(event["handled"] and not event["violation"] for event in capture["events"])
-            and all(capture["models"].get(part) for part in ("brain", "eyes", "lamps")),
-            "The learned recording must be a captured drive that passed the course")
-    with archive.open(f"{PREFIX}{LEARNED_MEDIA}/replay.json.gz") as packed, gzip.open(packed) as stream:
+    if roam_release(tag):
+        score = capture.get("score") or {}
+        require(capture["perception_version"] == LEARNED_VERSION and capture["captured"] is True
+                and capture.get("roam") is True and capture["outcome"] == "complete"
+                and score.get("collisions") == 0 and score.get("red_lights") == 0
+                and all(capture["models"].get(part) for part in ("brain", "eyes", "lamps")),
+                "The learned free-drive recording must be a complete, collision-free and red-light-free captured drive")
+    else:
+        grade = capture["grade"]
+        require(capture["perception_version"] == LEARNED_VERSION and capture["captured"] is True
+                and capture["outcome"] == grade["outcome"] == "complete" and grade["passed"] is True
+                and not grade["failure_reasons"] and not grade["unhandled"]
+                and grade["collisions"] == grade["red_light_violations"] == grade["yield_violations"] == 0
+                and grade["encounters_handled"] == grade["encounters"] == len(capture["events"])
+                and all(event["handled"] and not event["violation"] for event in capture["events"])
+                and all(capture["models"].get(part) for part in ("brain", "eyes", "lamps")),
+                "The learned recording must be a captured drive that passed the course")
+    with archive.open(f"{PREFIX}{media}/replay.json.gz") as packed, gzip.open(packed) as stream:
         replay = json.load(stream)
     frames = [row["frame"] for row in replay]
     require(frames == list(range(capture["first_frame"], capture["last_frame"] + 1))
             and len(frames) == capture["ticks"]
             and all(row["perception_version"] == LEARNED_VERSION and row["run_id"] == capture["trial_id"]
-                    and row["collision_count"] == row["red_light_violations"] == row["yield_violations"] == 0
+                    and row["collision_count"] == row["red_light_violations"] == 0
+                    and (row.get("yield_violations", 0) if roam_release(tag) else row["yield_violations"]) == 0
                     for row in replay)
             and [row["video_index"] for row in replay] == list(range(len(replay))),
             "The learned recording's frames differ from its grade")
     for camera in LEARNED_CAMERAS:
-        verify_video(archive, f"{LEARNED_MEDIA}/{camera}.mp4", len(replay), scratch)
+        verify_video(archive, f"{media}/{camera}.mp4", len(replay), scratch)
 
 
 def verify_behavior_study(archive, *, derivative_required=False):
@@ -1829,6 +1878,8 @@ def validate_zip(path, files, commit, tag, scratch, external_sweeps=(), companio
 
 
 def validate_learned_zip(path, files, commit, tag, scratch):
+    media = learned_media(tag)
+    producer = learned_producer(tag)
     with verified_release_archives(path, files, commit) as archive:
         for required in required_files(tag):
             with archive.open(PREFIX + required) as item:
@@ -1838,7 +1889,7 @@ def validate_learned_zip(path, files, commit, tag, scratch):
                         f"Missing Git contents for {required}")
         build = read_json(archive, "web/media/build.json")
         release_url = f"{PUBLIC_REPO}/releases/download/{tag}"
-        require(build["status"] == "evaluated" and build["simulator"] == CITY_PRODUCER,
+        require(build["status"] == "evaluated" and build["simulator"] == producer,
                 "The committed release tree must describe a completed CARLA 1.0 drive")
         require(build["release"] == dict(label=tag, url=f"{PUBLIC_REPO}/releases/tag/{tag}",
                                          zip_url=f"{release_url}/{path.name}", sha256_url=f"{release_url}/SHA256SUMS.txt"),
@@ -1850,12 +1901,12 @@ def validate_learned_zip(path, files, commit, tag, scratch):
             if item["url"].startswith("./"):
                 require(f"web/{item['url'][2:]}" in files, f"Missing published evidence: {item['url']}")
         films = {name for name in files if PurePosixPath(name).suffix.lower() in LEARNED_FILMS}
-        require(films == {f"{LEARNED_MEDIA}/{camera}.mp4" for camera in LEARNED_CAMERAS}
+        require(films == {f"{media}/{camera}.mp4" for camera in LEARNED_CAMERAS}
                 and not any(name.startswith(("results/", "tests/")) for name in files),
                 "The package holds a recording other than the learned drive")
         viewer_records = read_json(archive, "web/media/viewer-catalog.json")
         require(len(viewer_records) == 1, "The viewer lists a recording other than the learned drive")
-        verify_learned_recording(archive, files, build, viewer_records, scratch)
+        verify_learned_recording(archive, files, build, viewer_records, scratch, tag=tag)
 
 
 def build_learned_release(ref, tag, output):
@@ -1871,7 +1922,7 @@ def build_learned_release(ref, tag, output):
         with archive.open("rb") as stream:
             sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         metadata = dict(tag=tag, commit=commit, archive=archive.name, bytes=archive.stat().st_size, sha256=sha256,
-                        recording=PurePosixPath(LEARNED_MEDIA).name, models_included=False)
+                        recording=PurePosixPath(learned_media(tag)).name, models_included=False)
         sums = scratch / "SHA256SUMS.txt"
         sums.write_bytes(f"{sha256}  {archive.name}\n".encode("ascii"))
         provenance = scratch / "release-metadata.json"
@@ -1883,6 +1934,7 @@ def build_learned_release(ref, tag, output):
 
 def archive_release(path, commit, tag, external_sweeps=()):
     excluded = [f":(exclude,top,literal){item['path']}" for item in external_sweeps]
+    excluded.extend(f":(exclude,top,literal){item}" for item in learned_exclusions(tag))
     git("archive", "--format=zip", f"--prefix={PREFIX}", "-1", f"--output={path}",
         commit, "--", *release_paths(tag), *excluded)
 

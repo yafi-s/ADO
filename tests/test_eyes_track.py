@@ -5,7 +5,13 @@ import unittest
 import numpy as np
 
 from ado.brain import scene
-from ado.eyes import bev, data, frames, runtime, score, track
+from ado.eyes import bev, data, frames, lights, runtime, score, track
+
+try:
+    import torch
+    from ado.eyes import model
+except ImportError:
+    torch = None
 
 
 def detection(x, y, heading, vx, vy, kind=0, sure=0.9, length=4.6, width=1.9):
@@ -96,6 +102,111 @@ class Tracking(unittest.TestCase):
         np.testing.assert_array_equal(out[-1][0][0, 3:5], [0.0, 0.0])
         self.assertEqual(int(out[-1][0][0, 7]), 3)
 
+    def test_cross_class_nms_and_duplicate_track_guard_suppress_phantom_pedestrian_on_cone(self):
+        # Same BEV cell fires both object (0.78) and pedestrian (0.52): decode must keep ONLY object.
+        rows, cols = bev.ROWS // bev.STRIDE, bev.COLUMNS // bev.STRIDE
+        heat = np.zeros((bev.KINDS, rows, cols), np.float32)
+        answers = np.zeros((bev.ANSWERS, rows, cols), np.float32)
+        r, c = rows // 2, cols // 2
+        heat[frames.KINDS.index("object"), r, c] = 0.78
+        heat[frames.KINDS.index("pedestrian"), r, c] = 0.52
+        answers[0:2, r, c] = 0.5
+        answers[5, r, c] = 1.0
+        boxes = bev.decode(heat, answers, least=0.3)
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(int(boxes[0, 7]), frames.KINDS.index("object"))
+
+        # Even if two overlapping detections of different classes enter Tracker, only ONE track is born.
+        def make(tick, frame):
+            x = 12.0 - frame.origin[0]
+            return [
+                detection(x, -0.5, 0.0, 0.0, 0.0, kind=3, sure=0.78, length=0.8, width=0.8),
+                detection(x + 0.1, -0.5, 0.0, 0.0, 0.0, kind=1, sure=0.55, length=0.8, width=0.8),
+            ]
+        out = self.follow(6, make, ego_speed=0.0)
+        self.assertEqual(len(out[-1][0]), 1)
+        self.assertEqual(int(out[-1][0][0, 7]), 3)
+
+    def test_decode_keeps_real_pedestrian_beside_cone_or_peer_while_merging_split_vehicles(self):
+        rows, cols = bev.ROWS // bev.STRIDE, bev.COLUMNS // bev.STRIDE
+        r, c = rows // 2, cols // 2
+        ped, obj, veh = frames.KINDS.index("pedestrian"), frames.KINDS.index("object"), frames.KINDS.index("vehicle")
+
+        # Strong pedestrian (0.82) 0.75 m from a strong cone (0.85) -> BOTH kept.
+        heat = np.zeros((bev.KINDS, rows, cols), np.float32)
+        answers = np.zeros((bev.ANSWERS, rows, cols), np.float32)
+        answers[5, :, :] = 1.0
+        heat[obj, r, c] = 0.85
+        answers[0:2, r, c] = [0.5, 0.5]
+        heat[ped, r, c + 1] = 0.82
+        answers[0:2, r, c + 1] = [0.5, 1.0]          # 0.75 m away laterally
+        boxes = bev.decode(heat, answers, least=0.3)
+        self.assertEqual(sorted(int(b[7]) for b in boxes), [ped, obj])
+
+        # Weak phantom pedestrian (0.42) 0.75 m from a cone (0.85) -> suppressed.
+        heat[ped, r, c + 1] = 0.42
+        boxes = bev.decode(heat, answers, least=0.3)
+        self.assertEqual([int(b[7]) for b in boxes], [obj])
+
+        # Two distinct pedestrians 0.75 m apart (2 cells with sub-cell offset) -> BOTH kept.
+        heat.fill(0.0)
+        heat[ped, r, c] = 0.86
+        answers[0:2, r, c] = [0.5, 0.5]
+        heat[ped, r, c + 2] = 0.81
+        answers[0:2, r, c + 2] = [0.5, 0.0]          # 0.75 m from (r, c+0.5)
+        boxes = bev.decode(heat, answers, least=0.3)
+        self.assertEqual(len(boxes), 2)
+
+        # Split duplicate vehicle peaks 1.0 m apart -> merged into 1 vehicle box.
+        heat.fill(0.0)
+        heat[veh, r, c] = 0.91
+        answers[0:2, r, c] = [0.5, 0.5]
+        heat[veh, r + 2, c] = 0.74
+        answers[0:2, r + 2, c] = [0.5, 0.5]          # 1.0 m apart
+        boxes = bev.decode(heat, answers, least=0.3)
+        self.assertEqual(len(boxes), 1)
+
+    def test_jaywalker_zero_extra_latency_vs_weak_stationary_curb_flicker(self):
+        # Stepping-out jaywalker (speed=1.3 m/s, moderate score 0.44) must appear immediately at tick 1 (hits=2).
+        def jaywalker(tick, frame):
+            y = -2.0 + 1.3 * 0.1 * tick
+            return [detection(15.0 - frame.origin[0], y, math.pi / 2, 0.0, 1.3, kind=1, sure=0.44, length=0.8, width=0.8)]
+        out = self.follow(4, jaywalker, ego_speed=0.0)
+        self.assertEqual(len(out[0][0]), 0)
+        self.assertEqual(len(out[1][0]), 1)
+
+        # Weak stationary curb-pole ghost (sure=0.43, v=0) lasting 3 ticks is suppressed until hits >= 4.
+        def curb_ghost(tick, frame):
+            if tick < 3:
+                return [detection(15.0 - frame.origin[0], -3.0, 0.0, 0.0, 0.0, kind=1, sure=0.43, length=0.8, width=0.8)]
+            return []
+        out_ghost = self.follow(5, curb_ghost, ego_speed=0.0)
+        self.assertTrue(all(len(rows) == 0 for rows, _ in out_ghost))
+
+    def test_long_occlusion_reid_preserves_id_and_duplicate_vehicle_guard(self):
+        # Vehicle seen 6 ticks, occluded for 12 ticks (> patience=8, <= reid=18), then reappears:
+        # stops reporting after report_patience=6 missed ticks, yet keeps exact same ID on return.
+        def make(tick, frame):
+            if 6 <= tick < 18:
+                return []
+            return [detection(25.0 - frame.origin[0], 0.0, 0.0, 0.0, 0.0, kind=0, sure=0.85, length=4.6, width=1.9)]
+        out = self.follow(22, make, ego_speed=0.0)
+        tid_before = int(out[5][1][0])
+        self.assertEqual(len(out[11][0]), 1)           # missed=6 <= report_patience=6: still bridged
+        self.assertEqual(len(out[13][0]), 0)           # missed=8 > report_patience=6: no stale ghost box
+        self.assertEqual(len(out[18][0]), 1)           # reappears immediately on return
+        self.assertEqual(int(out[18][1][0]), tid_before)
+
+        # Duplicate vehicle detection 1.3 m away on same car does not spawn a second track.
+        def split_car(tick, frame):
+            x = 20.0 - frame.origin[0]
+            return [
+                detection(x, 0.0, 0.0, 0.0, 0.0, kind=0, sure=0.90, length=4.6, width=1.9),
+                detection(x + 1.3, 0.0, 0.0, 0.0, 0.0, kind=0, sure=0.65, length=4.6, width=1.9),
+            ]
+        out_car = self.follow(5, split_car, ego_speed=0.0)
+        self.assertEqual(len(out_car[-1][0]), 1)
+
 
 class Examples(unittest.TestCase):
     def test_a_turned_scene_keeps_points_in_their_box(self):
@@ -185,6 +296,37 @@ class Lights(unittest.TestCase):
         reader.say = 0
         self.assertEqual(watch.absorb([crop], pose, 30.0), [])                     # the stop line is out of reach
 
+    def test_near_stop_red_light_is_held_through_brief_occlusion_and_clears_past_line_or_on_green(self):
+        table = [dict(id=5, stops=[[50.0, 2.0, 1.0, 0.0]], heads=[])]
+        reader = FakeReader()
+        watch = runtime.LightWatch(table, reader, hold=3, hold_near=8)
+        crop = (dict(light=5, facing=0.9, distance=20.0), np.zeros((30, 14, 3), np.uint8))
+        approaching = (45.0, 2.0, 0.0, 0.0, 0.0, 0.0)                              # 5 m before the stop line
+        self.assertEqual(watch.absorb([crop], approaching, 100.0), [["red", 50.0, 2.0]])
+        for _ in range(7):                                                         # past normal hold=3, still held near stop
+            self.assertEqual(watch.absorb([], approaching, 100.0), [["red", 50.0, 2.0]])
+        past = (54.0, 2.0, 0.0, 0.0, 0.0, 0.0)                                     # 4 m past the stop line -> immediately dropped
+        self.assertEqual(watch.absorb([], past, 100.0), [])
+        # Green reading immediately replaces held red even right before the stop line
+        self.assertEqual(watch.absorb([crop], approaching, 100.0), [["red", 50.0, 2.0]])
+        watch.absorb([], approaching, 100.0)
+        reader.say = 2
+        self.assertEqual(watch.absorb([crop], approaching, 100.0), [["green", 50.0, 2.0]])
+        for _ in range(3):                                                         # green uses normal hold=3, not hold_near
+            self.assertEqual(watch.absorb([], approaching, 100.0), [["green", 50.0, 2.0]])
+        self.assertEqual(watch.absorb([], approaching, 100.0), [])
+
+    def test_empty_crops_and_empty_light_table_rows_are_ignored(self):
+        table = [dict(id=1, stops=[], heads=[]), dict(id=5, stops=[[50.0, 2.0, 1.0, 0.0]], heads=[])]
+        reader = FakeReader()
+        watch = runtime.LightWatch(table, reader, hold=3)
+        pose = (10.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+        self.assertEqual(lights.cutouts(table, pose, {"front": np.zeros((360, 640, 3), np.uint8)},
+                                        {"front": dict(x=1.3, y=0.0, z=1.65, yaw=0.0, hfov=90.0)}), [])
+        empty_crop = (dict(light=5, facing=0.9, distance=20.0), np.zeros((0, 0, 3), np.uint8))
+        unknown_light = (dict(light=999, facing=0.9, distance=20.0), np.zeros((30, 14, 3), np.uint8))
+        self.assertEqual(watch.absorb([empty_crop, unknown_light], pose, 100.0), [])
+
 
 class Scoring(unittest.TestCase):
     def test_pairs_are_nearest_first_of_the_same_kind_within_the_gate(self):
@@ -221,6 +363,39 @@ class Grid(unittest.TestCase):
         self.assertEqual((bev.ROWS % 8, bev.COLUMNS % 8), (0, 0))
         self.assertEqual(bev.CHANNELS, 17)
         self.assertEqual(len(frames.KINDS), 4)
+
+
+@unittest.skipIf(torch is None, "torch is not installed in this environment")
+class ModelLossAndArchitecture(unittest.TestCase):
+    def test_cross_class_exclusion_remains_judged_even_when_judged_mask_is_zero(self):
+        target_heat = torch.zeros(1, bev.KINDS, 8, 8)
+        target_heat[0, 3, 4, 4] = 1.0               # confirmed cone GT centre at (4, 4)
+        target_answers = torch.zeros(1, bev.ANSWERS, 8, 8)
+        centres = torch.zeros(1, 8, 8)
+        centres[0, 4, 4] = 1.0
+        judged = torch.ones_like(target_heat)
+        judged[0, 1, 4, 4] = 0.0                    # simulated untaught ped neighbourhood masking out (4, 4)
+
+        answers = torch.zeros_like(target_answers)
+        low_logits = torch.full_like(target_heat, -4.6)
+        low_logits[0, 3, 4, 4] = 4.6
+        high_ped_logits = low_logits.clone()
+        high_ped_logits[0, 1, 4, 4] = 2.0           # phantom pedestrian prediction on top of the cone
+        high_ped_logits.requires_grad_(True)
+
+        loss_low, _ = model.loss(low_logits, answers, target_heat, target_answers, centres, judged)
+        loss_high, _ = model.loss(high_ped_logits, answers, target_heat, target_answers, centres, judged)
+        self.assertGreater(float(loss_high), float(loss_low))
+        loss_high.backward()
+        self.assertGreater(float(high_ped_logits.grad[0, 1, 4, 4]), 0.0)
+
+    def test_detector_wide_depth_and_lamp_reader_vertical_pooling_shapes(self):
+        det = model.Detector(width=64, depth=(3, 4, 4)).eval()
+        heat, answers = det(torch.zeros(1, bev.CHANNELS, 64, 64))
+        self.assertEqual(tuple(heat.shape), (1, bev.KINDS, 32, 32))
+        self.assertEqual(tuple(answers.shape), (1, bev.ANSWERS, 32, 32))
+        lamps = model.LampReader(len(runtime.LAMPS)).eval()
+        self.assertEqual(tuple(lamps(torch.zeros(2, 3, 48, 24)).shape), (2, len(runtime.LAMPS)))
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ CR_API int32_t CR_CALL cr_bends(
     const double *xy, const double *params, double *caps);
 
 /* Priority rows: x,y,yaw(degrees). Probe rows: current x,y, crossing x,y.
- * params: maximum walker speed, kerb reach. */
+ * params: kerb danger speed threshold (m/s), kerb reach (m). */
 CR_API int32_t CR_CALL cr_kerb(
     int32_t ncars, const double *cars, int32_t npriority, const double *priority_xyyaw,
     int32_t nprobes, const double *probes4, const double *params,

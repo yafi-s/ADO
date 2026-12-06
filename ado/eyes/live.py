@@ -37,6 +37,7 @@ harness's chase camera ("chase" in the readings), so a film needs no second rig.
 lidar and radar on a simulator that does not render.
 """
 from queue import Empty, Queue
+import math
 
 import numpy as np
 
@@ -122,6 +123,30 @@ def layout(world, ego):
                          extent=[box.extent.x, box.extent.y, box.extent.z]))
 
 
+def _parked_vehicles(world):
+    """Static map vehicles (excluding roam's hidden_parked), matching ado.brain.roam.CityReader."""
+    if not hasattr(world, "get_environment_objects"):
+        return []
+    try:
+        import carla
+        from ado.brain.roam import PARKED, hidden_parked
+    except Exception:
+        return []
+    parked = []
+    hidden = hidden_parked(world)
+    for name, kind in PARKED:
+        label = getattr(carla.CityObjectLabel, name, None)
+        for thing in (world.get_environment_objects(label) if label is not None else ()):
+            if thing.id in hidden:
+                continue
+            box = thing.bounding_box
+            twin = any(math.hypot(box.location.x - row[1], box.location.y - row[2]) < 1.2 for row in parked)
+            if box.extent.x > 0.3 and box.extent.y > 0.15 and not twin:
+                parked.append([kind, round(box.location.x, 3), round(box.location.y, 3), round(box.rotation.yaw, 2),
+                               0.0, 0.0, round(box.extent.x, 3), round(box.extent.y, 3), 0.0, 0.0])
+    return parked
+
+
 def merged(truth, seen):
     """The simulator's row with the road users and lights the eyes reported in place of its own."""
     return dict(truth, actors=seen["actors"], lights=seen["lights"])
@@ -142,6 +167,7 @@ class Reader(runtime.EyesReader):
         sim.SceneReader.__init__(self, world, ego, route, **reader_options)
         self.eyes = runtime.Eyes(detector, lamp_reader, layout(world, ego))
         self.tap, self.truth, self.last, self.readings, self._frame = None, None, None, None, None
+        self._parked = _parked_vehicles(world)
         self._own_rig = rig is None
         self.rig = Rig(world, ego, visuals=visuals) if rig is None else rig
         if rig is None and warm:
@@ -153,6 +179,11 @@ class Reader(runtime.EyesReader):
             return self.last              # asked twice on one tick: the sweeps and the tracker must not run twice
         got = self.rig.read(frame, self.patience)
         self.truth = sim.SceneReader.raw(self)
+        parked = getattr(self, "_parked", ())
+        if parked and "world_actors" in self.truth:
+            x, y = self.truth["ego"][:2]
+            near = [list(row) for row in parked if math.hypot(row[1] - x, row[2] - y) <= self.REACH]
+            self.truth["world_actors"] = list(self.truth["world_actors"]) + [[-1, *row] for row in near]
         pose = self.ego.get_transform()
         six = (pose.location.x, pose.location.y, pose.location.z, pose.rotation.pitch, pose.rotation.yaw,
                pose.rotation.roll)

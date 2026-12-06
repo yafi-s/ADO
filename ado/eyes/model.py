@@ -66,16 +66,27 @@ class Exported(nn.Module):
 
 
 def loss(heat_logits, answers, target_heat, target_answers, centres, judged, velocity_weight=2.0):
-    """Centre-heatmap loss (the penalty-reduced focal loss of CenterNet) plus L1 on the answers at true centres.
+    """Centre-heatmap loss (penalty-reduced focal loss with cross-class exclusion & false-positive suppression)
+    plus L1 on the answers at true centres.
 
-    judged: 0 where a barely seen thing sits, so neither answer is punished there. Returns (total, parts).
+    judged: 0 where a barely seen thing sits, so neither answer is punished there; cells where another
+    class has a confirmed GT centre remain judged for cross-class exclusion. Returns (total, parts).
     """
     probability = torch.sigmoid(heat_logits).clamp(1e-4, 1 - 1e-4)
     positive = (target_heat >= 0.999).float()
-    found = -torch.log(probability) * (1 - probability) ** 2 * positive
-    quiet = -torch.log(1 - probability) * probability ** 2 * (1 - target_heat) ** 4 * (1 - positive)
+    # Class-balanced positive/negative weights: boost object/cyclist recall and suppress phantom
+    # pedestrian/object/cyclist false positives on streetlamps, trees, and cones.
+    pos_w = heat_logits.new_tensor([1.0, 1.0, 1.45, 1.75]).view(1, -1, 1, 1)
+    neg_w = heat_logits.new_tensor([1.0, 1.55, 1.25, 1.30]).view(1, -1, 1, 1)
+    # Cross-class exclusion: where any other class has an exact GT centre, strongly push this class down
+    # and keep those cells judged even if a nearby barely-seen box's neighbourhood masked `judged`.
+    other_pos = (positive.sum(dim=1, keepdim=True) - positive).clamp(0.0, 1.0)
+    cross_boost = 1.0 + 3.0 * other_pos
+    effective_judged = torch.maximum(judged, other_pos)
+    found = -torch.log(probability) * (1 - probability) ** 2 * positive * pos_w
+    quiet = -torch.log(1 - probability) * probability ** 2 * (1 - target_heat) ** 4 * (1 - positive) * neg_w * cross_boost
     count = positive.sum().clamp(min=1.0)
-    heat = ((found + quiet) * judged).sum() / count
+    heat = ((found + quiet) * effective_judged).sum() / count
     weights = answers.new_tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, velocity_weight, velocity_weight]).view(1, -1, 1, 1)
     mask = centres.unsqueeze(1)
     boxes = (F.l1_loss(answers, target_answers, reduction="none") * weights * mask).sum() / mask.sum().clamp(min=1.0)
@@ -88,7 +99,7 @@ class LampReader(nn.Module):
     def __init__(self, classes=4):
         super().__init__()
         self.body = nn.Sequential(_conv(3, 16), nn.MaxPool2d(2), _conv(16, 32), nn.MaxPool2d(2), _conv(32, 48),
-                                  nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(48, classes))
+                                  nn.AdaptiveAvgPool2d((3, 1)), nn.Flatten(), nn.Linear(48 * 3, classes))
 
     def forward(self, picture):
         """picture: (B, 3, 48, 24) RGB scaled to 0..1."""

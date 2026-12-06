@@ -347,10 +347,15 @@ class Follower:
     # recorded drives of this car (yaw rate over speed against the command); it turns less the faster it goes.
     TURN_SPEEDS, TURN_PER_STEER = (3.0, 5.0, 7.0, 9.0), (0.342, 0.334, 0.317, 0.305)
 
-    def __init__(self, wheelbase=2.85, dt=0.1, drag_by_speed=False, near_in_bends=False, stop_where_planned=False):
+    def __init__(self, wheelbase=2.85, dt=0.1, drag_by_speed=False, near_in_bends=False, stop_where_planned=False,
+                 smooth=False):
         self.wheelbase, self.dt, self.drag_by_speed, self.near_in_bends = wheelbase, dt, drag_by_speed, near_in_bends
         self.stop_where_planned = stop_where_planned
-        self.steer = self.carry = 0.0
+        self.smooth = bool(smooth)
+        self.steer = self.carry = self._wanted = self._prev_dsteer = 0.0
+        self._braking = False
+        self._thr_on = False
+        self._pedal_hold = 0
 
     # What the pedals really do, measured from recorded drives of this car: the acceleration (m/s2) the car
     # settles at for a throttle position, and the deceleration per unit of brake.
@@ -376,11 +381,30 @@ class Follower:
             # there: each new plan rolls on a little before it stops, and the car creeps a metre a second over a
             # stop line. Brake at least hard enough to be at rest within the distance the plan covers.
             wanted = min(wanted, -speed ** 2 / (2.0 * max(float(along[-1]), 0.15)))
+        if self.smooth:
+            # Instant response to real braking (wanted < -0.5); smooth brief 10 Hz cruise/perception jitter.
+            if wanted < -0.5:
+                self._wanted = wanted
+            else:
+                self._wanted = 0.25 * wanted + 0.75 * self._wanted
+            wanted = self._wanted
         throttle = float(np.interp(wanted, self.PULL, self.THROTTLE))
         drag = float(np.interp(speed, self.DRAG_SPEEDS, self.DRAG)) if self.drag_by_speed else 0.4
         brake = float(np.clip(-(wanted + drag) / self.BRAKING_PER_UNIT, 0.0, 1.0))
+        if self.smooth:
+            # Suppress brief throttle/brake overlap after firm braking without interrupting steady cruise throttle (~0.12).
+            if brake > 0.10:
+                throttle = 0.0
+                self._braking = True
+            elif self._braking and wanted < 0.08:
+                throttle = 0.0
+            else:
+                self._braking = False
+                if brake < 0.07:
+                    brake = 0.0
         if along[-1] < 0.5 and speed < 0.5:                 # the plan is to stay put
-            throttle, brake, self.carry = 0.0, 1.0, 0.0
+            throttle, brake, self.carry, self._wanted = 0.0, 1.0, 0.0, -1.0
+            self._braking = True
         reach = min(float(np.clip(speed, 4.0, 10.0)), along[-1])
         if self.near_in_bends and reach > self.NEAR:
             # Aiming a car's length or two ahead cuts a tight corner by a metre: the straight line to the aim point
@@ -395,7 +419,12 @@ class Follower:
             aim[0] += 0.5 * self.wheelbase                  # measured from the rear axle
             curvature = 2.0 * aim[1] / float(aim @ aim)      # of the circle from the rear axle through the aim point
             turn = float(np.interp(speed, self.TURN_SPEEDS, self.TURN_PER_STEER))
-            self.steer = float(np.clip(-curvature / turn, -1.0, 1.0))
+            raw_steer = float(np.clip(-curvature / turn, -1.0, 1.0))
+            if self.smooth:
+                max_step = 0.036 if speed > 2.0 else 0.06
+                self.steer = float(np.clip(raw_steer, self.steer - max_step, self.steer + max_step))
+            else:
+                self.steer = raw_steer
         return self.steer, throttle, brake
 
 

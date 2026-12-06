@@ -163,11 +163,19 @@ WalkerTarget walker_target(const Line &line, const double *person, double speed,
     double vx = person[2], vy = person[3];
     bool in_road = person[4] != 0.0;
     auto [s, off] = project<true>(line, {px, py});
-    if (s <= half_len * 0.5 || s > reach) return {inf};
-    double arrive = std::min(std::max(s - half_len, 0.0) / std::max(speed, 1.5), 3.0);
-    double off2 = project<true>(line, {px + vx * arrive, py + vy * arrive}).off;
+    if (s <= 0.0 || s > reach) return {inf};
+    double denom = std::max(speed, 1.5);
+    double t_front = std::min(std::max(s - half_len, 0.0) / denom, 3.0);
+    double t_rear = std::min(std::max(s + half_len, 0.0) / denom, 3.0);
+    double t_mid = 0.5 * (t_front + t_rear);
+    double off2 = std::min({
+        project<true>(line, {px + vx * t_front, py + vy * t_front}).off,
+        project<true>(line, {px + vx * t_mid, py + vy * t_mid}).off,
+        project<true>(line, {px + vx * t_rear, py + vy * t_rear}).off,
+    });
     double clearance = half_wide + 0.9;
     bool walking = std::hypot(vx, vy) > 0.3;
+    if (s <= half_len * 0.5 && !(walking && off2 < off && off2 < clearance)) return {inf};
     bool in_way = (in_road && off < clearance + 0.6)
         || (walking && off2 < clearance && (in_road || off < 4.5))
         || off < half_wide + params[3];
@@ -177,7 +185,7 @@ WalkerTarget walker_target(const Line &line, const double *person, double speed,
         double room = std::max(s - half_len - params[1], 0.0);
         if (crossing_room == -inf) return {0.0, true};
         bool marked = crossing_room != inf && (crossing_stop || speed * speed / (2.0 * params[0]) <= crossing_room);
-        if (marked) room = crossing_room;
+        if (marked) room = std::min(room, crossing_room);
         double target = std::sqrt(2.0 * params[0] * room);
         return {target < 1.0 ? 0.0 : target, marked};
     }

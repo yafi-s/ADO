@@ -90,6 +90,19 @@ class LiveReader(unittest.TestCase):
         made.close()
         made.rig.close.assert_not_called()
 
+    def test_parked_map_vehicles_logged_in_world_actors_only(self):
+        made = reader([1], dict(top=np.zeros((5, 4), np.float32), radar=np.zeros((2, 4), np.float32)))
+        made._parked = [["vehicle", 10.0, 2.0, 0.0, 0.0, 0.0, 2.4, 1.0, 0.0, 0.0],
+                        ["vehicle", 250.0, 2.0, 0.0, 0.0, 0.0, 2.4, 1.0, 0.0, 0.0]]
+        truth = dict(TRUTH, world_actors=[[7, "pedestrian", 9.0, 9.0, 0.0, 0.0, 0.0, 0.2, 0.2, 0.0, 0.0]])
+        with mock.patch.object(sim.SceneReader, "raw", return_value=truth):
+            row = made.raw()
+        self.assertEqual(len(row["actors"]), 1)                                    # planner still sees ONLY the eyes
+        self.assertEqual(row["actors"][0][1:3], [1.0, 2.0])
+        self.assertEqual(len(row["world_actors"]), 2)                              # near parked vehicle added, far excluded
+        self.assertEqual(row["world_actors"][1][0], -1)
+        self.assertEqual(row["world_actors"][1][2:4], [10.0, 2.0])
+
 
 def walker(x, y, vx=0.0, vy=0.0):
     return ["pedestrian", x, y, 0.0, vx, vy, 0.2, 0.2, 0.0, 0.0]
