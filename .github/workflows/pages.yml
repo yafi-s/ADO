@@ -23,7 +23,7 @@ concurrency:
 jobs:
   publish-from-main:
     # The Pages environment permits deployments from main. A release event runs on a tag.
-    if: github.repository == 'yafi-s/ADO' && github.event_name == 'release' && contains(fromJSON('["v0.3.0", "v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0", "v0.8.0", "v0.8.1"]'), github.event.release.tag_name)
+    if: github.repository == 'yafi-s/ADO' && github.event_name == 'release' && contains(fromJSON('["v0.3.0", "v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0", "v0.8.0", "v0.8.1", "v0.9.0"]'), github.event.release.tag_name)
     runs-on: ubuntu-latest
     permissions:
       actions: write

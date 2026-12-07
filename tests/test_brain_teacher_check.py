@@ -4,11 +4,15 @@ from collections import Counter
 from types import SimpleNamespace
 
 import numpy as np
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 
-from ado.brain import pass_targets, scene, teacher_check as check
-from ado.brain.rollout_probe import PASSING, _fixture
-from ado.brain.rollout_teacher import RolloutTeacher
+if torch is not None:
+    from ado.brain import pass_targets, scene, teacher_check as check
+    from ado.brain.rollout_probe import PASSING, _fixture
+    from ado.brain.rollout_teacher import RolloutTeacher
 
 
 def fixture(group='stalled_from_rest', index=0):
@@ -24,6 +28,7 @@ class Policy:
         return None if value is None else SimpleNamespace(path=value, kind='test')
 
 
+@unittest.skipIf(torch is None, "PyTorch is not installed")
 class TeacherCheckTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

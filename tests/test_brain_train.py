@@ -367,6 +367,7 @@ class Training(unittest.TestCase):
         self.assertTrue((fast[same, -1].norm(dim=1) > slow[same, -1].norm(dim=1) + 1.0).any())
 
 
+@unittest.skipIf(torch is None, "PyTorch is not installed")
 class ObeyedLimits(unittest.TestCase):
     def test_a_limit_the_recorded_driver_breaks_is_hidden(self):
         from ado.brain import scene
